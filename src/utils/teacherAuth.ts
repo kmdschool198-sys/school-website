@@ -62,9 +62,45 @@ const DEFAULT_AUTH_STATE: AuthState = {
   email: '',
 };
 
+const LEGACY_SYNTHETIC_DOMAIN = '@web-site-kmd.firebaseapp.com';
+
+export const STAFF_CACHE_STORAGE_KEYS = [
+  'kmd_teacher_auth_v1',
+  'kmd_academic_scores_cache_v2_2569',
+  'kmd_behavior_logs_v2_dmc',
+  'kmd_home_visits_v1',
+  'kmd_janitor_tasks_v1',
+  'kmd_lunch_duty_meta_v1',
+] as const;
+
+export function isLegacySyntheticEmail(email: string | null | undefined): boolean {
+  return (email || '').trim().toLowerCase().endsWith(LEGACY_SYNTHETIC_DOMAIN);
+}
+
+function hasVerifiedEmailOrLegacy(user: User): boolean {
+  return user.emailVerified === true || isLegacySyntheticEmail(user.email);
+}
+
+export function clearStaffLocalCache() {
+  if (typeof localStorage === 'undefined') return;
+  for (const key of STAFF_CACHE_STORAGE_KEYS) {
+    try {
+      localStorage.removeItem(key);
+    } catch { /* ignore */ }
+  }
+  try {
+    const dynamicKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('kmd_academic_scores_cache_')) dynamicKeys.push(k);
+    }
+    for (const k of dynamicKeys) localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
+
 export function resolveStaffEmail(usernameOrEmail: string): string {
   const value = usernameOrEmail.trim();
-  if (value.includes('@')) return value;
+  if (value.includes('@')) return value.toLowerCase();
   return STAFF_PROFILES[value]?.email || value;
 }
 
@@ -87,16 +123,22 @@ export function canUseWebsiteAdmin(role: Role | null | undefined): boolean {
 }
 
 function fallbackProfile(user: User): StaffProfile | null {
-  const email = user.email || '';
-  return Object.values(STAFF_PROFILES).find(profile => profile.email === email) || null;
+  const email = (user.email || '').trim().toLowerCase();
+  if (!email || !hasVerifiedEmailOrLegacy(user)) return null;
+  return Object.values(STAFF_PROFILES).find(profile => profile.email.trim().toLowerCase() === email) || null;
 }
 
 async function listedStaffProfile(user: User): Promise<StaffProfile | null> {
-  const email = user.email?.trim();
-  if (!email) return null;
+  const rawEmail = user.email?.trim();
+  if (!rawEmail) return null;
+  const email = rawEmail.toLowerCase();
+  if (!hasVerifiedEmailOrLegacy(user)) return null;
 
   try {
-    const snap = await getDoc(doc(db, STAFF_USERS_COLLECTION, email));
+    let snap = await getDoc(doc(db, STAFF_USERS_COLLECTION, email));
+    if (!snap.exists() && rawEmail !== email) {
+      snap = await getDoc(doc(db, STAFF_USERS_COLLECTION, rawEmail));
+    }
     if (!snap.exists()) return null;
 
     const data = snap.data() as Partial<StaffProfile> & { displayName?: string };
@@ -128,7 +170,7 @@ export async function getAuthorizedStaffProfile(user: User): Promise<StaffProfil
   if (!role) return null;
 
   return {
-    email: user.email || listed?.email || fallback?.email || '',
+    email: (user.email || listed?.email || fallback?.email || '').trim().toLowerCase(),
     role,
     name: listed?.name || user.displayName || fallback?.name || user.email || 'ครู',
     active: listed?.active,
@@ -216,9 +258,7 @@ function readDevSession(): AuthState | null {
 }
 
 export async function clearAuth() {
-  try {
-    localStorage.removeItem('kmd_teacher_auth_v1');
-  } catch { /* ignore */ }
+  clearStaffLocalCache();
   try {
     await signOut(auth);
   } catch (error) {
@@ -285,9 +325,7 @@ export function useTeacherAuth(): AuthState & { logout: () => void } {
   return {
     ...state,
     logout: () => {
-      try {
-        localStorage.removeItem('kmd_teacher_auth_v1');
-      } catch { /* ignore */ }
+      clearStaffLocalCache();
       setState({ ...DEFAULT_AUTH_STATE, loading: false });
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(AUTH_CHANGE_EVENT, { detail: { loggedOut: true } }));

@@ -2,28 +2,49 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function hasAuthEmail() {
+      return request.auth != null && request.auth.token.email is string;
+    }
+
+    function authEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    // Legacy password-based admin accounts provisioned by scripts/setup_staff_auth.mjs
+    // (those synthetic accounts may not have email_verified == true).
+    function isLegacyStaffAccount() {
+      return hasAuthEmail()
+        && authEmail() in [
+          'adminkmd@web-site-kmd.firebaseapp.com',
+          'jameskmd@web-site-kmd.firebaseapp.com'
+        ];
+    }
+
+    // Require verified email for staff_users allowlist lookups so unverified Email/Password
+    // sign-ups cannot impersonate a teacher's Gmail address.
+    function hasVerifiedAuthEmail() {
+      return hasAuthEmail()
+        && (
+          request.auth.token.email_verified == true
+          || isLegacyStaffAccount()
+        );
+    }
+
+    function isListedStaff() {
+      return hasVerifiedAuthEmail()
+        && exists(/databases/$(database)/documents/staff_users/$(authEmail()))
+        && get(/databases/$(database)/documents/staff_users/$(authEmail())).data.active != false
+        && get(/databases/$(database)/documents/staff_users/$(authEmail())).data.role in ['owner', 'admin', 'editor', 'teacher', 'super'];
+    }
+
     function isStaff() {
       return request.auth != null
         && (
           request.auth.token.admin == true
           || request.auth.token.role in ['owner', 'admin', 'editor', 'teacher', 'super']
+          || isLegacyStaffAccount()
           || isListedStaff()
-          || request.auth.token.email in [
-            'adminkmd@web-site-kmd.firebaseapp.com',
-            'jameskmd@web-site-kmd.firebaseapp.com'
-          ]
         );
-    }
-
-    function hasAuthEmail() {
-      return request.auth != null && request.auth.token.email is string;
-    }
-
-    function isListedStaff() {
-      return hasAuthEmail()
-        && exists(/databases/$(database)/documents/staff_users/$(request.auth.token.email))
-        && get(/databases/$(database)/documents/staff_users/$(request.auth.token.email)).data.active != false
-        && get(/databases/$(database)/documents/staff_users/$(request.auth.token.email)).data.role in ['owner', 'admin', 'editor', 'teacher', 'super'];
     }
 
     function isStaffAdmin() {
@@ -31,15 +52,33 @@ service cloud.firestore {
         && (
           request.auth.token.admin == true
           || request.auth.token.role in ['owner', 'admin', 'super']
-          || request.auth.token.email in [
-            'adminkmd@web-site-kmd.firebaseapp.com',
-            'jameskmd@web-site-kmd.firebaseapp.com'
-          ]
+          || isLegacyStaffAccount()
           || (
             isListedStaff()
-            && get(/databases/$(database)/documents/staff_users/$(request.auth.token.email)).data.role in ['owner', 'admin', 'super']
+            && get(/databases/$(database)/documents/staff_users/$(authEmail())).data.role in ['owner', 'admin', 'super']
           )
         );
+    }
+
+    // Matches canUseWebsiteAdmin() in src/utils/teacherAuth.ts: owner, admin, super, editor.
+    function isWebsiteEditor() {
+      return isStaffAdmin()
+        || (
+          request.auth != null
+          && (
+            request.auth.token.role == 'editor'
+            || (
+              isListedStaff()
+              && get(/databases/$(database)/documents/staff_users/$(authEmail())).data.role == 'editor'
+            )
+          )
+        );
+    }
+
+    // SGS grading switch: teachers may write academic scores only while entry is open.
+    function isGradingEntryOpen() {
+      return !exists(/databases/$(database)/documents/config/grading_status_2569)
+        || get(/databases/$(database)/documents/config/grading_status_2569).data.entryOpen != false;
     }
 
     function isStringBetween(value, min, max) {
@@ -75,75 +114,128 @@ service cloud.firestore {
         && isStringBetween(request.resource.data.relation, 1, 120)
         && isStringBetween(request.resource.data.detail, 1, 1200)
         && request.resource.data.status == 'new'
-        && request.resource.data.source == 'privacy-page';
+        && request.resource.data.source == 'privacy-page'
+        && (!('path' in request.resource.data) || isStringBetween(request.resource.data.path, 0, 300))
+        && (!('userAgent' in request.resource.data) || isStringBetween(request.resource.data.userAgent, 0, 500))
+        && request.resource.data.createdAt == request.time;
     }
 
-    // Staff allowlist used by Google Sign-In. Document ID must match auth email.
+    // Staff allowlist used by Google Sign-In. Document ID must match normalized auth email.
     match /staff_users/{email} {
-      allow get: if hasAuthEmail() && (email == request.auth.token.email || isStaffAdmin());
+      allow get: if isStaffAdmin()
+        || (hasVerifiedAuthEmail() && email.lower() == authEmail());
       allow list, create, update, delete: if isStaffAdmin();
     }
 
-    // การนิเทศภายใน: admin บันทึก ครูอ่านได้เฉพาะผลของตนเอง (teacherEmail = อีเมลบัญชี)
+    // การนิเทศภายใน: admin บันทึก ครูอ่านได้เฉพาะผลของตนเอง (teacherEmail = อีเมลบัญชีตัวพิมพ์เล็ก)
     match /supervisions/{id} {
       allow read: if isStaffAdmin()
-        || (isStaff() && resource.data.teacherEmail == request.auth.token.email.lower());
+        || (isStaff() && hasAuthEmail() && resource.data.teacherEmail == authEmail());
       allow write: if isStaffAdmin();
     }
 
-    // Public website content. Writes still require a real Firebase Auth staff user.
+    // Public website content. Writes restricted to website editors and admins.
     match /posts/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
     match /personnel/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
     // ครูโรงเรียนสาขา — ข้อมูลสำหรับแสดงบนหน้าบุคลากรเท่านั้น
     // เก็บแยกจาก personnel เพื่อไม่ให้ปนกับบุคลากรและระบบงานของโรงเรียนหลัก
     match /branch_personnel/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
     match /highlights/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
     match /activities/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
     match /pages/{documentId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isWebsiteEditor();
     }
 
+    // Shared configuration documents.
+    // - Public read: school_info, home_assets, students_count, timetable
+    // - Staff read: all config documents (rosters, scores, behavior, home visits, janitor roster, etc.)
+    // - Website editor write: school_info, home_assets, students_count
+    // - Teacher/staff write: teacher operational config docs (scores while open, plans, behavior,
+    //   home visits, janitor roster per commit bab4138, daily lunch/duty)
+    // - Admin-only write: attendance_classes, timetable, grading_status_*, substitute_alerts, etc.
     match /config/{documentId} {
-      allow read: if documentId in ['school_info', 'home_assets', 'students_count', 'timetable'];
-      allow write: if isStaff();
+      allow read: if isStaff()
+        || documentId in ['school_info', 'home_assets', 'students_count', 'timetable'];
+      allow write: if isStaffAdmin()
+        || (
+          isWebsiteEditor()
+          && documentId in ['school_info', 'home_assets', 'students_count']
+        )
+        || (
+          isStaff()
+          && (
+            documentId in [
+              'behavior_logs',
+              'home_visits',
+              'janitor_roster',
+              'daily_lunch',
+              'daily_duty'
+            ]
+            || documentId.matches('^assessment_plans_[0-9]{4}$')
+            || (
+              (
+                documentId.matches('^academic_scores_[0-9]{4}$')
+                || documentId.matches('^academic_data_[0-9]{4}$')
+              )
+              && isGradingEntryOpen()
+            )
+          )
+        );
     }
 
-    // Public result metadata contains no per-student records.
+    // Public result metadata contains no per-student records. Publishing is admin-only.
     match /result_announcements/{announcementId} {
       allow read: if true;
-      allow write: if isStaff();
+      allow write: if isStaffAdmin();
     }
 
-    // Public lookup is single-document only; collection listing is staff-only.
+    // Public lookup is single-document only; collection listing is staff-only; publishing is admin-only.
     match /result_lookup/{lookupId} {
       allow get: if isStaff() || resource.data.visible == true;
       allow list: if isStaff();
-      allow write: if isStaff();
+      allow write: if isStaffAdmin();
     }
 
-    // Sensitive school operations data.
+    match /results/{documentId} {
+      allow read: if isStaff();
+      allow write: if isStaffAdmin();
+    }
+
+    // ปฏิทินเปิด-ปิดโรงเรียน (วันเรียนชดเชย / ปิดกรณีพิเศษ)
+    // เปิดให้อ่านสาธารณะเพราะผู้ปกครองควรเห็นว่าวันไหนโรงเรียนเปิด แก้ไขเฉพาะผู้ดูแลระบบ
+    match /school_calendar/{documentId} {
+      allow read: if true;
+      allow write: if isStaffAdmin();
+    }
+
+    // Sensitive school operations data (teachers & staff).
     match /attendance/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    // บันทึกกิจกรรมโฮมรูมรายวัน (ข้อมูลภายในโรงเรียน)
+    match /homeroom/{documentId} {
       allow read, write: if isStaff();
     }
 
@@ -155,30 +247,64 @@ service cloud.firestore {
       allow read, write: if isStaff();
     }
 
+    match /log_plc/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    match /log_media/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    match /log_lesson_plan/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    match /log_remedial/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    match /log_project/{documentId} {
+      allow read, write: if isStaff();
+    }
+
     match /teacher_leaves/{documentId} {
       allow read, write: if isStaff();
     }
 
-    // บันทึกกิจกรรมโฮมรูมรายวัน (ข้อมูลภายในโรงเรียน)
-    match /homeroom/{documentId} {
+    match /teacher_trainings/{documentId} {
       allow read, write: if isStaff();
     }
 
-    // ปฏิทินเปิด-ปิดโรงเรียน (วันเรียนชดเชย / ปิดกรณีพิเศษ)
-    // เปิดให้อ่านสาธารณะเพราะผู้ปกครองควรเห็นว่าวันไหนโรงเรียนเปิด
-    match /school_calendar/{documentId} {
-      allow read: if true;
-      allow write: if isStaff();
-    }
-
-    // ข้อมูลส่วนบุคคลนักเรียนจาก DMC (เลขบัตร ที่อยู่ ผู้ปกครอง สุขภาพ) — เฉพาะครู
-    match /student_details/{documentId} {
+    // ชุมนุม: การสร้าง/แก้รายชื่อชุมนุมเฉพาะแอดมิน (ManageClubs ใช้ AdminOnly)
+    // ครูที่ปรึกษาเช็คชื่อและประเมินผลใน club_attendance / club_evaluations
+    match /clubs/{documentId} {
       allow read: if isStaff();
       allow write: if isStaffAdmin();
     }
 
-    match /results/{documentId} {
+    match /club_attendance/{documentId} {
       allow read, write: if isStaff();
+    }
+
+    match /club_evaluations/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    // งานนักการภารโรง: ครูทุกคนบันทึกและประเมินได้ตาม commit bab4138
+    match /janitor_tasks/{documentId} {
+      allow read, write: if isStaff();
+    }
+
+    // ข้อมูลรายวิชา (หากมีการใช้งานในระบบ)
+    match /subjects/{documentId} {
+      allow read: if isStaff();
+      allow write: if isStaffAdmin();
+    }
+
+    // ข้อมูลส่วนบุคคลนักเรียนจาก DMC (เลขบัตร ที่อยู่ ผู้ปกครอง สุขภาพ) — เฉพาะครูอ่าน แอดมินเขียน
+    match /student_details/{documentId} {
+      allow read: if isStaff();
+      allow write: if isStaffAdmin();
     }
 
     // PDPA workflow and evidence records.
@@ -188,7 +314,10 @@ service cloud.firestore {
     }
 
     match /pdpa_consents/{documentId} {
-      allow create, update: if isStaff()
+      allow create: if isStaff()
+        && request.resource.data.actorUid == request.auth.uid;
+      allow update: if isStaff()
+        && resource.data.actorUid == request.auth.uid
         && request.resource.data.actorUid == request.auth.uid;
       allow get: if isStaffAdmin()
         || (isStaff() && resource.data.actorUid == request.auth.uid);
@@ -206,9 +335,9 @@ service cloud.firestore {
       allow read, write: if isStaffAdmin();
     }
 
-    // Default: anything not explicitly public is staff-only.
+    // Default deny: any collection not explicitly matched above is blocked.
     match /{document=**} {
-      allow read, write: if isStaff();
+      allow read, write: if false;
     }
   }
 }

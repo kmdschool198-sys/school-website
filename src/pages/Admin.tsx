@@ -1,4 +1,5 @@
 import { useState, useEffect, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Settings,
   Users,
@@ -60,6 +61,7 @@ import {
   canUseWebsiteAdmin,
   clearAuth,
   getAuthorizedStaffProfile,
+  isLegacySyntheticEmail,
   resolveStaffEmail,
   roleFromClaim,
   roleLabel,
@@ -208,7 +210,11 @@ function adminLoginErrorMessage(error: unknown, fallback: string) {
   return fallback;
 }
 
-async function getAdminAccess(user: User): Promise<{ allowed: boolean; profile: StaffProfile | null }> {
+async function getAdminAccess(user: User): Promise<{
+  allowed: boolean;
+  isStaff: boolean;
+  profile: StaffProfile | null;
+}> {
   let token;
   try {
     token = await getIdTokenResult(user, true);
@@ -223,19 +229,26 @@ async function getAdminAccess(user: User): Promise<{ allowed: boolean; profile: 
   const claimRole = roleFromClaim(token.claims.role);
   const isAdminClaim = token.claims.admin === true || canUseWebsiteAdmin(claimRole);
   const isAdminProfile = canUseWebsiteAdmin(staffProfile?.role);
-  const isAdminEmailFallback = ADMIN_EMAILS.includes(user.email || '');
+  const normalizedEmail = (user.email || '').trim().toLowerCase();
+  const isAdminEmailFallback =
+    (user.emailVerified === true || isLegacySyntheticEmail(normalizedEmail))
+    && ADMIN_EMAILS.some(email => email.trim().toLowerCase() === normalizedEmail);
   const fallbackProfile: StaffProfile | null = isAdminEmailFallback
     ? {
-        email: user.email || '',
+        email: normalizedEmail,
         role: 'owner',
-        name: user.displayName || user.email || 'ผู้ดูแลระบบ',
+        name: user.displayName || normalizedEmail || 'ผู้ดูแลระบบ',
         active: true,
       }
     : null;
 
+  const allowed = isAdminClaim || isAdminProfile || isAdminEmailFallback;
+  const profile = staffProfile || fallbackProfile;
+
   return {
-    allowed: isAdminClaim || isAdminProfile || isAdminEmailFallback,
-    profile: staffProfile || fallbackProfile,
+    allowed,
+    isStaff: allowed || Boolean(staffProfile),
+    profile,
   };
 }
 
@@ -372,11 +385,17 @@ function Admin() {
     const unsubscribe = onAuthStateChanged(auth, async user => {
       setAuthChecking(true);
       try {
-        const access = user ? await getAdminAccess(user) : { allowed: false, profile: null };
-        if (!access.allowed && user) await signOut(auth);
+        const access = user
+          ? await getAdminAccess(user)
+          : { allowed: false, isStaff: false, profile: null };
+        // Keep authorized regular teachers signed in so visiting /admin does not kick them out of /teacher-hub.
+        // Only sign out accounts that are not authorized staff at all.
+        if (!access.isStaff && user) {
+          await signOut(auth);
+        }
         if (alive) {
           setIsLoggedIn(access.allowed);
-          setCurrentStaff(access.profile);
+          setCurrentStaff(access.isStaff ? access.profile : null);
         }
       } catch (error) {
         console.error('Unable to verify admin auth state', error);
@@ -721,6 +740,11 @@ function Admin() {
       const credential = await signInWithEmailAndPassword(auth, resolveAdminEmail(username), password);
       const access = await getAdminAccess(credential.user);
       if (!access.allowed) {
+        if (access.isStaff) {
+          setIsLoggedIn(false);
+          setCurrentStaff(access.profile);
+          return;
+        }
         await signOut(auth);
         setLoginError('บัญชีนี้ยังไม่มีสิทธิ์เข้า Admin หรือยังไม่ได้ตั้ง role เป็น Owner/Admin/Editor');
         return;
@@ -744,6 +768,11 @@ function Admin() {
       const credential = await signInWithPopup(auth, provider);
       const access = await getAdminAccess(credential.user);
       if (!access.allowed) {
+        if (access.isStaff) {
+          setIsLoggedIn(false);
+          setCurrentStaff(access.profile);
+          return;
+        }
         await signOut(auth);
         setLoginError('อีเมล Google นี้ยังไม่ได้อยู่ในรายชื่อผู้ใช้ หรือ role ยังไม่ใช่ Owner/Admin/Editor');
         return;
@@ -1172,6 +1201,38 @@ function Admin() {
           <ShieldCheck size={48} className="text-warning mb-3 mx-auto" style={{ color: '#FF6A01' }} />
           <h3 className="fw-bold">จัดการเว็บไซต์ (ผู้ดูแลระบบ)</h3>
           <p className="text-muted mb-0">กำลังตรวจสอบสิทธิผู้ใช้งาน...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isLoggedIn && currentStaff) {
+    return (
+      <div className="admin-login-layout" style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'linear-gradient(135deg, #FF6A00 0%, #FFD400 100%)', padding: '1rem' }}>
+        <div className="card shadow-lg p-5 text-center" style={{ maxWidth: '460px', width: '100%', borderRadius: '32px', border: 'none', background: 'rgba(255,255,255,0.95)', backdropFilter: 'blur(20px)' }}>
+          <ShieldCheck size={48} className="mb-3 mx-auto" style={{ color: '#FF6A01' }} />
+          <h3 className="fw-bold mb-2">สำหรับผู้ดูแลระบบ/บรรณาธิการเท่านั้น</h3>
+          <p className="text-muted small mb-3">
+            บัญชี <strong>{currentStaff.name}</strong> ({currentStaff.email}) มีสิทธิ์ระดับ{' '}
+            <span className="badge text-bg-light border">{roleLabel(currentStaff.role)}</span>{' '}
+            สามารถใช้งานระบบงานครูได้ตามปกติ แต่ไม่สามารถเข้าหน้าจัดการเว็บไซต์ได้
+          </p>
+          <div className="d-grid gap-2">
+            <Link
+              to="/teacher-hub"
+              className="btn py-3 rounded-4 fw-bold text-white text-decoration-none"
+              style={{ background: 'linear-gradient(135deg,#0F172A,#1E3A8A)' }}
+            >
+              กลับหน้าระบบครู (Teacher Hub)
+            </Link>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="btn btn-outline-secondary py-2 rounded-4 fw-semibold d-inline-flex align-items-center justify-content-center gap-2"
+            >
+              <LogOut size={15} /> ออกจากระบบเพื่อสลับบัญชี
+            </button>
+          </div>
         </div>
       </div>
     );
