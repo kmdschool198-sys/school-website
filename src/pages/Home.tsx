@@ -17,6 +17,7 @@ import CountUp from '../components/CountUp';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, SCHOOL_EMAIL, SCHOOL_PHONE } from '../config/siteLinks';
 import { DEFAULT_ACTIVITIES, COLOR_ACTIVITY, COLOR_BUDDHIST } from '../data/defaultActivities';
 import { todayIso } from '../utils/dates';
+import { useSignedIn } from '../utils/useSignedIn';
 
 // Orange that keeps text readable: white on it and it on white are both above 4.5:1.
 // The bright brand orange (#FF6A01) stays for decoration only.
@@ -84,6 +85,7 @@ interface Highlight {
 }
 
 function Home() {
+  const signedIn = useSignedIn();
   const [posts, setPosts] = useState<HomePost[]>([]);
   const [heroSlides, setHeroSlides] = useState<string[]>([]);
   const [schoolInfo, setSchoolInfo] = useState<any>(null);
@@ -99,17 +101,17 @@ function Home() {
   useEffect(() => {
     getDoc(doc(db, 'config', 'home_assets')).then(snap => {
       if (snap.exists()) setSchoolInfo((prev: any) => ({ ...prev, ...snap.data() }));
-    });
+    }).catch(() => {});
     getDoc(doc(db, 'config', 'school_info')).then(snap => {
       if (snap.exists()) setSchoolInfo((prev: Record<string, any>) => ({ ...prev, ...snap.data() }));
-    });
+    }).catch(() => {});
 
     const hq = query(collection(db, 'highlights'), orderBy('order', 'asc'));
     const unsubH = onSnapshot(hq, snap => {
       const items: Highlight[] = [];
       snap.forEach(d => items.push({ id: d.id, ...(d.data() as any) }));
       setHighlights(items);
-    });
+    }, () => {});
 
     const q = query(collection(db, 'posts'));
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -151,7 +153,7 @@ function Home() {
       const merged = [...DEFAULT_ACTIVITIES.filter(a => !ids.has(a.id)), ...arr];
       merged.forEach(a => { if (!a.color && !a.isHoliday) a.color = COLOR_ACTIVITY; });
       setActivities(merged);
-    });
+    }, () => {});
 
     const unsubPersonnel = onSnapshot(collection(db, 'personnel'), snap => {
       setPersonnelCount(snap.size);
@@ -246,9 +248,11 @@ function Home() {
               <Link to="/calendar" style={{ background: 'rgba(15,23,42,0.35)', color: 'white', padding: '1rem 2.25rem', border: '2px solid rgba(255,255,255,0.7)', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 700, textDecoration: 'none' }}>
                 ปฏิทินกิจกรรม
               </Link>
-              <Link to="/teacher-hub" style={{ background: 'rgba(255,255,255,0.94)', color: '#7C2D12', padding: '1rem 2rem', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 800, textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <School size={20} /> ระบบครู
-              </Link>
+              {signedIn && (
+                <Link to="/teacher-hub" style={{ background: 'rgba(255,255,255,0.94)', color: '#7C2D12', padding: '1rem 2rem', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 800, textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <School size={20} /> ระบบครู
+                </Link>
+              )}
             </div>
 
             {heroSlides.length > 1 && (

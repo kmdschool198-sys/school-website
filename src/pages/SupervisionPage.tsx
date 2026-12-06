@@ -10,6 +10,7 @@ import DriveImage from '../components/DriveImage';
 import { OfficialDocument, OfficialHeader } from '../components/print/Official';
 import { officialTd, officialTdLeft, officialTh } from '../components/print/officialStyles';
 import { OFFICIAL_PERSONNEL, normalizePersonName } from '../data/personnelRoster';
+import { usePersonnel, type PersonnelRef } from '../utils/usePersonnel';
 import { STAFF_USERS_COLLECTION, canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
 import {
   SUPERVISION_ASPECTS, SUPERVISION_COLLECTION, SUPERVISION_LEVELS, SUPERVISION_ROUNDS,
@@ -33,18 +34,50 @@ const todayIso = () => {
 };
 const levelColor = (percent: number) => supervisionLevel(percent).color;
 
-/** ครูผู้รับการนิเทศ: จากรายชื่อบุคลากรของโรงเรียน (ครูเท่านั้น ไม่รวมผู้บริหาร/ธุรการ) */
+/** ครูผู้รับการนิเทศ: จากทะเบียนบุคลากรจริงใน Firestore (fallback เป็นรายชื่อทางการเมื่อยังไม่มีข้อมูล) */
 interface TeacherOption { key: string; name: string; email: string }
+type PersonnelWithPos = PersonnelRef & { positionNumber?: string };
 
 const displayName = (name: string) => name.replace(/^(นางสาว|นาง|นาย)\s+/, '$1').replace(/\s+/g, ' ').trim();
 
-/** key = เลขที่ตำแหน่ง จึงบันทึกผลได้แม้ครูยังไม่มี Gmail; อีเมลจับคู่จากบัญชีผู้ใช้ด้วยชื่อ */
-function officialTeachers(staff: Array<{ email: string; name: string }>): TeacherOption[] {
+/** key = เลขที่ตำแหน่ง (หรือรหัสเอกสารบุคลากร) จึงบันทึกผลได้แม้ครูยังไม่มี Gmail; อีเมลจับคู่จากบัญชีผู้ใช้ด้วยชื่อ */
+function buildTeacherList(
+  liveTeachers: PersonnelWithPos[],
+  staff: Array<{ email: string; name: string }>,
+): TeacherOption[] {
+  if (liveTeachers.length > 0) {
+    return liveTeachers.map(p => {
+      const normName = normalizePersonName(p.name);
+      const official = OFFICIAL_PERSONNEL.find(o => normalizePersonName(o.name) === normName);
+      const posNum = p.positionNumber || official?.posNum;
+      const staffEmail = staff.find(s => normalizePersonName(s.name) === normName)?.email || '';
+      return {
+        key: posNum ? `pos${posNum}` : `per_${p.id}`,
+        name: displayName(p.name),
+        email: normalizeEmail(p.email || staffEmail),
+      };
+    });
+  }
   return OFFICIAL_PERSONNEL.filter(p => p.cat === 'teacher').map(p => ({
     key: `pos${p.posNum}`,
     name: displayName(p.name),
     email: staff.find(s => normalizePersonName(s.name) === normalizePersonName(p.name))?.email || '',
   }));
+}
+
+/** ตรวจสอบว่าครูเป้าหมายคือคนเดียวกับผู้ดูแลระบบที่กำลังล็อกอินอยู่หรือไม่ (จับคู่จากอีเมลหรือชื่อ) */
+function isSamePerson(
+  target: { email?: string; name?: string },
+  selfEmail: string,
+  selfName: string,
+): boolean {
+  const normSelfEmail = normalizeEmail(selfEmail);
+  const normTargetEmail = normalizeEmail(target.email || '');
+  if (normSelfEmail && normTargetEmail && normSelfEmail === normTargetEmail) return true;
+  const normSelfName = normalizePersonName(selfName);
+  const normTargetName = normalizePersonName(target.name || '');
+  if (normSelfName && normTargetName && normSelfName === normTargetName) return true;
+  return false;
 }
 
 const card: CSSProperties = { background: '#fff', borderRadius: 16, border: '1px solid #E2E8F0', padding: 20, marginBottom: 18 };
@@ -504,15 +537,33 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
     }).catch(err => console.error('staff list failed', err));
   }, []);
 
-  // ครูที่แสดงในตาราง: ครูตามรายชื่อบุคลากรของโรงเรียนเท่านั้น
-  const teachers = useMemo(() => officialTeachers(staff), [staff]);
+  const liveTeachers = usePersonnel('teacher') as PersonnelWithPos[];
+  // ครูที่แสดงในตาราง: ครูจากทะเบียนบุคลากรจริง (category === 'teacher') และ fallback เป็น OFFICIAL_PERSONNEL
+  const teachers = useMemo(() => buildTeacherList(liveTeachers, staff), [liveTeachers, staff]);
+  // ผู้ดูแลระบบที่มีรายชื่อเป็นครูด้วยไม่สามารถบันทึก/แก้ไขผลการนิเทศของตนเองได้
+  const editableTeachers = useMemo(
+    () => teachers.filter(t => !isSamePerson(t, adminEmail, adminName)),
+    [teachers, adminEmail, adminName]
+  );
   const keyOf = (r: SupervisionRecord) => r.teacherKey || r.teacherEmail;
   const recordFor = (key: string, round: SupervisionRound) => records.find(r => keyOf(r) === key && r.round === round);
 
   const openCell = (t: TeacherOption, round: SupervisionRound) => {
     const r = recordFor(t.key, round);
+    const isSelf = isSamePerson(t, adminEmail, adminName);
     setMsg(null);
-    if (r) { setViewing(r); setDraft(null); } else { setDraft(emptyDraft(round, t)); setViewing(null); }
+    if (r) {
+      setViewing(r);
+      setDraft(null);
+    } else if (isSelf) {
+      setDraft(null);
+      setViewing(null);
+      setMsg({ ok: false, text: 'ไม่สามารถบันทึกหรือแก้ไขผลการนิเทศของตนเองได้ — ต้องให้ผู้ดูแลระบบหรือคณะกรรมการท่านอื่นเป็นผู้บันทึก' });
+      return;
+    } else {
+      setDraft(emptyDraft(round, t));
+      setViewing(null);
+    }
     setTimeout(() => document.getElementById('sup-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
   };
 
@@ -553,17 +604,32 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                 {teachers.length === 0 && <tr><td style={td} colSpan={6}>ยังไม่มีรายชื่อครู (เพิ่มได้ที่ จัดการเว็บไซต์ › ผู้ใช้งาน) หรือกด "บันทึกผลการนิเทศ" แล้วกรอกอีเมลครู</td></tr>}
                 {teachers.map(t => {
                   const s = summarizeSupervision(records.filter(r => keyOf(r) === t.key), year);
+                  const isSelf = isSamePerson(t, adminEmail, adminName);
                   return (
                     <tr key={t.key}>
                       <td style={{ ...td, textAlign: 'left' }}>
-                        <div style={{ fontWeight: 700 }}>{t.name}</div>
+                        <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span>{t.name}</span>
+                          {isSelf && (
+                            <span style={{ fontSize: 11, fontWeight: 700, color: '#92400E', background: '#FEF3C7', padding: '1px 7px', borderRadius: 999 }}>
+                              ตนเอง (ดูผลเท่านั้น)
+                            </span>
+                          )}
+                        </div>
                         <div style={{ fontSize: 12, color: t.email ? '#94A3B8' : '#B45309' }}>{t.email || 'ยังไม่มี Gmail (ครูยังเปิดดูผลเองไม่ได้)'}</div>
                       </td>
                       {s.rounds.map(({ round, record }) => (
-                        <td key={round} style={{ ...td, cursor: 'pointer' }} onClick={() => openCell(t, round)}>
+                        <td
+                          key={round}
+                          style={{ ...td, cursor: record || !isSelf ? 'pointer' : 'not-allowed' }}
+                          title={!record && isSelf ? 'ไม่สามารถบันทึกผลการนิเทศของตนเองได้' : undefined}
+                          onClick={() => openCell(t, round)}
+                        >
                           {record
                             ? <span style={{ fontWeight: 800, color: levelColor(record.percent) }}>{formatPercent(record.percent)}</span>
-                            : <span style={{ color: '#7C3AED', fontWeight: 600 }}>+ บันทึก</span>}
+                            : isSelf
+                              ? <span style={{ color: '#94A3B8', fontSize: 12 }}>-</span>
+                              : <span style={{ color: '#7C3AED', fontWeight: 600 }}>+ บันทึก</span>}
                         </td>
                       ))}
                       <td style={{ ...td, fontWeight: 800, color: s.averagePercent === null ? '#94A3B8' : levelColor(s.averagePercent) }}>
@@ -583,13 +649,25 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
         )}
 
         <div id="sup-panel">
-          {viewing && !draft && (
+          {viewing && !draft && (() => {
+            const viewingIsSelf = isSamePerson(
+              { email: viewing.teacherEmail, name: viewing.teacherName },
+              adminEmail,
+              adminName,
+            );
+            return (
             <div style={card}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: 17 }}>{viewing.teacherName}</div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                   <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์</button>
-                  <button onClick={() => { setDraft(draftFromRecord(viewing)); }} style={btn('#7C3AED')}><Pencil size={16} /> แก้ไข</button>
+                  {viewingIsSelf ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', padding: '7px 12px', borderRadius: 10, background: '#FEF3C7', color: '#92400E', fontSize: 13, fontWeight: 700 }}>
+                      🔒 ดูผลของตนเองเท่านั้น (แก้ไขไม่ได้)
+                    </span>
+                  ) : (
+                    <button onClick={() => { setDraft(draftFromRecord(viewing)); }} style={btn('#7C3AED')}><Pencil size={16} /> แก้ไข</button>
+                  )}
                   <button onClick={() => setViewing(null)} style={btn('#F1F5F9', '#334155')}><X size={16} /> ปิด</button>
                 </div>
               </div>
@@ -602,19 +680,24 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
               <div style={{ height: 18 }} />
               <RecordDetail record={viewing} />
             </div>
-          )}
+            );
+          })()}
           {draft && (
             <EntryForm
               key={`${draft.teacherKey}_${draft.round}`}
               initial={draft}
               year={year}
-              staff={teachers}
+              staff={editableTeachers}
               records={records}
               saving={saving}
               onCancel={() => setDraft(null)}
               onSave={async d => {
                 const teacher = teachers.find(t => t.key === d.teacherKey);
                 if (!teacher) { setMsg({ ok: false, text: 'กรุณาเลือกครูผู้รับการนิเทศ' }); return; }
+                if (isSamePerson(teacher, adminEmail, adminName)) {
+                  setMsg({ ok: false, text: 'ไม่สามารถบันทึกหรือแก้ไขผลการนิเทศของตนเองได้' });
+                  return;
+                }
                 // อีเมลล่าสุดจากบัญชีผู้ใช้: ครูที่เพิ่งได้ Gmail จะเห็นผลหลังบันทึกครั้งถัดไป
                 const email = normalizeEmail(teacher.email);
                 const result = scoreSupervision(d.aspect, d.scores);
@@ -646,6 +729,10 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                 }
               }}
               onDelete={async d => {
+                if (isSamePerson({ email: d.teacherEmail, name: d.teacherName }, adminEmail, adminName)) {
+                  setMsg({ ok: false, text: 'ไม่สามารถลบผลการนิเทศของตนเองได้' });
+                  return;
+                }
                 const id = supervisionDocId(year, d.teacherKey, d.round);
                 if (!window.confirm(`ลบผลการนิเทศครั้งที่ ${d.round} ของ ${d.teacherName}?`)) return;
                 try {

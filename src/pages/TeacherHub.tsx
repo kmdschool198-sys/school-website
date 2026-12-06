@@ -5,11 +5,13 @@ import { db } from '../firebase';
 import {
   User, Layers, CheckSquare, BarChart3, Users, Search, Pin, PinOff, ShieldCheck,
 } from 'lucide-react';
-import { useTeacherAuth } from '../utils/teacherAuth';
+import { canManageStaffUsers, canUseWebsiteAdmin, useTeacherAuth, type Role } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { SCHOOL_NAME } from '../config/siteLinks';
+
+type AppAccess = 'all' | 'admin' | 'websiteAdmin';
 
 interface SmartAppIcon {
   id: string;
@@ -20,6 +22,13 @@ interface SmartAppIcon {
   emoji: string;
   gradient: string;
   badge?: string;
+  access?: AppAccess;
+}
+
+function canSeeApp(access: AppAccess | undefined, role: Role): boolean {
+  if (access === 'admin') return canManageStaffUsers(role);
+  if (access === 'websiteAdmin') return canUseWebsiteAdmin(role);
+  return true;
 }
 
 const PIN_STORAGE_KEY = 'kmd_teacher_hub_pinned_apps_v1';
@@ -37,10 +46,12 @@ const SMART_APPS: SmartAppIcon[] = [
   { id: 'porpor5', to: '/porpor5', label: 'บันทึก ปพ.5', subtitle: 'คะแนนรายตัวชี้วัด แบบ SGS', category: 'academic', emoji: '📝', gradient: 'linear-gradient(135deg,#0284C7,#0369A1)', badge: 'A4' },
   { id: 'academic-summary', to: '/academic-summary', label: 'สรุปผลสัมฤทธิ์', subtitle: 'แยก 8 กลุ่มสาระฯ', category: 'academic', emoji: '📊', gradient: 'linear-gradient(135deg,#F59E0B,#D97706)' },
   { id: 'supervision', to: '/supervision', label: 'การนิเทศภายใน', subtitle: 'ผลนิเทศ 3 ครั้ง/ปี', category: 'print_admin', emoji: '📋', gradient: 'linear-gradient(135deg,#8B5CF6,#6D28D9)', badge: 'ใหม่' },
+  { id: 'executive', to: '/executive', label: 'แดชบอร์ดผู้บริหาร', subtitle: 'ภาพรวมโรงเรียนรายวัน', category: 'print_admin', emoji: '🏛️', gradient: 'linear-gradient(135deg,#7C3AED,#5B21B6)' },
   { id: 'print-hub', to: '/print-hub', label: 'ศูนย์รวมการพิมพ์', subtitle: 'One-Stop Print Hub', category: 'print_admin', emoji: '🖨️', gradient: 'linear-gradient(135deg,#BE123C,#9F1239)' },
   { id: 'behavior', to: '/behavior', label: 'ความประพฤติ', subtitle: 'ตัด-เพิ่มแต้ม/ใบเตือน', category: 'student', emoji: '🛡️', gradient: 'linear-gradient(135deg,#DC2626,#991B1B)' },
   { id: 'lunch', to: '/lunch', label: 'อาหารกลางวัน', subtitle: 'นับจากเช็คชื่อ · งบ 22 บ.', category: 'daily', emoji: '🍱', gradient: 'linear-gradient(135deg,#EA580C,#C2410C)' },
   { id: 'duty', to: '/duty', label: 'เวรประจำวัน', subtitle: 'นับจากเช็คชื่อ', category: 'daily', emoji: '🧹', gradient: 'linear-gradient(135deg,#059669,#047857)' },
+  { id: 'janitor-duty', to: '/janitor-duty', label: 'ตารางเวรนักการ', subtitle: 'จัดเวร & รายงานรายสัปดาห์', category: 'print_admin', emoji: '🧰', gradient: 'linear-gradient(135deg,#EA580C,#C2410C)' },
   { id: 'janitor-tasks', to: '/janitor-tasks', label: 'งานนักการภารโรง', subtitle: 'เช็กงานเช้า-บ่าย & รูป', category: 'print_admin', emoji: '🛠️', gradient: 'linear-gradient(135deg,#D97706,#B45309)' },
   { id: 'home-visit', to: '/home-visit', label: 'เยี่ยมบ้านนักเรียน', subtitle: 'คัดกรองทุน กสศ. & รูปบ้าน', category: 'student', emoji: '🏠', gradient: 'linear-gradient(135deg,#059669,#047857)' },
   { id: 'homeroom', to: '/homeroom', label: 'กิจกรรมโฮมรูม', subtitle: 'อบรมหน้าเสาธง/เช้า', category: 'daily', emoji: '🏫', gradient: 'linear-gradient(135deg,#38BDF8,#0284C7)' },
@@ -49,15 +60,15 @@ const SMART_APPS: SmartAppIcon[] = [
   { id: 'saving', to: '/saving', label: 'ระบบออมทรัพย์', subtitle: 'ฝาก-ถอนรายวัน', category: 'daily', emoji: '🐷', gradient: 'linear-gradient(135deg,#34D399,#10B981)' },
   { id: 'body-metrics', to: '/body-metrics', label: 'น้ำหนัก-ส่วนสูง', subtitle: 'คำนวณเกณฑ์ BMI', category: 'student', emoji: '⚖️', gradient: 'linear-gradient(135deg,#14B8A6,#0D9488)' },
   { id: 'club-attendance', to: '/club-attendance', label: 'เช็คชื่อชุมนุม', subtitle: 'ชุมนุม & ลูกเสือ', category: 'student', emoji: '🎯', gradient: 'linear-gradient(135deg,#0D9488,#115E59)' },
-  { id: 'manage-clubs', to: '/manage-clubs', label: 'จัดการชุมนุม', subtitle: 'จัดสมาชิกชุมนุม', category: 'student', emoji: '⚙️', gradient: 'linear-gradient(135deg,#8B5CF6,#7C3AED)' },
+  { id: 'manage-clubs', to: '/manage-clubs', label: 'จัดการชุมนุม', subtitle: 'จัดสมาชิกชุมนุม', category: 'student', emoji: '⚙️', gradient: 'linear-gradient(135deg,#8B5CF6,#7C3AED)', access: 'admin' },
   { id: 'class-dashboard', to: '/class-dashboard', label: 'แดชบอร์ดชั้น', subtitle: 'ภาพรวมประจำห้อง', category: 'student', emoji: '📈', gradient: 'linear-gradient(135deg,#F97316,#EA580C)' },
-  { id: 'manage-roster', to: '/manage-roster', label: 'รายชื่อนักเรียน', subtitle: 'ตรวจสอบทะเบียนชั้น', category: 'student', emoji: '👥', gradient: 'linear-gradient(135deg,#EC4899,#DB2777)' },
+  { id: 'manage-roster', to: '/manage-roster', label: 'รายชื่อนักเรียน', subtitle: 'ตรวจสอบทะเบียนชั้น', category: 'student', emoji: '👥', gradient: 'linear-gradient(135deg,#EC4899,#DB2777)', access: 'admin' },
   { id: 'timetable', to: '/timetable', label: 'ตารางสอน & สอนแทน', subtitle: 'จัดตาราง/จัดสอนแทน 1 คลิก', category: 'academic', emoji: '📅', gradient: 'linear-gradient(135deg,#6366F1,#4F46E5)' },
   { id: 'school-stats-report', to: '/school-stats-report', label: 'สถิติประจำเดือน', subtitle: 'สรุปการมาเรียนทั้ง ร.ร.', category: 'print_admin', emoji: '📋', gradient: 'linear-gradient(135deg,#A855F7,#9333EA)' },
-  { id: 'school-calendar', to: '/school-calendar', label: 'ปฏิทิน ร.ร.', subtitle: 'วันหยุด-เรียนชดเชย', category: 'print_admin', emoji: '🗓️', gradient: 'linear-gradient(135deg,#F43F5E,#E11D48)' },
+  { id: 'school-calendar', to: '/school-calendar', label: 'ปฏิทิน ร.ร.', subtitle: 'วันหยุด-เรียนชดเชย', category: 'print_admin', emoji: '🗓️', gradient: 'linear-gradient(135deg,#F43F5E,#E11D48)', access: 'admin' },
   { id: 'student-record', to: '/student-record', label: 'ผลการเรียนรายคน', subtitle: 'รายปี · ทั้งห้อง · ย้อนหลัง', category: 'academic', emoji: '🎓', gradient: 'linear-gradient(135deg,#7C3AED,#5B21B6)', badge: 'A4' },
   { id: 'remedial', to: '/remedial', label: 'ผลการแก้ตัว', subtitle: 'ปิดบันทึกผล · แก้ 0/ร/มส', category: 'academic', emoji: '🔁', gradient: 'linear-gradient(135deg,#0EA5E9,#0369A1)' },
-  { id: 'admin', to: '/admin', label: 'จัดการเว็บไซต์', subtitle: 'ข่าว สไลด์ บุคลากร สิทธิ์ผู้ใช้', category: 'print_admin', emoji: '🔧', gradient: 'linear-gradient(135deg,#64748B,#475569)' },
+  { id: 'admin', to: '/admin', label: 'จัดการเว็บไซต์', subtitle: 'ข่าว สไลด์ บุคลากร สิทธิ์ผู้ใช้', category: 'print_admin', emoji: '🔧', gradient: 'linear-gradient(135deg,#64748B,#475569)', access: 'websiteAdmin' },
 ];
 
 function readPinnedIds(): string[] {
@@ -90,7 +101,7 @@ export default function TeacherHubPage() {
   return <DashboardView userName={auth.name} role={auth.role} />;
 }
 
-function DashboardView({ userName, role }: { userName: string; role: string }) {
+function DashboardView({ userName, role }: { userName: string; role: Role }) {
   const { classes: unifiedRosters, summary: rosterSummary } = useSchoolRoster();
   const [pinnedIds, setPinnedIds] = useState<string[]>(readPinnedIds);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -123,9 +134,19 @@ function DashboardView({ userName, role }: { userName: string; role: string }) {
     setPinnedIds(curr => (curr.includes(id) ? curr.filter(x => x !== id) : [id, ...curr]));
   };
 
+  const visibleApps = useMemo(
+    () => SMART_APPS.filter(app => canSeeApp(app.access, role)),
+    [role]
+  );
+
+  const visiblePinnedCount = useMemo(
+    () => visibleApps.filter(app => pinnedIds.includes(app.id)).length,
+    [visibleApps, pinnedIds]
+  );
+
   const filteredApps = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return SMART_APPS
+    return visibleApps
       .filter(app => {
         if (activeCategory === 'pinned' && !pinnedIds.includes(app.id)) return false;
         if (activeCategory !== 'all' && activeCategory !== 'pinned' && app.category !== activeCategory) return false;
@@ -142,17 +163,14 @@ function DashboardView({ userName, role }: { userName: string; role: string }) {
         if (bPinned) return 1;
         return 0;
       });
-  }, [pinnedIds, searchQuery, activeCategory]);
+  }, [visibleApps, pinnedIds, searchQuery, activeCategory]);
 
   // Compute live student counts & today's attendance per room (Unified Single Source of Truth)
   const stats = useMemo(() => {
-    let checkedRoomsCount = 0;
-
     const roomBars = unifiedRosters.map(rm => {
       const total = rm.totalCount;
       const attDoc = todayAttDocs.find(d => d.classId === rm.classId);
       const isChecked = !!(attDoc && attDoc.records && Object.keys(attDoc.records).length > 0);
-      if (isChecked) checkedRoomsCount += 1;
 
       let presentCount = total;
       if (isChecked && attDoc) {
@@ -169,6 +187,8 @@ function DashboardView({ userName, role }: { userName: string; role: string }) {
         isChecked,
       };
     });
+
+    const checkedRoomsCount = roomBars.filter(b => b.isChecked).length;
 
     return {
       male: rosterSummary.totalMale,
@@ -308,8 +328,8 @@ function DashboardView({ userName, role }: { userName: string; role: string }) {
         {/* Category Filter Pills */}
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 18 }}>
           {([
-            ['all', `ทั้งหมด (${SMART_APPS.length})`],
-            ['pinned', `ปักหมุด (${pinnedIds.length})`],
+            ['all', `ทั้งหมด (${visibleApps.length})`],
+            ['pinned', `ปักหมุด (${visiblePinnedCount})`],
             ['daily', CATEGORY_LABELS.daily],
             ['academic', CATEGORY_LABELS.academic],
             ['student', CATEGORY_LABELS.student],

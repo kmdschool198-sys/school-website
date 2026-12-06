@@ -51,7 +51,30 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
     return () => { cancelled = true; };
   }, [currentYear]);
 
-  if (!cls) return <SmartSchoolLayout pageTitle="ผลการเรียนรายบุคคล"><p>กำลังโหลด…</p></SmartSchoolLayout>;
+  if (!cls) {
+    const stillLoading = allClasses.length === 0;
+    return (
+      <SmartSchoolLayout pageTitle="ผลการเรียนรายบุคคล">
+        <div style={{
+          ...card,
+          maxWidth: 560,
+          margin: '28px auto',
+          padding: '32px 24px',
+          textAlign: 'center',
+          border: '1px solid #E2E8F0',
+        }}>
+          <h2 style={{ ...h2, fontSize: '1.1rem', marginBottom: 8 }}>
+            {stillLoading ? 'กำลังโหลดรายชื่อชั้นเรียน…' : 'ยังไม่มีห้องเรียนที่ท่านรับผิดชอบ'}
+          </h2>
+          <p style={{ ...muted, margin: 0, lineHeight: 1.65 }}>
+            {stillLoading
+              ? 'กรุณารอสักครู่ ระบบกำลังดึงข้อมูลชั้นเรียน'
+              : 'หน้านี้แสดงเฉพาะชั้นเรียนที่ท่านเป็นครูประจำชั้นหรือมีรายวิชาที่สอน หากยังไม่มีข้อมูล กรุณาแจ้งผู้ดูแลระบบเพื่อตรวจสอบรายชื่อครูประจำชั้นและรายวิชาผู้สอน'}
+          </p>
+        </div>
+      </SmartSchoolLayout>
+    );
+  }
 
   const classSummary = cls.students.map(st => {
     const rows = yearRows(cls, st);

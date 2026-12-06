@@ -20,6 +20,7 @@ import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import DriveImage from './DriveImage';
 import { GOOGLE_SITE_URL, VERCEL_APP_URL, SCHOOL_EMAIL, SCHOOL_PHONE, SCHOOL_NAME, SCHOOL_ADDRESS, SCHOOL_FACEBOOK_URL } from '../config/siteLinks';
+import { useSignedIn } from '../utils/useSignedIn';
 
 // TikTok icon (lucide doesn't have one)
 const TikTokIcon = ({ size = 18 }: { size?: number }) => (
@@ -29,6 +30,7 @@ const TikTokIcon = ({ size = 18 }: { size?: number }) => (
 );
 
 export default function Footer() {
+  const signedIn = useSignedIn();
   const [info, setInfo] = useState({
     name: SCHOOL_NAME,
     motto: 'การศึกษาปฐมวัย และ ขั้นพื้นฐานที่มุ่งเน้นการพัฒนาทักษะชีวิตคู่ความรู้',
@@ -111,7 +113,9 @@ export default function Footer() {
             <FooterCol>
               <FooterRouterLink to="/calendar" icon={<CalendarIcon size={13} />}>ปฏิทินโรงเรียน</FooterRouterLink>
               <FooterRouterLink to="/page/timetable" icon={<ClipboardList size={13} />}>ตารางสอน-ตารางเรียน</FooterRouterLink>
-              <FooterRouterLink to="/attendance" icon={<ClipboardList size={13} />}>ระบบเช็คชื่อนักเรียน</FooterRouterLink>
+              {signedIn && (
+                <FooterRouterLink to="/attendance" icon={<ClipboardList size={13} />}>ระบบเช็คชื่อนักเรียน</FooterRouterLink>
+              )}
               <FooterRouterLink to="/personnel/teacher" icon={<BookOpen size={13} />}>บุคลากร</FooterRouterLink>
               <FooterRouterLink to="/page/history" icon={<BookOpen size={13} />}>เกี่ยวกับโรงเรียน</FooterRouterLink>
               <FooterRouterLink to="/privacy" icon={<ShieldCheck size={13} />}>นโยบายความเป็นส่วนตัว</FooterRouterLink>
@@ -168,7 +172,7 @@ export default function Footer() {
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
             <Link to="/privacy" style={{ color: '#94A3B8', textDecoration: 'none' }}>Privacy / PDPA</Link>
             <span style={{ color: '#475569' }}>•</span>
-            <Link to="/admin" style={{ color: '#94A3B8', textDecoration: 'none' }}>เข้าสู่ระบบผู้ดูแล</Link>
+            <Link to="/teacher-hub" style={{ color: '#94A3B8', textDecoration: 'none' }}>สำหรับครู/บุคลากร</Link>
             <span style={{ color: '#475569' }}>•</span>
             <span>Powered by Firebase + React</span>
           </div>

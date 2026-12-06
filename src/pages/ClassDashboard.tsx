@@ -26,17 +26,14 @@ export default function ClassDashboardPage() {
 }
 
 function App({ userName, role, onLogout }: { userName: string; role: Role; onLogout: () => void }) {
-  const { classes: allRosterClasses } = useSchoolRoster();
+  const { classes: allRosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   // a teacher sees and changes only the classes they are homeroom teacher of; admins see every class
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const availableClasses = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
   const [classId, setClassId] = useState('');
 
-  useEffect(() => {
-    if (!classId && availableClasses.length) setClassId(availableClasses[0].id);
-  }, [availableClasses, classId]);
-
-  const cls = availableClasses.find(c => c.id === classId);
+  const activeClassId = availableClasses.some(c => c.id === classId) ? classId : (availableClasses[0]?.id || '');
+  const cls = availableClasses.find(c => c.id === activeClassId);
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF7ED' }}>
@@ -53,24 +50,50 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       </header>
 
       <main style={{ maxWidth: 1400, margin: '0 auto', padding: '1.25rem' }}>
-        {/* Class picker */}
-        <div style={{ background: 'white', borderRadius: 14, padding: '1rem', marginBottom: 14 }}>
-          <label style={lbl}>เลือกชั้นเรียน</label>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
-            {availableClasses.map(c => (
-              <button key={c.id} onClick={() => setClassId(c.id)} style={{
-                padding: '8px 16px', borderRadius: 10, cursor: 'pointer',
-                background: classId === c.id ? BRAND : 'white',
-                color: classId === c.id ? 'white' : '#475569',
-                fontWeight: 800, fontSize: '0.88rem',
-                boxShadow: classId === c.id ? '0 4px 10px rgba(255,106,1,0.3)' : '0 1px 3px rgba(0,0,0,0.05)',
-                border: classId === c.id ? 'none' : '1px solid #E2E8F0',
-              }}>{c.label} <small style={{ opacity: 0.7 }}>({c.students.length})</small></button>
-            ))}
+        {availableClasses.length === 0 ? (
+          <div style={{
+            background: 'white', borderRadius: 16, padding: '36px 24px', textAlign: 'center',
+            maxWidth: 560, margin: '28px auto', border: '1px solid #FFEDD5',
+            boxShadow: '0 4px 16px rgba(15,23,42,0.04)',
+          }}>
+            <Users size={38} color="#94A3B8" style={{ marginBottom: 12 }} />
+            <h2 style={{ margin: '0 0 8px', fontSize: '1.1rem', fontWeight: 900, color: '#0F172A' }}>
+              {!rosterLoaded ? 'กำลังโหลดรายชื่อชั้นเรียน…' : 'ยังไม่มีห้องเรียนที่ท่านรับผิดชอบ'}
+            </h2>
+            <p style={{ margin: '0 0 16px', fontSize: '0.88rem', color: '#64748B', lineHeight: 1.65 }}>
+              {!rosterLoaded
+                ? 'กรุณารอสักครู่ ระบบกำลังดึงข้อมูลห้องเรียนจากฐานข้อมูล'
+                : 'แดชบอร์ดชั้นเรียนแสดงเฉพาะห้องที่ท่านเป็นครูประจำชั้น หากท่านเป็นครูประจำชั้นแต่ยังไม่พบห้อง กรุณาแจ้งผู้ดูแลระบบเพื่อตรวจสอบรายชื่อครูประจำชั้น'}
+            </p>
+            <Link to="/teacher-hub" style={{
+              display: 'inline-block', background: '#0F172A', color: 'white',
+              padding: '8px 18px', borderRadius: 10, fontWeight: 800, fontSize: '0.86rem', textDecoration: 'none',
+            }}>
+              กลับหน้าระบบครู
+            </Link>
           </div>
-        </div>
+        ) : (
+          <>
+            {/* Class picker */}
+            <div style={{ background: 'white', borderRadius: 14, padding: '1rem', marginBottom: 14 }}>
+              <label style={lbl}>เลือกชั้นเรียน</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                {availableClasses.map(c => (
+                  <button key={c.id} onClick={() => setClassId(c.id)} style={{
+                    padding: '8px 16px', borderRadius: 10, cursor: 'pointer',
+                    background: activeClassId === c.id ? BRAND : 'white',
+                    color: activeClassId === c.id ? 'white' : '#475569',
+                    fontWeight: 800, fontSize: '0.88rem',
+                    boxShadow: activeClassId === c.id ? '0 4px 10px rgba(255,106,1,0.3)' : '0 1px 3px rgba(0,0,0,0.05)',
+                    border: activeClassId === c.id ? 'none' : '1px solid #E2E8F0',
+                  }}>{c.label} <small style={{ opacity: 0.7 }}>({c.students.length})</small></button>
+                ))}
+              </div>
+            </div>
 
-        {cls && <Dashboard cls={cls} />}
+            {cls && <Dashboard cls={cls} />}
+          </>
+        )}
       </main>
     </div>
   );

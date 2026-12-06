@@ -68,7 +68,7 @@ export default function BehaviorPage() {
 }
 
 function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
-  const { classes: allRosterClasses } = useSchoolRoster();
+  const { classes: allRosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   // a teacher sees and changes only the classes they are homeroom teacher of; admins see every class
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const unifiedRosters = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
@@ -147,7 +147,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
     }
   };
 
-  const currentClass = useMemo<UnifiedClassRoster>(
+  const currentClass = useMemo<UnifiedClassRoster | undefined>(
     () =>
       unifiedRosters.find(c => c.classId === selectedClassId || c.acadId === selectedClassId) ||
       unifiedRosters[8] ||
@@ -157,6 +157,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
 
   // Compute behavior summary per student (base 100 points) — All students in class (unfiltered)
   const allClassBehaviorList = useMemo(() => {
+    if (!currentClass) return [];
     return currentClass.students.map(st => {
       const stLogs = logs.filter(l => sameStudent(l, st));
       const added = stLogs.filter(l => l.type === 'add').reduce((s, l) => s + l.points, 0);
@@ -200,7 +201,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
   }, [allClassBehaviorList, search]);
 
   const handleRecordPoint = async (reason: string, points: number, type: 'add' | 'deduct') => {
-    if (!modalStudent || !reason.trim()) return;
+    if (!modalStudent || !currentClass || !reason.trim()) return;
     const entry: BehaviorLogEntry = {
       id: `beh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       studentCode: modalStudent.code,
@@ -253,6 +254,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
   };
 
   const exportBehaviorCsv = () => {
+    if (!currentClass) return;
     const rows: Array<Array<string | number>> = [
       [`รายงานสรุปคะแนนความประพฤตินักเรียน ${SCHOOL_NAME}`],
       [`ระดับชั้น: ${currentClass.fullClassName} (${currentClass.label})`, `ครูประจำชั้น: ${currentClass.homeroomTeacher}`],
@@ -278,6 +280,34 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
     () => allClassBehaviorList.find(s => s.code === printStudentCode) || allClassBehaviorList[0],
     [allClassBehaviorList, printStudentCode]
   );
+
+  // ================= EMPTY / LOADING GUARD (ครูที่ไม่มีห้องประจำชั้น) =================
+  if (!currentClass) {
+    return (
+      <SmartSchoolLayout pageTitle="คะแนนความประพฤติ (กิจการนักเรียน)">
+        <div style={{
+          background: '#FFFFFF',
+          borderRadius: 16,
+          border: '1px solid #E2E8F0',
+          padding: '36px 24px',
+          textAlign: 'center',
+          maxWidth: 560,
+          margin: '32px auto',
+          boxShadow: '0 4px 16px rgba(15,23,42,0.04)',
+        }}>
+          <ShieldAlert size={40} color="#94A3B8" style={{ marginBottom: 12 }} />
+          <h2 style={{ margin: '0 0 8px', fontSize: '1.1rem', fontWeight: 900, color: '#0F172A' }}>
+            {!rosterLoaded ? 'กำลังโหลดรายชื่อชั้นเรียน…' : 'ยังไม่มีห้องเรียนที่ท่านรับผิดชอบ'}
+          </h2>
+          <p style={{ margin: 0, fontSize: '0.88rem', color: '#64748B', lineHeight: 1.65 }}>
+            {!rosterLoaded
+              ? 'กรุณารอสักครู่ ระบบกำลังดึงข้อมูลห้องเรียนจากฐานข้อมูล'
+              : 'ระบบคะแนนความประพฤติแสดงเฉพาะห้องเรียนที่ท่านเป็นครูประจำชั้น หากท่านเป็นครูประจำชั้นแต่ยังไม่พบห้อง กรุณาแจ้งผู้ดูแลระบบเพื่อตรวจสอบรายชื่อครูประจำชั้น'}
+          </p>
+        </div>
+      </SmartSchoolLayout>
+    );
+  }
 
   // ================= PRINT VIEW MODE (ใบเตือน / เกียรติบัตรความดี / ตารางสรุปประจำชั้น) =================
   if (printMode !== 'none') {

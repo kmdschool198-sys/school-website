@@ -15,6 +15,7 @@ import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
 import { janitorDocId } from '../data/janitor';
 import { usePersonnel, personnelIdByName, isJanitor } from '../utils/usePersonnel';
+import { normalizeThaiName } from '../utils/studentKey';
 import { thaiWeekLabel, weekDates } from '../utils/dates';
 const STORAGE_JANITOR_KEY = 'kmd_janitor_tasks_v1';
 
@@ -155,17 +156,20 @@ function JanitorTaskContent({ userName }: { userName: string }) {
       qualityStars: 0,
       evaluatorName: '',
       evaluatorComment: '',
-      updatedAt: Date.now(),
+      updatedAt: 0,
     };
   }, [recordsMap, docId, date, selectedStaff]);
 
   const saveRecord = async (patch: Partial<JanitorDailyRecord>) => {
+    const nextStaffName = patch.staffName || selectedStaff || currentRecord.staffName;
+    if (!nextStaffName.trim()) return;
     const next: JanitorDailyRecord = {
       ...currentRecord,
       ...patch,
       id: docId,
       date,
-      staffId: personnelIdByName(supportPeople, currentRecord.staffName) || currentRecord.staffId || '',
+      staffName: nextStaffName,
+      staffId: personnelIdByName(supportPeople, nextStaffName) || currentRecord.staffId || '',
       updatedAt: Date.now(),
     };
     const updatedMap = { ...recordsMap, [docId]: next };
@@ -212,28 +216,49 @@ function JanitorTaskContent({ userName }: { userName: string }) {
   };
 
   // สรุปเป็นรายสัปดาห์ (จันทร์ - อาทิตย์ ของวันที่เลือก) ไม่ใช่รายเดือน
+  // กรองเฉพาะเอกสารของนักการภารโรงที่อยู่ใน staffList และมีการบันทึกงานหรือประเมินผลจริง (ไม่รวมเอกสารพิมพ์ค้าง/ธุรการ/วันว่าง)
   const week = useMemo(() => weekDates(date), [date]);
   const weekLabel = thaiWeekLabel(week);
+  const validStaffNorms = useMemo(
+    () => new Set(staffList.map(s => normalizeThaiName(s)).filter(Boolean)),
+    [staffList]
+  );
   const weekRecords = useMemo(() => {
-    const list = Object.values(recordsMap).filter(r => week.includes(r.date));
-    if (!list.some(r => r.date === date)) {
-      list.push(currentRecord);
-    }
-    return list.sort((a, b) => b.date.localeCompare(a.date));
-  }, [recordsMap, week, date, currentRecord]);
+    const isValidStaff = (staffName?: string) => {
+      if (!staffName) return false;
+      if (staffList.includes(staffName)) return true;
+      const norm = normalizeThaiName(staffName);
+      return norm !== '' && validStaffNorms.has(norm);
+    };
+    const hasActivity = (r: JanitorDailyRecord) =>
+      (r.morningChecklist?.length || 0) > 0 ||
+      (r.afternoonChecklist?.length || 0) > 0 ||
+      !!r.morningDetail?.trim() ||
+      !!r.afternoonDetail?.trim() ||
+      (r.morningPhotos?.length || 0) > 0 ||
+      (r.afternoonPhotos?.length || 0) > 0 ||
+      (!!r.complianceStatus && r.complianceStatus !== 'รอตรวจประเมิน') ||
+      (typeof r.qualityStars === 'number' && r.qualityStars > 0) ||
+      !!r.evaluatorComment?.trim();
+
+    return Object.values(recordsMap)
+      .filter(r => week.includes(r.date) && isValidStaff(r.staffName) && hasActivity(r))
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }, [recordsMap, week, staffList, validStaffNorms]);
 
   const weekStats = useMemo(() => {
     const total = weekRecords.length;
     const fullPass = weekRecords.filter(r => r.complianceStatus === 'ตามคำสั่งครบถ้วน').length;
     const partial = weekRecords.filter(r => r.complianceStatus === 'ทำได้บางส่วน').length;
-    const avgStars = total > 0
-      ? weekRecords.reduce((s, r) => s + (r.qualityStars || 5), 0) / total
-      : 5;
+    const ratedRecords = weekRecords.filter(r => typeof r.qualityStars === 'number' && r.qualityStars > 0);
+    const avgStars = ratedRecords.length > 0
+      ? ratedRecords.reduce((s, r) => s + r.qualityStars, 0) / ratedRecords.length
+      : null;
     const totalPhotos = weekRecords.reduce(
       (s, r) => s + (r.morningPhotos?.length || 0) + (r.afternoonPhotos?.length || 0),
       0
     );
-    return { total, fullPass, partial, avgStars, totalPhotos };
+    return { total, fullPass, partial, avgStars, ratedCount: ratedRecords.length, totalPhotos };
   }, [weekRecords]);
 
   const exportWeeklyCsv = () => {
@@ -319,15 +344,17 @@ function JanitorTaskContent({ userName }: { userName: string }) {
               {weekStats.fullPass} / {weekStats.total} วัน
             </div>
             <div style={{ fontSize: '0.73rem', color: '#16A34A', fontWeight: 700 }}>
-              คิดเป็น {weekStats.total ? Math.round((weekStats.fullPass / weekStats.total) * 100) : 100}%
+              คิดเป็น {weekStats.total ? `${Math.round((weekStats.fullPass / weekStats.total) * 100)}%` : '-'}
             </div>
           </div>
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 16px', border: '1px solid #E2E8F0', borderLeft: '5px solid #F59E0B' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#64748B' }}>⭐ คะแนนความเรียบร้อยเฉลี่ย</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#D97706', marginTop: 4 }}>
-              {weekStats.avgStars.toFixed(1)} / 5.0 ดาว
+              {weekStats.avgStars !== null ? `${weekStats.avgStars.toFixed(1)} / 5.0 ดาว` : 'ยังไม่ประเมิน'}
             </div>
-            <div style={{ fontSize: '0.73rem', color: '#B45309', fontWeight: 700 }}>ประเมินโดยผู้บริหารสถานศึกษา</div>
+            <div style={{ fontSize: '0.73rem', color: '#B45309', fontWeight: 700 }}>
+              {weekStats.ratedCount > 0 ? `เฉลี่ยจาก ${weekStats.ratedCount} วันที่ประเมินแล้ว` : 'รอผู้บริหารประเมินผล'}
+            </div>
           </div>
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 16px', border: '1px solid #E2E8F0', borderLeft: '5px solid #8B5CF6' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#64748B' }}>📸 รูปภาพหลักฐานที่แนบสัปดาห์นี้</div>
@@ -348,18 +375,13 @@ function JanitorTaskContent({ userName }: { userName: string }) {
             <QuickDate value={date} onChange={setDate} color="#EA580C" label="วันที่ปฏิบัติงาน" />
             <div>
               <label style={lbl}>👷 ชื่อนักการภารโรง / ผู้ปฏิบัติงาน</label>
-              <input
-                list="janitor-staff-list"
-                value={currentRecord.staffName}
-                onChange={e => {
-                  setSelectedStaff(e.target.value);
-                  saveRecord({ staffName: e.target.value });
-                }}
-                style={{ ...inp, minWidth: 230, fontWeight: 800 }}
-              />
-              <datalist id="janitor-staff-list">
-                {staffList.map(s => <option key={s} value={s} />)}
-              </datalist>
+              <select
+                value={selectedStaff}
+                onChange={e => setSelectedStaff(e.target.value)}
+                style={{ ...inp, minWidth: 230, fontWeight: 800, background: '#FFFFFF' }}
+              >
+                {staffList.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -792,6 +814,13 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                   </tr>
                 </thead>
                 <tbody>
+                  {weekRecords.length === 0 && (
+                    <tr>
+                      <td colSpan={7} style={{ padding: 20, textAlign: 'center', color: '#94A3B8' }}>
+                        ยังไม่มีบันทึกการปฏิบัติงานของนักการภารโรงในสัปดาห์นี้
+                      </td>
+                    </tr>
+                  )}
                   {weekRecords.map(r => (
                     <tr key={r.id} style={{ borderBottom: '1px solid #E2E8F0' }}>
                       <td style={{ padding: 10, textAlign: 'center', fontWeight: 800 }}>{fmtThai(r.date)}</td>
@@ -813,20 +842,21 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                       <td style={{ padding: 10, textAlign: 'center' }}>
                         <span style={{
                           padding: '4px 10px', borderRadius: 999, fontWeight: 800, fontSize: '0.75rem',
-                          background: r.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '#DCFCE7' : r.complianceStatus === 'ทำได้บางส่วน' ? '#FEF3C7' : '#FEE2E2',
-                          color: r.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '#166534' : r.complianceStatus === 'ทำได้บางส่วน' ? '#92400E' : '#991B1B',
+                          background: r.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '#DCFCE7' : r.complianceStatus === 'ทำได้บางส่วน' ? '#FEF3C7' : r.complianceStatus === 'รอตรวจประเมิน' ? '#F1F5F9' : '#FEE2E2',
+                          color: r.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '#166534' : r.complianceStatus === 'ทำได้บางส่วน' ? '#92400E' : r.complianceStatus === 'รอตรวจประเมิน' ? '#475569' : '#991B1B',
                         }}>
                           {r.complianceStatus}
                         </span>
                       </td>
                       <td style={{ padding: 10, textAlign: 'center', fontWeight: 900, color: '#D97706' }}>
-                        ⭐ {r.qualityStars} / 5
+                        {r.qualityStars > 0 ? `⭐ ${r.qualityStars} / 5` : 'รอประเมิน'}
                       </td>
                       <td style={{ padding: 10, textAlign: 'center' }}>
                         <button
                           type="button"
                           onClick={() => {
                             setDate(r.date);
+                            if (staffList.includes(r.staffName)) setSelectedStaff(r.staffName);
                             setActiveTab('daily');
                           }}
                           style={{

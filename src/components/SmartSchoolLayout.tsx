@@ -6,8 +6,10 @@ import {
   Menu, X, Clock, ChevronRight, Globe, FileCheck, Utensils, ClipboardCheck, ShieldAlert, ShieldCheck,
   Gauge, House, Wrench, CalendarClock, ClipboardList,
 } from 'lucide-react';
-import { useTeacherAuth } from '../utils/teacherAuth';
+import { canManageStaffUsers, canUseWebsiteAdmin, useTeacherAuth, type Role } from '../utils/teacherAuth';
 import { SCHOOL_NAME } from '../config/siteLinks';
+
+type NavAccess = 'all' | 'admin' | 'websiteAdmin';
 
 interface NavItem {
   to: string;
@@ -15,6 +17,13 @@ interface NavItem {
   icon: ReactNode;
   highlightColor?: string;
   badge?: string;
+  access?: NavAccess;
+}
+
+function canSeeNavItem(access: NavAccess | undefined, role: Role): boolean {
+  if (access === 'admin') return canManageStaffUsers(role);
+  if (access === 'websiteAdmin') return canUseWebsiteAdmin(role);
+  return true;
 }
 
 interface NavGroup {
@@ -41,6 +50,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/brush-log', label: 'บันทึกการแปรงฟัน', icon: <Smile size={17} /> },
       { to: '/saving', label: 'ระบบออมทรัพย์', icon: <Wallet size={17} /> },
       { to: '/club-attendance', label: 'กิจกรรมชุมนุม', icon: <Users size={17} /> },
+      { to: '/manage-clubs', label: 'จัดการชุมนุม', icon: <Settings size={17} />, access: 'admin' },
     ],
   },
   {
@@ -60,7 +70,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/body-metrics', label: 'ข้อมูลสุขภาพ (BMI)', icon: <Heart size={17} /> },
       { to: '/home-visit', label: 'เยี่ยมบ้านนักเรียน', icon: <House size={17} /> },
       { to: '/class-dashboard', label: 'แดชบอร์ดรายชั้นเรียน', icon: <FileCheck size={17} /> },
-      { to: '/manage-roster', label: 'จัดการรายชื่อนักเรียน', icon: <Users size={17} /> },
+      { to: '/manage-roster', label: 'จัดการรายชื่อนักเรียน', icon: <Users size={17} />, access: 'admin' },
       { to: '/school-stats-report', label: 'รายงานสถิติประจำเดือน', icon: <BarChart2 size={17} /> },
     ],
   },
@@ -69,10 +79,10 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/timetable', label: 'ตารางสอน & จัดสอนแทน', icon: <Calendar size={17} />, highlightColor: '#4F46E5', badge: 'อัจฉริยะ' },
       { to: '/supervision', label: 'การนิเทศภายใน (ผลของฉัน)', icon: <ClipboardList size={17} />, highlightColor: '#7C3AED', badge: 'ใหม่' },
-      { to: '/school-calendar', label: 'ปฏิทินการศึกษา', icon: <Calendar size={17} /> },
+      { to: '/school-calendar', label: 'ปฏิทินการศึกษา', icon: <Calendar size={17} />, access: 'admin' },
       { to: '/janitor-duty', label: 'ตารางเวร & รายงานนักการ', icon: <CalendarClock size={17} /> },
       { to: '/janitor-tasks', label: 'บันทึกงานนักการ (เช้า-บ่าย)', icon: <Wrench size={17} /> },
-      { to: '/admin', label: 'จัดการเว็บไซต์ (ผู้ดูแล)', icon: <Settings size={17} /> },
+      { to: '/admin', label: 'จัดการเว็บไซต์ (ผู้ดูแล)', icon: <Settings size={17} />, access: 'websiteAdmin' },
     ],
   },
 ];
@@ -218,7 +228,12 @@ export default function SmartSchoolLayout({
 
         {/* Navigation Groups */}
         <nav style={{ padding: '10px 10px 18px', flex: 1 }}>
-          {NAV_GROUPS.map((grp, gIdx) => (
+          {NAV_GROUPS.map(grp => ({
+            ...grp,
+            items: grp.items.filter(item => canSeeNavItem(item.access, auth.role)),
+          }))
+            .filter(grp => grp.items.length > 0)
+            .map((grp, gIdx) => (
             <div key={gIdx} style={{ marginBottom: 12 }}>
               {grp.title && (
                 <div style={{

@@ -7,8 +7,13 @@ import { sidebarMenus } from '../data/pageContent';
 
 import DriveImage from './DriveImage';
 import { SCHOOL_NAME } from '../config/siteLinks';
+import { useSignedIn } from '../utils/useSignedIn';
 
 export default function Header() {
+  const signedIn = useSignedIn();
+  const visibleMenus = Object.entries(sidebarMenus).filter(
+    ([title]) => signedIn || title !== 'E-Service ครู'
+  );
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [openSection, setOpenSection] = useState<string | null>(null);
@@ -96,7 +101,7 @@ export default function Header() {
         <nav className="nav-links" ref={navRef} aria-label="เมนูหลัก">
           <Link to="/" className="nav-item">หน้าแรก</Link>
 
-          {Object.entries(sidebarMenus).map(([title, menu]) => (
+          {visibleMenus.map(([title, menu]) => (
             <div
               key={title}
               className={`dropdown ${openMenu === title ? 'open' : ''}`}
@@ -187,7 +192,7 @@ export default function Header() {
                 🏠 <span style={{ fontWeight: 800 }}>หน้าแรก</span>
               </Link>
 
-              {Object.entries(sidebarMenus).map(([title, menu]) => {
+              {visibleMenus.map(([title, menu]) => {
                 const open = openSection === title;
                 return (
                   <div key={title} style={{ marginTop: 4 }}>

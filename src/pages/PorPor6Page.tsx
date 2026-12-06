@@ -46,21 +46,34 @@ function PorPor6Content() {
   const canEditClassRecord = (classId: string) => staffScope.canManageClass(classesData.find(c => c.classId === classId));
   const myClasses = useMemo(() => staffScope.isAdmin ? classesData : classesData.filter(c =>
     staffScope.canManageClass(c) || c.subjects.some(s => staffScope.canEditSubject(s.teacher))), [classesData, staffScope]);
-  const updateStudentScore: typeof writeStudentScore = (classId, code, subjectCode, patch) => {
-    if (canEditSubjectIn(classId, subjectCode)) return writeStudentScore(classId, code, subjectCode, patch);
-    toast.warn('แก้ไขคะแนนได้เฉพาะวิชาที่ท่านสอน');
-  };
-  const updateStudentEvaluation: typeof writeStudentEvaluation = (classId, ...rest) => {
-    if (canEditClassRecord(classId)) return writeStudentEvaluation(classId, ...rest);
-  };
-  const updateStudentActivities: typeof writeStudentActivities = (classId, ...rest) => {
-    if (canEditClassRecord(classId)) return writeStudentActivities(classId, ...rest);
-  };
   const { status: gradingStatus } = useGradingStatus();
   const { plans } = useAssessmentPlans();
   const closedByRegistrar = !gradingStatus.entryOpen && !canManageStaffUsers(auth.role);
   // nothing is editable until the score document has loaded, or a save would be built from blanks
   const entryLocked = closedByRegistrar || !scoresLoaded;
+  const updateStudentScore: typeof writeStudentScore = (classId, code, subjectCode, patch) => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    if (canEditSubjectIn(classId, subjectCode)) return writeStudentScore(classId, code, subjectCode, patch);
+    toast.warn('แก้ไขคะแนนได้เฉพาะวิชาที่ท่านสอน');
+  };
+  const updateStudentEvaluation: typeof writeStudentEvaluation = (classId, ...rest) => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    if (canEditClassRecord(classId)) return writeStudentEvaluation(classId, ...rest);
+    toast.warn('แก้ไขผลประเมินได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น');
+  };
+  const updateStudentActivities: typeof writeStudentActivities = (classId, ...rest) => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    if (canEditClassRecord(classId)) return writeStudentActivities(classId, ...rest);
+  };
   const [showActivities, setShowActivities] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('m1');
   const [semesterLabel, setSemesterLabel] = useState<string>('เทอม 1/2569 (ปัจจุบัน)');
@@ -277,7 +290,10 @@ function PorPor6Content() {
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
+              disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+              title={closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลแล้ว' : !canEditClassRecord(currentClass.classId) ? 'ซิงค์ได้เฉพาะครูประจำชั้น' : undefined}
               onClick={async () => {
+                if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
                 try {
                   const snap = await getDocs(collection(db, 'club_evaluations'));
                   const evalMap: Record<string, 'ผ' | 'มผ'> = {};
@@ -313,7 +329,9 @@ function PorPor6Content() {
               style={{
                 background: '#059669', color: '#FFFFFF', border: 'none',
                 borderRadius: 8, padding: '7px 14px', fontSize: '0.78rem', fontWeight: 800,
-                cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
+                cursor: entryLocked || !canEditClassRecord(currentClass.classId) ? 'not-allowed' : 'pointer',
+                opacity: entryLocked || !canEditClassRecord(currentClass.classId) ? 0.5 : 1,
+                display: 'inline-flex', alignItems: 'center', gap: 6,
               }}
             >
               🎯 ซิงค์ผลชุมนุม/ลูกเสือเข้า ปพ.6
@@ -647,14 +665,18 @@ function PorPor6Content() {
           classData={currentClass}
           student={inspectStudent}
           rankInfo={ranksMap[inspectStudent.code]}
+          entryLocked={entryLocked}
+          closedByRegistrar={closedByRegistrar}
+          canEditEval={canEditClassRecord(currentClass.classId)}
+          canEditSubject={subjCode => canEditSubjectIn(currentClass.classId, subjCode)}
           onClose={() => setInspectStudentCode(null)}
           onPrint={() => {
             const c = inspectStudent.code;
             setInspectStudentCode(null);
             triggerSinglePrint(c);
           }}
-          onUpdateScore={(subjCode, cw, fin, spec, tr, rt, hrs) =>
-            updateStudentScore(currentClass.classId, inspectStudent.code, subjCode, { coursework: cw, finalExam: fin, specialGrade: spec === undefined ? undefined : spec || null, traitScore: tr, readThinkScore: rt, attendedHours: hrs })
+          onUpdateScore={(subjCode, patch) =>
+            updateStudentScore(currentClass.classId, inspectStudent.code, subjCode, patch)
           }
           onUpdateEval={(tr, rt, act) =>
             updateStudentEvaluation(currentClass.classId, inspectStudent.code, tr, rt, act)
@@ -1156,6 +1178,10 @@ function StudentGradeInspectModal({
   classData,
   student,
   rankInfo,
+  entryLocked,
+  closedByRegistrar,
+  canEditEval,
+  canEditSubject,
   onClose,
   onPrint,
   onUpdateScore,
@@ -1164,16 +1190,23 @@ function StudentGradeInspectModal({
   classData: ClassAcademicData;
   student: AcademicStudentRecord;
   rankInfo?: { rank: number; total: number; gpa: number };
+  entryLocked: boolean;
+  closedByRegistrar: boolean;
+  canEditEval: boolean;
+  canEditSubject: (subjectCode: string) => boolean;
   onClose: () => void;
   onPrint: () => void;
   onUpdateScore: (
     subjectCode: string,
-    coursework: number,
-    finalExam: number,
-    specialGrade?: string,
-    traitScore?: number,
-    readThinkScore?: number,
-    attendedHours?: number
+    patch: {
+      coursework?: number;
+      finalExam?: number;
+      specialGrade?: string | null;
+      traitScore?: number;
+      readThinkScore?: number;
+      attendedHours?: number;
+      attendedHoursManual?: boolean;
+    }
   ) => void;
   onUpdateEval: (
     traitResult: AcademicStudentRecord['traitResult'],
@@ -1183,6 +1216,7 @@ function StudentGradeInspectModal({
 }) {
   const scheme = scoreScheme(classData.level);
   const [editMode, setEditMode] = useState(false);
+  const effectiveEditMode = editMode && !entryLocked;
   const gpaInfo = calculateStudentGPA(student, classData.subjects, true);
 
   return (
@@ -1219,15 +1253,23 @@ function StudentGradeInspectModal({
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
-              onClick={() => setEditMode(m => !m)}
+              disabled={entryLocked}
+              title={closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : entryLocked ? 'กำลังโหลดคะแนนจากระบบ' : undefined}
+              onClick={() => { if (!entryLocked) setEditMode(m => !m); }}
               style={{
-                background: editMode ? '#16A34A' : 'rgba(255,255,255,0.14)',
+                background: effectiveEditMode ? '#16A34A' : 'rgba(255,255,255,0.14)',
                 color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px',
-                fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
+                fontWeight: 800, fontSize: '0.82rem',
+                cursor: entryLocked ? 'not-allowed' : 'pointer',
+                opacity: entryLocked ? 0.5 : 1,
                 display: 'inline-flex', alignItems: 'center', gap: 6,
               }}
             >
-              {editMode ? <><Check size={15} /> เสร็จสิ้นการแก้ไข</> : <><Edit3 size={15} /> แก้ไขคะแนน</>}
+              {entryLocked
+                ? '🔒 ปิดรับการแก้ไข'
+                : effectiveEditMode
+                  ? <><Check size={15} /> เสร็จสิ้นการแก้ไข</>
+                  : <><Edit3 size={15} /> แก้ไขคะแนน</>}
             </button>
             <button
               type="button"
@@ -1254,6 +1296,25 @@ function StudentGradeInspectModal({
         </div>
 
         <div style={{ padding: 20, overflowY: 'auto', flex: 1 }}>
+          {entryLocked && (
+            <div
+              role="status"
+              style={{
+                background: closedByRegistrar ? '#FEF3C7' : '#E0F2FE',
+                color: closedByRegistrar ? '#78350F' : '#075985',
+                border: `1px solid ${closedByRegistrar ? '#FDE68A' : '#BAE6FD'}`,
+                borderRadius: 10,
+                padding: '10px 14px',
+                marginBottom: 14,
+                fontSize: '0.84rem',
+                fontWeight: 800,
+              }}
+            >
+              {closedByRegistrar
+                ? '🔒 งานทะเบียนปิดการบันทึกผลการเรียนแล้ว — สามารถตรวจสอบและพิมพ์ใบ ปพ.6 ได้เท่านั้น ไม่สามารถแก้ไขคะแนนหรือผลประเมินได้'
+                : 'กำลังโหลดคะแนนจากระบบ… สามารถแก้ไขได้เมื่อโหลดข้อมูลเสร็จ'}
+            </div>
+          )}
           <div style={{
             display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
             gap: 12, marginBottom: 16,
@@ -1268,10 +1329,11 @@ function StudentGradeInspectModal({
             </div>
             <div style={statBox}>
               <div style={statLbl}>คุณลักษณะอันพึงประสงค์</div>
-              {editMode ? (
+              {effectiveEditMode && canEditEval ? (
                 <select
+                  disabled={entryLocked || !canEditEval}
                   value={student.traitResult}
-                  onChange={e => onUpdateEval(e.target.value as any, student.readThinkResult, student.activityResult)}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(e.target.value as any, student.readThinkResult, student.activityResult); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ดีเยี่ยม">ดีเยี่ยม</option>
@@ -1285,10 +1347,11 @@ function StudentGradeInspectModal({
             </div>
             <div style={statBox}>
               <div style={statLbl}>อ่าน คิดวิเคราะห์ เขียน</div>
-              {editMode ? (
+              {effectiveEditMode && canEditEval ? (
                 <select
+                  disabled={entryLocked || !canEditEval}
                   value={student.readThinkResult}
-                  onChange={e => onUpdateEval(student.traitResult, e.target.value as any, student.activityResult)}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, e.target.value as any, student.activityResult); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ดีเยี่ยม">ดีเยี่ยม</option>
@@ -1302,10 +1365,11 @@ function StudentGradeInspectModal({
             </div>
             <div style={statBox}>
               <div style={statLbl}>กิจกรรมพัฒนาผู้เรียน</div>
-              {editMode ? (
+              {effectiveEditMode && canEditEval ? (
                 <select
+                  disabled={entryLocked || !canEditEval}
                   value={student.activityResult}
-                  onChange={e => onUpdateEval(student.traitResult, student.readThinkResult, e.target.value as any)}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, student.readThinkResult, e.target.value as any); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ผ่าน">ผ่าน</option>
@@ -1339,6 +1403,7 @@ function StudentGradeInspectModal({
                   coursework: 0, finalExam: 0, total: 0, grade: '',
                   attendedHours: subj.hours, traitScore: 3, readThinkScore: 3,
                 };
+                const rowEditable = effectiveEditMode && canEditSubject(subj.code);
                 return (
                   <tr key={subj.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                     <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 700 }}>{subj.code}</td>
@@ -1346,37 +1411,40 @@ function StudentGradeInspectModal({
                     <td style={{ ...tdStyle, textAlign: 'center' }}>{subj.type}</td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>{subj.credits.toFixed(1)}</td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
-                      {editMode ? (
+                      {rowEditable ? (
                         <input
                           type="number"
+                          disabled={entryLocked}
                           min={0}
                           max={subj.hours}
                           value={sc.attendedHours}
-                          onChange={e => onUpdateScore(subj.code, sc.coursework, sc.finalExam, undefined, sc.traitScore, sc.readThinkScore, Number(e.target.value))}
+                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { attendedHours: Number(e.target.value), attendedHoursManual: true }); }}
                           style={numInput}
                         />
                       ) : `${sc.attendedHours}/${subj.hours}`}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
-                      {editMode ? (
+                      {rowEditable ? (
                         <input
                           type="number"
+                          disabled={entryLocked}
                           min={0}
                           max={scheme.courseworkMax}
                           value={sc.coursework}
-                          onChange={e => onUpdateScore(subj.code, Number(e.target.value), sc.finalExam, undefined, sc.traitScore, sc.readThinkScore, sc.attendedHours)}
+                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { coursework: Number(e.target.value) }); }}
                           style={numInput}
                         />
                       ) : sc.coursework}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
-                      {editMode ? (
+                      {rowEditable ? (
                         <input
                           type="number"
+                          disabled={entryLocked}
                           min={0}
                           max={scheme.finalMax}
                           value={sc.finalExam}
-                          onChange={e => onUpdateScore(subj.code, sc.coursework, Number(e.target.value), undefined, sc.traitScore, sc.readThinkScore, sc.attendedHours)}
+                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { finalExam: Number(e.target.value) }); }}
                           style={numInput}
                         />
                       ) : sc.finalExam}
@@ -1388,10 +1456,11 @@ function StudentGradeInspectModal({
                       {sc.grade}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
-                      {editMode ? (
+                      {rowEditable ? (
                         <select
+                          disabled={entryLocked}
                           value={sc.traitScore}
-                          onChange={e => onUpdateScore(subj.code, sc.coursework, sc.finalExam, undefined, Number(e.target.value), sc.readThinkScore, sc.attendedHours)}
+                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { traitScore: Number(e.target.value) }); }}
                           style={numInput}
                         >
                           {[3, 2, 1, 0].map(v => <option key={v} value={v}>{v}</option>)}
@@ -1399,10 +1468,11 @@ function StudentGradeInspectModal({
                       ) : sc.traitScore}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
-                      {editMode ? (
+                      {rowEditable ? (
                         <select
+                          disabled={entryLocked}
                           value={sc.readThinkScore}
-                          onChange={e => onUpdateScore(subj.code, sc.coursework, sc.finalExam, undefined, sc.traitScore, Number(e.target.value), sc.attendedHours)}
+                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { readThinkScore: Number(e.target.value) }); }}
                           style={numInput}
                         >
                           {[3, 2, 1, 0].map(v => <option key={v} value={v}>{v}</option>)}

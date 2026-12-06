@@ -1,5 +1,6 @@
-// Pages that change school-wide data (student rosters, clubs, the school calendar, janitor
-// duties) are for admins only. A signed-in teacher sees this notice instead of the editor.
+// Pages that change school-wide data (student rosters, clubs, the school calendar) are for
+// admins only (janitor duty/task pages are open to all teachers). A signed-in teacher sees
+// this notice instead of the editor.
 import { Link } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import { canManageStaffUsers, type Role } from '../utils/teacherAuth';
