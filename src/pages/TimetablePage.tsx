@@ -1,35 +1,56 @@
-import { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
-import TimetableSmart from '../components/TimetableSmart';
+import TimetableSmart, { type ApprovedLeaveItem, type TimetableSmartHandle } from '../components/TimetableSmart';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
 import { useSignedIn } from '../utils/useSignedIn';
-import { Calendar, Eye, Edit3, Printer, ExternalLink, AlertCircle, ChevronLeft } from 'lucide-react';
+import { todayIso } from '../utils/dates';
+import { Calendar, Eye, Edit3, Printer, AlertCircle, ChevronLeft } from 'lucide-react';
 import { SCHOOL_NAME } from '../config/siteLinks';
 
 export default function TimetablePage() {
   const teacherAuth = useTeacherAuth();
-  const [editMode, setEditMode] = useState(false);
-  const [activeLeaves, setActiveLeaves] = useState<Array<{ id: string; teacherName: string; type: string; startDate: string; endDate: string; substitute?: string }>>([]);
+  const [searchParams] = useSearchParams();
+  const initialSubTeacher = searchParams.get('subTeacher') || undefined;
+  const initialSubDate = searchParams.get('date') || undefined;
+  const timetableRef = useRef<TimetableSmartHandle>(null);
+
+  const [editMode, setEditMode] = useState<boolean>(() => Boolean(initialSubTeacher || initialSubDate));
+  const [approvedLeaves, setApprovedLeaves] = useState<ApprovedLeaveItem[]>([]);
 
   // leave records are staff data; visitors see the timetable without today's substitutes
   const signedIn = useSignedIn();
   useEffect(() => {
     if (!signedIn) return;
-    const today = new Date().toISOString().slice(0, 10);
-    return onSnapshot(query(collection(db, 'teacher_leaves'), where('status', '==', 'อนุมัติ')), snap => {
-      const list: typeof activeLeaves = [];
-      snap.forEach(d => {
-        const data = d.data() as any;
-        if (data.startDate <= today && data.endDate >= today) {
+    return onSnapshot(
+      query(collection(db, 'teacher_leaves'), where('status', '==', 'อนุมัติ')),
+      snap => {
+        const list: ApprovedLeaveItem[] = [];
+        snap.forEach(d => {
+          const data = d.data() as Omit<ApprovedLeaveItem, 'id'>;
           list.push({ id: d.id, ...data });
-        }
-      });
-      setActiveLeaves(list);
-    });
+        });
+        setApprovedLeaves(list);
+      },
+      err => {
+        console.error('TimetablePage teacher_leaves snapshot error:', err);
+        setApprovedLeaves([]);
+      }
+    );
   }, [signedIn]);
+
+  const effectiveApprovedLeaves = useMemo(
+    () => (signedIn ? approvedLeaves : []),
+    [signedIn, approvedLeaves]
+  );
+
+  const today = todayIso();
+  const activeLeaves = useMemo(
+    () => effectiveApprovedLeaves.filter(l => l.startDate && l.endDate && l.startDate <= today && l.endDate >= today),
+    [effectiveApprovedLeaves, today]
+  );
 
   // Only admins edit the timetable and arrange substitutes; teachers see it read-only
   const canEditTimetable = teacherAuth.authed && canManageStaffUsers(teacherAuth.role);
@@ -77,9 +98,14 @@ export default function TimetablePage() {
                 {activeLeaves.map(l => `${l.teacherName} (${l.type} · ผู้สอนแทน: ${l.substitute || 'ระบุในตาราง'})`).join(' | ')}
               </span>
             </div>
-            {!editMode && canEditTimetable && (
+            {canEditTimetable && (
               <button
-                onClick={() => setEditMode(true)}
+                onClick={() => {
+                  setEditMode(true);
+                  setTimeout(() => {
+                    timetableRef.current?.openSubTab(activeLeaves[0]?.teacherName, today);
+                  }, 0);
+                }}
                 style={{
                   background: '#D97706', color: 'white', border: 'none', borderRadius: 8,
                   padding: '6px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer',
@@ -160,28 +186,13 @@ export default function TimetablePage() {
                   {editMode ? <Edit3 size={15} /> : <Eye size={15} />}
                   {editMode ? 'โหมดแก้ไขเปิดอยู่ (คลิกเพื่อสลับดูอย่างเดียว)' : 'เปิดโหมดแก้ไข & จัดสอนแทน'}
                 </button>}
-                {canEditTimetable && <Link
-                  to="/admin?tab=timetable"
-                  style={{
-                    background: 'rgba(255,255,255,0.12)',
-                    color: 'white',
-                    textDecoration: 'none',
-                    border: '1px solid rgba(255,255,255,0.22)',
-                    padding: '8px 14px',
-                    borderRadius: 10,
-                    fontWeight: 800,
-                    fontSize: '0.8rem',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <ExternalLink size={15} /> จัดการในหน้าแอดมิน
-                </Link>}
             </>
 
             <button
-              onClick={() => window.print()}
+              onClick={() => {
+                if (timetableRef.current) timetableRef.current.triggerPrint();
+                else window.print();
+              }}
               style={{
                 background: 'white',
                 color: '#0F172A',
@@ -202,7 +213,13 @@ export default function TimetablePage() {
         </div>
 
         {/* Main Interactive Timetable Component */}
-        <TimetableSmart readOnly={isReadOnly} />
+        <TimetableSmart
+          ref={timetableRef}
+          readOnly={isReadOnly}
+          approvedLeaves={effectiveApprovedLeaves}
+          initialSubTeacher={initialSubTeacher}
+          initialSubDate={initialSubDate}
+        />
       </div>
     </SmartSchoolLayout>
   );

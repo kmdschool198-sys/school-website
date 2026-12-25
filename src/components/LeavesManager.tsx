@@ -24,11 +24,17 @@ export default function LeavesManager() {
   const [filter, setFilter] = useState<string>('');
 
   useEffect(() => {
-    return onSnapshot(query(collection(db, 'teacher_leaves'), orderBy('createdAt', 'desc')), snap => {
-      const arr: LeaveRequest[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setItems(arr);
-    });
+    return onSnapshot(
+      query(collection(db, 'teacher_leaves'), orderBy('createdAt', 'desc')),
+      snap => {
+        const arr: LeaveRequest[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as Omit<LeaveRequest, 'id'>) }));
+        setItems(arr);
+      },
+      err => {
+        console.error('LeavesManager snapshot error:', err);
+      }
+    );
   }, []);
 
   const teachers = useMemo(() => Array.from(new Set(items.map(i => i.teacherName))).filter(Boolean).sort(), [items]);
@@ -37,27 +43,33 @@ export default function LeavesManager() {
   const approve = async (l: LeaveRequest) => {
     const note = prompt('หมายเหตุ (ถ้ามี):') || '';
     try { await setDoc(doc(db, 'teacher_leaves', l.id), { ...l, status: 'อนุมัติ', approverNote: note }); }
-    catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    catch (e: unknown) { alert('❌ ' + (e instanceof Error ? e.message : String(e))); }
   };
   const reject = async (l: LeaveRequest) => {
     const note = prompt('เหตุผลที่ไม่อนุมัติ:') || '';
     try { await setDoc(doc(db, 'teacher_leaves', l.id), { ...l, status: 'ไม่อนุมัติ', approverNote: note }); }
-    catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    catch (e: unknown) { alert('❌ ' + (e instanceof Error ? e.message : String(e))); }
   };
   const del = async (l: LeaveRequest) => {
     if (!confirm(`ลบใบลาของ ${l.teacherName}?`)) return;
     try { await deleteDoc(doc(db, 'teacher_leaves', l.id)); }
-    catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    catch (e: unknown) { alert('❌ ' + (e instanceof Error ? e.message : String(e))); }
   };
 
   const exportCsv = () => {
-    const rows = [['วันที่ขอ', 'ชื่อครู', 'ประเภท', 'เริ่ม', 'สิ้นสุด', 'จำนวนวัน', 'เหตุผล', 'ผู้สอนแทน', 'สถานะ', 'หมายเหตุ']];
+    const csvCell = (c: unknown) => {
+      const s = String(c ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const rows: unknown[][] = [['วันที่ขอ', 'ชื่อครู', 'ประเภท', 'เริ่ม', 'สิ้นสุด', 'จำนวนวัน', 'เหตุผล', 'ผู้สอนแทน', 'สถานะ', 'หมายเหตุ']];
     filtered.forEach(l => rows.push([
-      new Date(l.createdAt).toLocaleDateString('th-TH'),
-      l.teacherName, l.type, l.startDate, l.endDate, String(l.days),
-      l.reason, l.substitute || '', l.status, l.approverNote || '',
+      l.createdAt ? new Date(l.createdAt).toLocaleDateString('th-TH') : '',
+      l.teacherName ?? '', l.type ?? '', l.startDate ?? '', l.endDate ?? '',
+      l.days != null ? String(l.days) : '',
+      l.reason ?? '', l.substitute ?? '', l.status ?? '', l.approverNote ?? '',
     ]));
-    const csv = '﻿' + rows.map(r => r.map(c => `"${c.replace(/"/g, '""')}"`).join(',')).join('\n');
+    const csv = '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

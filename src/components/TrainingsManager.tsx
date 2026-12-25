@@ -25,11 +25,17 @@ export default function TrainingsManager() {
   const [yearFilter, setYearFilter] = useState('');
 
   useEffect(() => {
-    return onSnapshot(query(collection(db, 'teacher_trainings'), orderBy('startDate', 'desc')), snap => {
-      const arr: TrainingRecord[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setItems(arr);
-    });
+    return onSnapshot(
+      query(collection(db, 'teacher_trainings'), orderBy('startDate', 'desc')),
+      snap => {
+        const arr: TrainingRecord[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as Omit<TrainingRecord, 'id'>) }));
+        setItems(arr);
+      },
+      err => {
+        console.error('TrainingsManager snapshot error:', err);
+      }
+    );
   }, []);
 
   const teachers = useMemo(() => Array.from(new Set(items.map(i => i.teacherName))).filter(Boolean).sort(), [items]);
@@ -50,17 +56,22 @@ export default function TrainingsManager() {
   const del = async (t: TrainingRecord) => {
     if (!confirm(`ลบ "${t.topic}"?`)) return;
     try { await deleteDoc(doc(db, 'teacher_trainings', t.id)); }
-    catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    catch (e: unknown) { alert('❌ ' + (e instanceof Error ? e.message : String(e))); }
   };
 
   const exportCsv = () => {
-    const rows = [['ชื่อครู', 'หัวข้อ', 'หน่วยงาน', 'ประเภท', 'เริ่ม', 'สิ้นสุด', 'ชั่วโมง', 'สถานที่', 'งบประมาณ', 'เกียรติบัตร', 'หมายเหตุ']];
+    const csvCell = (c: unknown) => {
+      const s = String(c ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const rows: unknown[][] = [['ชื่อครู', 'หัวข้อ', 'หน่วยงาน', 'ประเภท', 'เริ่ม', 'สิ้นสุด', 'ชั่วโมง', 'สถานที่', 'งบประมาณ', 'เกียรติบัตร', 'หมายเหตุ']];
     filtered.forEach(t => rows.push([
-      t.teacherName, t.topic, t.organizer, t.category,
-      t.startDate, t.endDate, String(t.hours || 0), t.location || '',
-      String(t.budget || 0), t.certificateUrl || '', t.note || '',
+      t.teacherName ?? '', t.topic ?? '', t.organizer ?? '', t.category ?? '',
+      t.startDate ?? '', t.endDate ?? '', String(t.hours || 0), t.location ?? '',
+      String(t.budget || 0), t.certificateUrl ?? '', t.note ?? '',
     ]));
-    const csv = '﻿' + rows.map(r => r.map(c => `"${c.replace(/"/g, '""')}"`).join(',')).join('\n');
+    const csv = '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
