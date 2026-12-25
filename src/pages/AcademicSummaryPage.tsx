@@ -7,21 +7,29 @@ import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { useAcademicData } from '../utils/academicStorage';
-import { SUBJECT_GROUPS, calculateStudentGPA, scorePercents } from '../data/academicData';
+import {
+  SUBJECT_GROUPS,
+  calculateStudentGPA,
+  effectiveGrade,
+  scorePercents,
+  subjectsForSemester,
+} from '../data/academicData';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
-
-const DIRECTOR_NAME = 'นายปรัชญา ปรางค์ชัยภูมิ';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
 
 interface SubjectDistRow {
   classId: string;
   shortName: string;
+  level: 'ประถม' | 'มัธยม';
   room: number;
   code: string;
   name: string;
   group: string;
   teacher: string;
   totalStudents: number;
+  gradedCount: number;
+  undecidedCount: number;
+  isPrimaryTerm1Only: boolean;
   counts: {
     '4': number;
     '3.5': number;
@@ -38,9 +46,9 @@ interface SubjectDistRow {
   pct3Up: number;
   avgCourseworkPct: number; // % คะแนนเก็บเฉลี่ย (เทียบคะแนนเต็มของระดับชั้น)
   avgFinalExamPct: number;  // % คะแนนสอบปลายภาคเฉลี่ย (เทียบคะแนนเต็มของระดับชั้น)
-  avgTotalScore: number;    // คะแนนรวมเฉลี่ย (เต็ม 100)
+  avgTotalScore: number;    // คะแนนรวมเฉลี่ย (เต็ม 100 หรือ 50 สำหรับประถมภาค 1)
   consistencyGap: number;   // ส่วนต่างระหว่าง % คะแนนเก็บ กับ % สอบปลายภาค
-  teachingStatus: 'ดีเยี่ยม (วัดผลเที่ยงตรง)' | 'มาตรฐานดี' | 'ควรนิเทศ/ซ่อมเสริม';
+  teachingStatus: 'ดีเยี่ยม (วัดผลเที่ยงตรง)' | 'มาตรฐานดี' | 'ควรนิเทศ/ซ่อมเสริม' | 'รอตัดสินปลายปี (ภาค 1)';
 }
 
 const GROUP_ICONS: Record<string, string> = {
@@ -88,52 +96,75 @@ function AcademicSummaryContent() {
   const [rowsLimit, setRowsLimit] = useState<number>(50);
   const [selectedRiskClass, setSelectedRiskClass] = useState<string>('all');
 
+  const selectedTerm: '1' | '2' | 'all' = semester.includes('ตลอดปี')
+    ? 'all'
+    : semester.includes('2/')
+      ? '2'
+      : '1';
+
   // คำนวณข้อมูลรายวิชาทั้งหมดพร้อมดัชนีคุณภาพการสอน
   const allSubjectMetrics = useMemo<SubjectDistRow[]>(() => {
     const rows: SubjectDistRow[] = [];
 
     for (const cls of classesData) {
-      for (const subj of cls.subjects) {
+      const activeSubjects = subjectsForSemester(cls, selectedTerm);
+      for (const subj of activeSubjects) {
         const counts = {
           '4': 0, '3.5': 0, '3': 0, '2.5': 0,
           '2': 0, '1.5': 0, '1': 0, '0': 0, 'ร': 0, 'มส': 0,
         };
         let gradeSum = 0;
         let gradedCount = 0;
+        let undecidedCount = 0;
         let cwSum = 0;
         let finSum = 0;
         let totalScoreSum = 0;
+        let hasAnyTerm2 = false;
 
         for (const st of cls.students) {
-          const sc = st.scores[subj.code] || { coursework: 0, finalExam: 0, total: 0, grade: '' };
-          const g = sc.grade || '0';
-          if (g in counts) {
+          const sc = st.scores[subj.code];
+          const g = effectiveGrade(sc).trim();
+          if (sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined)) {
+            hasAnyTerm2 = true;
+          }
+          if (!g) {
+            undecidedCount += 1;
+          } else if (g in counts) {
             counts[g as keyof typeof counts] += 1;
           }
-          const gNum = parseFloat(g);
-          if (!isNaN(gNum)) {
+          const gNum = g === '' ? NaN : Number(g);
+          if (!Number.isNaN(gNum)) {
             gradeSum += gNum;
             gradedCount += 1;
           }
-          const pctOf = scorePercents(cls.level, { coursework: Number(sc.coursework) || 0, finalExam: Number(sc.finalExam) || 0, term2Coursework: sc.term2Coursework, term2FinalExam: sc.term2FinalExam });
+          const safeSc = sc || { coursework: 0, finalExam: 0, total: 0, grade: '' };
+          const pctOf = scorePercents(cls.level, {
+            coursework: Number(safeSc.coursework) || 0,
+            finalExam: Number(safeSc.finalExam) || 0,
+            term2Coursework: safeSc.term2Coursework,
+            term2FinalExam: safeSc.term2FinalExam,
+          });
           cwSum += pctOf.courseworkPct;
           finSum += pctOf.finalPct;
-          totalScoreSum += Number(sc.total) || 0;
+          totalScoreSum += Number(safeSc.total) || 0;
         }
 
         const total = cls.students.length;
         const count3Up = counts['4'] + counts['3.5'] + counts['3'];
         const avgGrade = gradedCount > 0 ? gradeSum / gradedCount : 0;
-        const pct3Up = total > 0 ? (count3Up / total) * 100 : 0;
+        const pct3Up = gradedCount > 0 ? (count3Up / gradedCount) * 100 : 0;
         // percentages, so ประถม (35/15 per term) and มัธยม (70/30) compare on one scale
         const avgCourseworkPct = total > 0 ? cwSum / total : 0;
         const avgFinalExamPct = total > 0 ? finSum / total : 0;
         const avgTotalScore = total > 0 ? totalScoreSum / total : 0;
         const consistencyGap = Math.abs(avgCourseworkPct - avgFinalExamPct);
         const failOrIncomplete = counts['0'] + counts['ร'] + counts['มส'];
+        const isPrimaryTerm1Only = cls.level === 'ประถม' && !hasAnyTerm2 && gradedCount === 0;
 
         let teachingStatus: SubjectDistRow['teachingStatus'] = 'มาตรฐานดี';
-        if (avgGrade >= 3.0 && pct3Up >= 70 && avgFinalExamPct >= 62 && failOrIncomplete === 0) {
+        if (gradedCount === 0 && failOrIncomplete === 0) {
+          teachingStatus = 'รอตัดสินปลายปี (ภาค 1)';
+        } else if (avgGrade >= 3.0 && pct3Up >= 70 && avgFinalExamPct >= 62 && failOrIncomplete === 0) {
           teachingStatus = 'ดีเยี่ยม (วัดผลเที่ยงตรง)';
         } else if (avgGrade < 2.2 || failOrIncomplete > 0 || (avgCourseworkPct - avgFinalExamPct > 28)) {
           teachingStatus = 'ควรนิเทศ/ซ่อมเสริม';
@@ -142,12 +173,16 @@ function AcademicSummaryContent() {
         rows.push({
           classId: cls.classId,
           shortName: cls.shortName,
+          level: cls.level,
           room: cls.room,
           code: subj.code,
           name: subj.name,
           group: subj.group,
           teacher: subj.teacher,
           totalStudents: total,
+          gradedCount,
+          undecidedCount,
+          isPrimaryTerm1Only,
           counts,
           avgGrade,
           pct3Up,
@@ -160,7 +195,7 @@ function AcademicSummaryContent() {
       }
     }
     return rows;
-  }, [classesData]);
+  }, [classesData, selectedTerm]);
 
   // ข้อมูลสำหรับโหมดตารางแยกตามกลุ่มสาระฯ
   const allDistRows = useMemo<SubjectDistRow[]>(() => {
@@ -173,12 +208,16 @@ function AcademicSummaryContent() {
           actRows.push({
             classId: cls.classId,
             shortName: cls.shortName,
+            level: cls.level,
             room: cls.room,
             code: act.code,
             name: act.name,
             group: 'กิจกรรมพัฒนาผู้เรียน',
             teacher: cls.homeroomTeachers.join(', '),
             totalStudents: cls.students.length,
+            gradedCount: cls.students.length,
+            undecidedCount: 0,
+            isPrimaryTerm1Only: false,
             counts: {
               '4': passCount, '3.5': 0, '3': 0, '2.5': 0,
               '2': 0, '1.5': 0, '1': 0, '0': failCount, 'ร': 0, 'มส': 0,
@@ -219,6 +258,8 @@ function AcademicSummaryContent() {
   const totals = useMemo(() => {
     const t = {
       students: 0,
+      graded: 0,
+      undecided: 0,
       '4': 0, '3.5': 0, '3': 0, '2.5': 0,
       '2': 0, '1.5': 0, '1': 0, '0': 0, 'ร': 0, 'มส': 0,
       avgGrade: 0,
@@ -229,6 +270,8 @@ function AcademicSummaryContent() {
 
     for (const r of searchedRows) {
       t.students += r.totalStudents;
+      t.graded += r.gradedCount;
+      t.undecided += r.undecidedCount;
       t['4'] += r.counts['4'];
       t['3.5'] += r.counts['3.5'];
       t['3'] += r.counts['3'];
@@ -240,16 +283,15 @@ function AcademicSummaryContent() {
       t['ร'] += r.counts['ร'];
       t['มส'] += r.counts['มส'];
 
-      const rowGraded = r.totalStudents - r.counts['ร'] - r.counts['มส'];
-      if (rowGraded > 0 && r.group !== 'กิจกรรมพัฒนาผู้เรียน') {
-        weightedGradeSum += r.avgGrade * rowGraded;
-        gradedStudentCount += rowGraded;
+      if (r.gradedCount > 0 && r.group !== 'กิจกรรมพัฒนาผู้เรียน') {
+        weightedGradeSum += r.avgGrade * r.gradedCount;
+        gradedStudentCount += r.gradedCount;
       }
     }
 
     const total3Up = t['4'] + t['3.5'] + t['3'];
     t.avgGrade = gradedStudentCount > 0 ? weightedGradeSum / gradedStudentCount : 0;
-    t.pct3Up = t.students > 0 ? (total3Up / t.students) * 100 : 0;
+    t.pct3Up = t.graded > 0 ? (total3Up / t.graded) * 100 : 0;
     return t;
   }, [searchedRows]);
 
@@ -257,32 +299,43 @@ function AcademicSummaryContent() {
   const directorAnalytics = useMemo(() => {
     // 1. วิเคราะห์วิชาที่เก่งที่สุด และอ่อนที่สุด ของแต่ละชั้นเรียน
     const classStrengthWeakness = classesData.map(cls => {
+      const activeSubjects = subjectsForSemester(cls, selectedTerm);
       const clsSubjs = allSubjectMetrics.filter(m => m.classId === cls.classId);
-      const sorted = [...clsSubjs].sort((a, b) => b.avgGrade - a.avgGrade || b.pct3Up - a.pct3Up);
+      const gradedSubjs = clsSubjs.filter(m => m.gradedCount > 0);
+      const sortPool = gradedSubjs.length ? gradedSubjs : clsSubjs;
+      const sorted = [...sortPool].sort((a, b) =>
+        gradedSubjs.length
+          ? b.avgGrade - a.avgGrade || b.pct3Up - a.pct3Up
+          : b.avgTotalScore - a.avgTotalScore
+      );
       const strongest = sorted[0];
       const weakest = sorted[sorted.length - 1];
 
-      // คำนวณ GPA เฉลี่ยของห้อง
-      const studentGpas = cls.students.map(st => calculateStudentGPA(st, cls.subjects, true).gpa);
+      // คำนวณ GPA เฉลี่ยของห้องเฉพาะนักเรียนที่มีผลการเรียนตัดสินแล้ว
+      const studentGpas = cls.students
+        .map(st => calculateStudentGPA(st, activeSubjects, true))
+        .filter(info => info.totalCredits > 0);
       const classAvgGpa = studentGpas.length
-        ? studentGpas.reduce((s, v) => s + v, 0) / studentGpas.length
-        : 0;
+        ? studentGpas.reduce((s, v) => s + v.gpa, 0) / studentGpas.length
+        : null;
 
       return {
         classId: cls.classId,
         shortName: cls.shortName,
+        level: cls.level,
         className: cls.className,
         homeroom: cls.homeroomTeachers.join(', '),
         studentCount: cls.students.length,
+        gradedStudentCount: studentGpas.length,
         classAvgGpa,
         strongest,
         weakest,
       };
     });
 
-    // 2. Heatmap 8 กลุ่มสาระ x ระดับชั้น
+    // 2. Heatmap 8 กลุ่มสาระ x ระดับชั้น (นับเฉพาะวิชาที่ตัดสินเกรดแล้ว)
     const groupRanking = CORE_GROUPS_FOR_HEATMAP.map(grp => {
-      const grpRows = allSubjectMetrics.filter(m => grp.match(m.group));
+      const grpRows = allSubjectMetrics.filter(m => grp.match(m.group) && m.gradedCount > 0);
       const avgGpa = grpRows.length
         ? grpRows.reduce((s, r) => s + r.avgGrade, 0) / grpRows.length
         : 0;
@@ -300,15 +353,19 @@ function AcademicSummaryContent() {
 
       return {
         ...grp,
+        gradedSubjectCount: grpRows.length,
         avgGpa,
         avgPct3Up,
         byClass,
       };
-    }).sort((a, b) => b.avgGpa - a.avgGpa);
+    }).sort((a, b) => (b.gradedSubjectCount > 0 ? 1 : 0) - (a.gradedSubjectCount > 0 ? 1 : 0) || b.avgGpa - a.avgGpa);
 
-    // 3. จัดอันดับรายวิชาที่สอนดีเด่น (Top Teaching Effectiveness)
+    // 3. จัดอันดับรายวิชาที่สอนดีเด่น (Top Teaching Effectiveness — แสดงวิชาที่ตัดสินเกรดแล้วก่อน)
     const topTeachingSubjects = [...allSubjectMetrics]
       .sort((a, b) => {
+        const hasA = a.gradedCount > 0 ? 1 : 0;
+        const hasB = b.gradedCount > 0 ? 1 : 0;
+        if (hasA !== hasB) return hasB - hasA;
         const scoreA = a.avgGrade * 20 + a.pct3Up * 0.4 - a.consistencyGap * 0.3;
         const scoreB = b.avgGrade * 20 + b.pct3Up * 0.4 - b.consistencyGap * 0.3;
         return scoreB - scoreA;
@@ -322,6 +379,7 @@ function AcademicSummaryContent() {
       shortName: string;
       gpa: number;
       gpaFormatted: string;
+      hasGrades: boolean;
       bestSubject: string;
       weakSubjects: string[];
       growthIndex: number; // % สอบปลายภาค เทียบกับ % คะแนนเก็บ
@@ -329,29 +387,40 @@ function AcademicSummaryContent() {
     }> = [];
 
     for (const cls of classesData) {
+      const activeSubjects = subjectsForSemester(cls, selectedTerm);
       for (const st of cls.students) {
-        const gpaInfo = calculateStudentGPA(st, cls.subjects, true);
+        const gpaInfo = calculateStudentGPA(st, activeSubjects, true);
         let bestSubjName = '-';
-        let bestSubjScore = -1;
+        let bestSubjPct = -1;
         const weakSubjs: string[] = [];
         let cwPctSum = 0;
         let finPctSum = 0;
         let subjCount = 0;
         let hasFail = false;
 
-        for (const subj of cls.subjects) {
-          const sc = st.scores[subj.code] || { coursework: 0, finalExam: 0, total: 0, grade: '' };
-          if (sc.total > bestSubjScore) {
-            bestSubjScore = sc.total;
-            bestSubjName = `${subj.name} (${sc.total}%)`;
+        for (const subj of activeSubjects) {
+          const sc = st.scores[subj.code];
+          const safeSc = sc || { coursework: 0, finalExam: 0, total: 0, grade: '' };
+          const isPrathomT1Only =
+            cls.level === 'ประถม' &&
+            safeSc.term2Coursework === undefined &&
+            safeSc.term2FinalExam === undefined;
+          const maxTotal = isPrathomT1Only ? 50 : 100;
+          const totalPct = maxTotal > 0 ? (safeSc.total / maxTotal) * 100 : 0;
+          if (sc && totalPct > bestSubjPct) {
+            bestSubjPct = totalPct;
+            bestSubjName = isPrathomT1Only
+              ? `${subj.name} (${safeSc.total}/50)`
+              : `${subj.name} (${safeSc.total}%)`;
           }
-          if (sc.grade === '0' || sc.grade === '1' || sc.grade === '1.5' || sc.grade === 'ร' || sc.grade === 'มส') {
-            weakSubjs.push(`${subj.name} (เกรด ${sc.grade})`);
+          const g = effectiveGrade(sc).trim();
+          if (g === '0' || g === '1' || g === '1.5' || g === 'ร' || g === 'มส') {
+            weakSubjs.push(`${subj.name} (เกรด ${g})`);
           }
-          if (sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส') {
+          if (g === '0' || g === 'ร' || g === 'มส') {
             hasFail = true;
           }
-          const pctOf = scorePercents(cls.level, sc);
+          const pctOf = scorePercents(cls.level, safeSc);
           cwPctSum += pctOf.courseworkPct;
           finPctSum += pctOf.finalPct;
           subjCount += 1;
@@ -368,6 +437,7 @@ function AcademicSummaryContent() {
           shortName: cls.shortName,
           gpa: gpaInfo.gpa,
           gpaFormatted: gpaInfo.gpaFormatted,
+          hasGrades: gpaInfo.totalCredits > 0,
           bestSubject: bestSubjName,
           weakSubjects: weakSubjs,
           growthIndex,
@@ -381,22 +451,24 @@ function AcademicSummaryContent() {
       : allStudentProfiles.filter(p => p.classId === selectedRiskClass);
 
     const topPerformers = [...filteredProfiles]
-      .filter(p => p.gpa >= 3.5)
+      .filter(p => p.hasGrades && p.gpa >= 3.5)
       .sort((a, b) => b.gpa - a.gpa)
       .slice(0, 12);
 
     const risingStars = [...filteredProfiles]
-      .filter(p => p.gpa >= 2.5)
+      .filter(p => p.hasGrades && p.gpa >= 2.5)
       .sort((a, b) => b.growthIndex - a.growthIndex || b.gpa - a.gpa)
       .slice(0, 12);
 
     const needSupport = [...filteredProfiles]
-      .filter(p => p.gpa < 2.5 || p.weakSubjects.length > 0 || p.hasFailOrIncomplete)
+      .filter(p => (p.hasGrades && p.gpa < 2.5) || p.weakSubjects.length > 0 || p.hasFailOrIncomplete)
       .sort((a, b) => a.gpa - b.gpa || b.weakSubjects.length - a.weakSubjects.length)
       .slice(0, 15);
 
-    const schoolAvgGpa = allStudentProfiles.length
-      ? allStudentProfiles.reduce((s, p) => s + p.gpa, 0) / allStudentProfiles.length
+    const gradedProfiles = allStudentProfiles.filter(p => p.hasGrades);
+    const pendingStudentsCount = allStudentProfiles.length - gradedProfiles.length;
+    const schoolAvgGpa = gradedProfiles.length
+      ? gradedProfiles.reduce((s, p) => s + p.gpa, 0) / gradedProfiles.length
       : 0;
 
     return {
@@ -407,10 +479,13 @@ function AcademicSummaryContent() {
       risingStars,
       needSupport,
       schoolAvgGpa,
+      gradedStudentsCount: gradedProfiles.length,
+      pendingStudentsCount,
       totalStudentsCount: allStudentProfiles.length,
       excellentSubjectCount: allSubjectMetrics.filter(m => m.teachingStatus === 'ดีเยี่ยม (วัดผลเที่ยงตรง)').length,
+      gradedSubjectCount: allSubjectMetrics.filter(m => m.gradedCount > 0).length,
     };
-  }, [classesData, allSubjectMetrics, selectedRiskClass]);
+  }, [classesData, allSubjectMetrics, selectedRiskClass, selectedTerm]);
 
   const exportExcelCsv = () => {
     const safeSem = semester.replace(/[^\wก-๙-]/g, '_');
@@ -418,7 +493,7 @@ function AcademicSummaryContent() {
       [`รายงานสรุปผลสัมฤทธิ์ทางการเรียนและการวิเคราะห์คุณภาพการสอน ${SCHOOL_NAME}`],
       ['กลุ่มสาระ/หมวดวิชา:', selectedGroup, 'ภาคเรียน:', semester],
       [],
-      ['ระดับชั้น', 'ห้อง', 'รหัสวิชา', 'ชื่อรายวิชา', 'ครูผู้สอน', 'รวม(คน)', '4', '3.5', '3', '2.5', '2', '1.5', '1', '0', 'ร', 'มส', 'GPA วิชา', '% เกรด 3 ขึ้นไป', '% คะแนนเก็บ', '% สอบปลายภาค', 'ประเมินการสอน'],
+      ['ระดับชั้น', 'ห้อง', 'รหัสวิชา', 'ชื่อรายวิชา', 'ครูผู้สอน', 'รวม(คน)', '4', '3.5', '3', '2.5', '2', '1.5', '1', '0', 'ร', 'มส', 'รอตัดสิน', 'GPA วิชา', '% เกรด 3 ขึ้นไป', '% คะแนนเก็บ', '% สอบปลายภาค', 'ประเมินการสอน'],
       ...searchedRows.map(r => [
         r.shortName,
         r.room,
@@ -436,8 +511,9 @@ function AcademicSummaryContent() {
         r.counts['0'],
         r.counts['ร'],
         r.counts['มส'],
-        r.group === 'กิจกรรมพัฒนาผู้เรียน' ? 'ผ่าน' : r.avgGrade.toFixed(2),
-        `${r.pct3Up.toFixed(1)}%`,
+        r.undecidedCount,
+        r.group === 'กิจกรรมพัฒนาผู้เรียน' ? 'ผ่าน' : r.gradedCount > 0 ? r.avgGrade.toFixed(2) : '-',
+        r.gradedCount > 0 ? `${r.pct3Up.toFixed(1)}%` : '-',
         `${r.avgCourseworkPct.toFixed(1)}%`,
         `${r.avgFinalExamPct.toFixed(1)}%`,
         r.teachingStatus,
@@ -447,13 +523,13 @@ function AcademicSummaryContent() {
         totals.students,
         totals['4'], totals['3.5'], totals['3'], totals['2.5'],
         totals['2'], totals['1.5'], totals['1'], totals['0'],
-        totals['ร'], totals['มส'],
-        selectedGroup === 'กิจกรรมพัฒนาผู้เรียน' ? '-' : totals.avgGrade.toFixed(2),
-        `${totals.pct3Up.toFixed(1)}%`,
+        totals['ร'], totals['มส'], totals.undecided,
+        selectedGroup === 'กิจกรรมพัฒนาผู้เรียน' || totals.graded === 0 ? '-' : totals.avgGrade.toFixed(2),
+        totals.graded > 0 ? `${totals.pct3Up.toFixed(1)}%` : '-',
         '', '', '',
       ],
     ];
-    downloadCsvReport(`สรุปผลสัมฤทธิ์_${selectedGroup}_${safeSem}.csv`, rows);
+    downloadCsvReport(`สรุปผลสัมฤทธิ์_${selectedGroup}_${safeSem}`, rows);
   };
 
   return (
@@ -551,12 +627,12 @@ function AcademicSummaryContent() {
           {/* Executive KPI Strip */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
             <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '16px 18px', border: '1px solid #E2E8F0', borderLeft: '5px solid #0284C7' }}>
-              <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>GPA เฉลี่ยทั้งโรงเรียน (ป.1–ม.3)</div>
+              <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>GPA เฉลี่ยทั้งโรงเรียน (เฉพาะที่ตัดสินเกรดแล้ว)</div>
               <div style={{ fontSize: '1.75rem', fontWeight: 900, color: '#0284C7', marginTop: 4 }}>
-                {directorAnalytics.schoolAvgGpa.toFixed(2)}
+                {directorAnalytics.gradedStudentsCount > 0 ? directorAnalytics.schoolAvgGpa.toFixed(2) : '-'}
               </div>
               <div style={{ fontSize: '0.74rem', color: '#475569', fontWeight: 700 }}>
-                ประมวลผลจากนักเรียน {directorAnalytics.totalStudentsCount} คน
+                ตัดสินแล้ว {directorAnalytics.gradedStudentsCount} คน{directorAnalytics.pendingStudentsCount > 0 ? ` · รอภาค 2 (ประถม) ${directorAnalytics.pendingStudentsCount} คน` : ''}
               </div>
             </div>
 
@@ -583,10 +659,10 @@ function AcademicSummaryContent() {
             <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '16px 18px', border: '1px solid #E2E8F0', borderLeft: '5px solid #8B5CF6' }}>
               <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>🌟 รายวิชาที่สอนดีเยี่ยม & วัดผลเที่ยงตรง</div>
               <div style={{ fontSize: '1.75rem', fontWeight: 900, color: '#6D28D9', marginTop: 4 }}>
-                {directorAnalytics.excellentSubjectCount} / {allSubjectMetrics.length} วิชา
+                {directorAnalytics.excellentSubjectCount} / {directorAnalytics.gradedSubjectCount} วิชา
               </div>
               <div style={{ fontSize: '0.74rem', color: '#7C3AED', fontWeight: 700 }}>
-                GPA ≥ 3.00 และคะแนนสอบสอดคล้องคะแนนเก็บ
+                GPA ≥ 3.00 และคะแนนสอบสอดคล้องคะแนนเก็บ (จากวิชาที่ตัดสินแล้ว)
               </div>
             </div>
           </div>
@@ -622,7 +698,9 @@ function AcademicSummaryContent() {
                       <td style={{ ...tdCell, fontWeight: 900, color: '#0F172A' }}>{row.shortName}/1</td>
                       <td style={{ ...tdCell, fontWeight: 700 }}>{row.studentCount} คน</td>
                       <td style={{ ...tdCell, fontWeight: 900, color: '#0284C7', background: '#F0F9FF', fontSize: '0.95rem' }}>
-                        {row.classAvgGpa.toFixed(2)}
+                        {row.classAvgGpa !== null ? row.classAvgGpa.toFixed(2) : (
+                          <span style={{ fontSize: '0.74rem', color: '#64748B' }}>รอภาค 2</span>
+                        )}
                       </td>
                       <td style={{ ...tdCell, textAlign: 'left', background: '#F0FDF4' }}>
                         {row.strongest ? (
@@ -631,7 +709,9 @@ function AcademicSummaryContent() {
                               {row.strongest.code} {row.strongest.name}
                             </span>
                             <span style={{ marginLeft: 8, fontSize: '0.76rem', fontWeight: 800, background: '#DCFCE7', color: '#166534', padding: '2px 8px', borderRadius: 999 }}>
-                              GPA {row.strongest.avgGrade.toFixed(2)} · เกรด 3 ขึ้นไป {row.strongest.pct3Up.toFixed(0)}%
+                              {row.strongest.gradedCount > 0
+                                ? `GPA ${row.strongest.avgGrade.toFixed(2)} · เกรด 3 ขึ้นไป ${row.strongest.pct3Up.toFixed(0)}%`
+                                : `เฉลี่ย ${row.strongest.avgTotalScore.toFixed(1)}/50 (ภาค 1)`}
                             </span>
                             <div style={{ fontSize: '0.74rem', color: '#475569', marginTop: 2 }}>
                               ผู้สอน: {row.strongest.teacher}
@@ -646,7 +726,9 @@ function AcademicSummaryContent() {
                               {row.weakest.code} {row.weakest.name}
                             </span>
                             <span style={{ marginLeft: 8, fontSize: '0.76rem', fontWeight: 800, background: '#FEE2E2', color: '#991B1B', padding: '2px 8px', borderRadius: 999 }}>
-                              GPA {row.weakest.avgGrade.toFixed(2)} · เกรด 3 ขึ้นไป {row.weakest.pct3Up.toFixed(0)}%
+                              {row.weakest.gradedCount > 0
+                                ? `GPA ${row.weakest.avgGrade.toFixed(2)} · เกรด 3 ขึ้นไป ${row.weakest.pct3Up.toFixed(0)}%`
+                                : `เฉลี่ย ${row.weakest.avgTotalScore.toFixed(1)}/50 (ภาค 1)`}
                             </span>
                             <div style={{ fontSize: '0.74rem', color: '#475569', marginTop: 2 }}>
                               ผู้สอน: {row.weakest.teacher}
@@ -742,6 +824,7 @@ function AcademicSummaryContent() {
                   {directorAnalytics.topTeachingSubjects.slice(0, 18).map((r, i) => {
                     const isBest = r.teachingStatus === 'ดีเยี่ยม (วัดผลเที่ยงตรง)';
                     const isWarn = r.teachingStatus === 'ควรนิเทศ/ซ่อมเสริม';
+                    const isPending = r.teachingStatus === 'รอตัดสินปลายปี (ภาค 1)';
                     return (
                       <tr key={`${r.classId}_${r.code}`} style={{ borderBottom: '1px solid #E2E8F0' }}>
                         <td style={{ ...tdCell, fontWeight: 900, color: i < 5 ? '#EA580C' : '#475569' }}>
@@ -756,10 +839,10 @@ function AcademicSummaryContent() {
                           {r.avgFinalExamPct.toFixed(1)}%
                         </td>
                         <td style={{ ...tdCell, fontWeight: 900, color: '#0284C7', background: '#F0F9FF' }}>
-                          {r.avgGrade.toFixed(2)}
+                          {r.gradedCount > 0 ? r.avgGrade.toFixed(2) : '-'}
                         </td>
                         <td style={{ ...tdCell, fontWeight: 900, color: '#15803D' }}>
-                          {r.pct3Up.toFixed(1)}%
+                          {r.gradedCount > 0 ? `${r.pct3Up.toFixed(1)}%` : '-'}
                         </td>
                         <td style={tdCell}>
                           <span style={{
@@ -767,8 +850,8 @@ function AcademicSummaryContent() {
                             borderRadius: 999,
                             fontSize: '0.73rem',
                             fontWeight: 800,
-                            background: isBest ? '#DCFCE7' : isWarn ? '#FEF3C7' : '#E0F2FE',
-                            color: isBest ? '#166534' : isWarn ? '#92400E' : '#0369A1',
+                            background: isBest ? '#DCFCE7' : isWarn ? '#FEF3C7' : isPending ? '#F1F5F9' : '#E0F2FE',
+                            color: isBest ? '#166534' : isWarn ? '#92400E' : isPending ? '#475569' : '#0369A1',
                           }}>
                             {r.teachingStatus}
                           </span>
@@ -1067,6 +1150,7 @@ function AcademicSummaryContent() {
                     <th style={{ ...thGrade, background: '#DC2626' }}>0</th>
                     <th style={{ ...thGrade, background: '#64748B' }}>ร</th>
                     <th style={{ ...thGrade, background: '#64748B' }}>มส</th>
+                    <th style={{ ...thGrade, background: '#475569', width: 54 }}>รอผล</th>
                     <th style={{ ...thDark, width: 78 }}>GPA วิชา</th>
                     <th style={{ ...thDark, width: 88 }}>% 3 ขึ้นไป</th>
                   </tr>
@@ -1104,11 +1188,14 @@ function AcademicSummaryContent() {
                       </td>
                       <td style={{ ...tdCell, color: row.counts['ร'] > 0 ? '#DC2626' : '#CBD5E1' }}>{row.counts['ร']}</td>
                       <td style={{ ...tdCell, color: row.counts['มส'] > 0 ? '#DC2626' : '#CBD5E1' }}>{row.counts['มส']}</td>
+                      <td style={{ ...tdCell, fontWeight: 700, color: row.undecidedCount > 0 ? '#B45309' : '#CBD5E1', background: row.undecidedCount > 0 ? '#FFFBEB' : 'transparent' }}>
+                        {row.undecidedCount}
+                      </td>
                       <td style={{ ...tdCell, fontWeight: 900, color: '#0284C7', background: '#F0F9FF' }}>
-                        {row.group === 'กิจกรรมพัฒนาผู้เรียน' ? 'ผ' : row.avgGrade.toFixed(2)}
+                        {row.group === 'กิจกรรมพัฒนาผู้เรียน' ? 'ผ' : row.gradedCount > 0 ? row.avgGrade.toFixed(2) : '-'}
                       </td>
                       <td style={{ ...tdCell, fontWeight: 800, color: '#15803D' }}>
-                        {row.pct3Up.toFixed(1)}%
+                        {row.gradedCount > 0 ? `${row.pct3Up.toFixed(1)}%` : '-'}
                       </td>
                     </tr>
                   ))}
@@ -1129,11 +1216,12 @@ function AcademicSummaryContent() {
                     <td style={{ ...tdCell, color: '#DC2626' }}>{totals['0']}</td>
                     <td style={{ ...tdCell, color: '#64748B' }}>{totals['ร']}</td>
                     <td style={{ ...tdCell, color: '#64748B' }}>{totals['มส']}</td>
+                    <td style={{ ...tdCell, color: '#B45309' }}>{totals.undecided}</td>
                     <td style={{ ...tdCell, color: '#0284C7', background: '#F0F9FF' }}>
-                      {selectedGroup === 'กิจกรรมพัฒนาผู้เรียน' ? '-' : totals.avgGrade.toFixed(2)}
+                      {selectedGroup === 'กิจกรรมพัฒนาผู้เรียน' || totals.graded === 0 ? '-' : totals.avgGrade.toFixed(2)}
                     </td>
                     <td style={{ ...tdCell, color: '#15803D' }}>
-                      {totals.pct3Up.toFixed(1)}%
+                      {totals.graded > 0 ? `${totals.pct3Up.toFixed(1)}%` : '-'}
                     </td>
                   </tr>
                 </tfoot>
@@ -1177,12 +1265,18 @@ function AcademicSummaryContent() {
               <tr key={r.classId}>
                 <td style={{ textAlign: 'center', fontWeight: 700 }}>{r.shortName}/1</td>
                 <td style={{ textAlign: 'center' }}>{r.studentCount} คน</td>
-                <td style={{ textAlign: 'center', fontWeight: 800 }}>{r.classAvgGpa.toFixed(2)}</td>
-                <td>
-                  {r.strongest ? `${r.strongest.code} ${r.strongest.name} (GPA ${r.strongest.avgGrade.toFixed(2)})` : '-'}
+                <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                  {r.classAvgGpa !== null ? r.classAvgGpa.toFixed(2) : 'รอภาค 2'}
                 </td>
                 <td>
-                  {r.weakest ? `${r.weakest.code} ${r.weakest.name} (GPA ${r.weakest.avgGrade.toFixed(2)})` : '-'}
+                  {r.strongest
+                    ? `${r.strongest.code} ${r.strongest.name} (${r.strongest.gradedCount > 0 ? `GPA ${r.strongest.avgGrade.toFixed(2)}` : `${r.strongest.avgTotalScore.toFixed(1)}/50`})`
+                    : '-'}
+                </td>
+                <td>
+                  {r.weakest
+                    ? `${r.weakest.code} ${r.weakest.name} (${r.weakest.gradedCount > 0 ? `GPA ${r.weakest.avgGrade.toFixed(2)}` : `${r.weakest.avgTotalScore.toFixed(1)}/50`})`
+                    : '-'}
                 </td>
               </tr>
             ))}

@@ -218,9 +218,9 @@ export default function SgsPorPor5PrintBook({
         />
       ))}
 
-      {/* ═════ ประถม: สรุปผลทั้งปี ═════ */}
+      {/* ═════ ประถม: สรุปผลทั้งปี (12 คอลัมน์ — พิมพ์แนวนอน) ═════ */}
       {scheme.yearly && (
-        <div className="sgs-sheet">
+        <div className="sgs-sheet sgs-landscape">
           <SheetHeading title="สรุปผลการเรียนตลอดปีการศึกษา" currentClass={currentClass} currentSubject={currentSubject} semesterLabel={semesterLabel} />
           <table className="sgs-table" style={{ fontSize: '10.5pt' }}>
             <thead>
@@ -305,8 +305,8 @@ export default function SgsPorPor5PrintBook({
         <div className="sgs-note">ผู้เรียนต้องมีเวลาเรียนไม่น้อยกว่าร้อยละ 80 ของเวลาเรียนทั้งหมด จึงมีสิทธิ์รับการประเมินผลปลายภาค</div>
       </div>
 
-      {/* ═════ คุณลักษณะอันพึงประสงค์ + การอ่าน คิดวิเคราะห์ และเขียน ═════ */}
-      <div className="sgs-sheet">
+      {/* ═════ ส่วน 3.2: คุณลักษณะอันพึงประสงค์ + การอ่าน คิดวิเคราะห์ และเขียน (12 คอลัมน์ — พิมพ์แนวนอน) ═════ */}
+      <div className="sgs-sheet sgs-landscape">
         <SheetHeading title="ผลการประเมินคุณลักษณะอันพึงประสงค์ และการอ่าน คิดวิเคราะห์ และเขียน" currentClass={currentClass} currentSubject={currentSubject} semesterLabel={semesterLabel} />
         <ItemTable
           heading="คุณลักษณะอันพึงประสงค์"
@@ -345,6 +345,7 @@ function Sign({ role, name, note }: { role: string; name?: string; note?: string
       <div style={{ marginTop: '10pt' }}>ลงชื่อ ................................................</div>
       <div>({name || '................................................'})</div>
       <div>{role}</div>
+      <div style={{ fontSize: '10pt', marginTop: '2pt' }}>วันที่ ....... เดือน ........................ พ.ศ. .......</div>
     </div>
   );
 }
@@ -431,7 +432,7 @@ function ScoreSheet({ term, terms, tp, currentClass, currentSubject, semesterLab
                 <td>{dash(cw)}</td>
                 <td>{dash(fin)}</td>
                 <td style={{ fontWeight: 700 }}>{dash(sum)}</td>
-                <td style={{ fontWeight: 700 }}>{scheme.yearly ? (term === terms - 1 ? (sc?.grade || '-') : '') : (grade || '-')}</td>
+                <td style={{ fontWeight: 700 }}>{scheme.yearly ? '-' : (grade || '-')}</td>
                 <td>{sc?.remedial ? `${sc.remedial.grade} (${sc.remedial.type})` : ''}</td>
               </tr>
             );

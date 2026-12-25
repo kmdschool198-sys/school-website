@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import type { AcademicStudentRecord, ScoreScheme, StudentSubjectScore } from '../../data/academicData';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import type { AcademicStudentRecord, ScoreScheme } from '../../data/academicData';
+import type { ScorePatch } from '../../utils/academicStorage';
 import { courseworkFromDetail, detailHasMarks, fitDetail, type SubjectPlan, type TermDetail } from '../../utils/assessment';
 import { parseClipboardTable, cleanNumeric, isTabularPaste } from '../../utils/excelPaste';
 
@@ -8,11 +9,13 @@ import { parseClipboardTable, cleanNumeric, isTabularPaste } from '../../utils/e
 // Marks above the full mark are cut to it; Enter moves down, Tab across, Ctrl+V pastes a block from Excel.
 
 type View = 'pre' | 'post' | 'all';
-type Patch = Partial<Pick<StudentSubjectScore, 'detail' | 'finalExam' | 'term2FinalExam'>>;
+type Patch = Pick<ScorePatch, 'detail' | 'coursework' | 'finalExam' | 'term2Coursework' | 'term2FinalExam'>;
 
 interface Column { key: string; label: string; full: number; half: 'pre' | 'post' }
 
-export default function IndicatorGrid({ students, subjectCode, subjectHours, scheme, plan, term, locked, onSave }: {
+const DEBOUNCE_MS = 500;
+
+export default function IndicatorGrid({ students, subjectCode, subjectHours, scheme, plan, term, locked, onSave, onBatchSave }: {
   students: AcademicStudentRecord[];
   subjectCode: string;
   /** full study time; attended hours under 80% of it mean มส */
@@ -23,10 +26,16 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
   term: number;
   locked: boolean;
   onSave: (studentCode: string, patch: Patch) => void;
+  onBatchSave?: (items: Array<{ studentCode: string; patch: Patch }>) => void;
 }) {
   const [view, setView] = useState<View>('all');
   const tp = plan[term];
   const finalKey = term === 0 ? 'finalExam' : 'term2FinalExam';
+
+  // Local drafts so typing is instant and Firestore writes are debounced (500ms)
+  const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
+  const pendingPatchesRef = useRef<Map<string, { st: AcademicStudentRecord; cells: Map<string, number | null> }>>(new Map());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const columns: Column[] = [
     ...tp.before.map((full, i) => ({ key: `b${i}`, label: `S${i + 1}`, full, half: 'pre' as const })),
@@ -36,32 +45,93 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
   ];
   const shown = columns.filter(c => view === 'all' || c.half === view);
 
-  const detailOf = (st: AcademicStudentRecord) => fitDetail(st.scores[subjectCode]?.detail?.[term], tp);
+  const detailOf = useCallback(
+    (st: AcademicStudentRecord) => fitDetail(st.scores[subjectCode]?.detail?.[term], tp),
+    [subjectCode, term, tp],
+  );
+
+  const buildRowPatch = useCallback((st: AcademicStudentRecord, cells: { key: string; value: number | null }[]): Patch => {
+    const d: TermDetail = detailOf(st);
+    const patch: Patch = {};
+    for (const { key, value } of cells) {
+      if (key === 'final') {
+        if (term === 0) patch.finalExam = value ?? 0;
+        else patch.term2FinalExam = value === null ? null : value;
+      } else if (key === 'mid') {
+        d.midterm = value;
+      } else {
+        (key[0] === 'b' ? d.before : d.after)[Number(key.slice(1))] = value;
+      }
+    }
+    if (cells.some(c => c.key !== 'final')) {
+      const fitted = fitDetail(d, tp);
+      // keep the other term's marks as they are; a term never entered stays an empty plan-shaped record
+      const all = plan.map((p, i) => (i === term ? fitted : fitDetail(st.scores[subjectCode]?.detail?.[i], p)));
+      patch.detail = all;
+      // When every indicator of this term is cleared back to empty, reset coursework cleanly
+      if (!detailHasMarks(fitted)) {
+        if (term === 0) patch.coursework = 0;
+        else patch.term2Coursework = null;
+      } else {
+        const cw = courseworkFromDetail(fitted);
+        if (term === 0) patch.coursework = cw;
+        else patch.term2Coursework = cw;
+      }
+    }
+    return patch;
+  }, [detailOf, plan, subjectCode, term, tp]);
+
+  const flushPending = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const entries = [...pendingPatchesRef.current.entries()];
+    if (!entries.length) return;
+    pendingPatchesRef.current.clear();
+
+    const batchItems = entries.map(([studentCode, item]) => ({
+      studentCode,
+      patch: buildRowPatch(item.st, [...item.cells.entries()].map(([key, value]) => ({ key, value }))),
+    }));
+
+    if (onBatchSave && batchItems.length > 1) {
+      onBatchSave(batchItems);
+    } else {
+      batchItems.forEach(item => onSave(item.studentCode, item.patch));
+    }
+
+    setDrafts(prev => {
+      const next = { ...prev };
+      for (const [studentCode] of entries) delete next[studentCode];
+      return next;
+    });
+  }, [buildRowPatch, onBatchSave, onSave]);
+
+  // Flush any pending edits when switching subject/term or unmounting
+  useEffect(() => {
+    return () => { flushPending(); };
+  }, [flushPending, subjectCode, term]);
+
+  const queueCellEdit = (st: AcademicStudentRecord, key: string, raw: string, parsed: number | null) => {
+    setDrafts(prev => ({
+      ...prev,
+      [st.code]: { ...(prev[st.code] || {}), [key]: raw },
+    }));
+    const existing = pendingPatchesRef.current.get(st.code) || { st, cells: new Map<string, number | null>() };
+    existing.st = st;
+    existing.cells.set(key, parsed);
+    pendingPatchesRef.current.set(st.code, existing);
+
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => { flushPending(); }, DEBOUNCE_MS);
+  };
+
   const read = (st: AcademicStudentRecord, key: string): number | null => {
     const d = detailOf(st);
     if (key === 'mid') return d.midterm;
     if (key === 'final') return (st.scores[subjectCode]?.[finalKey] as number | undefined) ?? null;
     return (key[0] === 'b' ? d.before : d.after)[Number(key.slice(1))];
-  };
-
-  /** Apply several cell changes of one student as one save */
-  const saveRow = (st: AcademicStudentRecord, cells: { key: string; value: number | null }[]) => {
-    const d: TermDetail = detailOf(st);
-    const patch: Patch = {};
-    for (const { key, value } of cells) {
-      if (key === 'final') {
-        // a blank term-2 final stays unentered; ภาค 1 / มัธยม final is a number like before
-        if (value !== null || term === 0) patch[finalKey] = value ?? 0;
-      }
-      else if (key === 'mid') d.midterm = value;
-      else (key[0] === 'b' ? d.before : d.after)[Number(key.slice(1))] = value;
-    }
-    if (cells.some(c => c.key !== 'final')) {
-      // keep the other term's marks as they are; a term never entered stays an empty plan-shaped record
-      const all = plan.map((p, i) => (i === term ? fitDetail(d, tp) : fitDetail(st.scores[subjectCode]?.detail?.[i], p)));
-      patch.detail = all;
-    }
-    onSave(st.code, patch);
   };
 
   const clamp = (col: Column, v: number) => Math.max(0, Math.min(col.full, v));
@@ -75,16 +145,23 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
     const text = e.clipboardData.getData('text');
     if (!isTabularPaste(text)) return;
     e.preventDefault();
+    flushPending();
+    const batchItems: Array<{ studentCode: string; patch: Patch }> = [];
     parseClipboardTable(text).forEach((cells, r) => {
       const st = students[row + r];
       if (!st) return;
-      const changes = cells.flatMap((cell, c) => {
+      const changes = cells.flatMap((cellVal, c) => {
         const column = shown[col + c];
-        const v = cleanNumeric(cell);
+        const v = cleanNumeric(cellVal);
         return column && v !== null ? [{ key: column.key, value: clamp(column, v) }] : [];
       });
-      if (changes.length) saveRow(st, changes);
+      if (changes.length) {
+        batchItems.push({ studentCode: st.code, patch: buildRowPatch(st, changes) });
+      }
     });
+    if (!batchItems.length) return;
+    if (onBatchSave) onBatchSave(batchItems);
+    else batchItems.forEach(item => onSave(item.studentCode, item.patch));
   };
 
   return (
@@ -106,7 +183,7 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
           <thead>
             <tr style={{ background: '#1E293B', color: 'white' }}>
               <th style={{ ...th, width: 48 }}>เลขที่</th>
-              <th style={{ ...th, textAlign: 'left', minWidth: 180 }}>ชื่อ-นามสกุล</th>
+              <th style={{ ...th, textAlign: 'left', minWidth: 165, position: 'sticky', left: 0, zIndex: 3, background: '#1E293B', boxShadow: '2px 0 4px rgba(0,0,0,0.18)' }}>ชื่อ-นามสกุล</th>
               <th style={th}>เวลาเรียน<div style={{ fontWeight: 600, opacity: 0.9 }}>{subjectHours} ชม.</div></th>
               {shown.map(c => (
                 <th key={c.key} style={{ ...th, minWidth: 64, background: c.key === 'final' || c.key === 'mid' ? '#075985' : '#0369A1' }}>
@@ -123,22 +200,29 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
               const sc = st.scores[subjectCode];
               const d = detailOf(st);
               const termCoursework = detailHasMarks(d) ? courseworkFromDetail(d) : (term === 0 ? sc?.coursework : sc?.term2Coursework);
+              const rowDraft = drafts[st.code];
               return (
-                <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
+                <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0', background: '#FFFFFF' }}>
                   <td style={{ ...td, fontWeight: 800 }}>{st.no}</td>
-                  <td style={{ ...td, textAlign: 'left', fontWeight: 700 }}>{st.name}</td>
+                  <td style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, zIndex: 2, background: '#FFFFFF', boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{st.name}</td>
                   <td style={{ ...td, fontWeight: 800, color: sc && sc.attendedHours < subjectHours * 0.8 ? '#B91C1C' : '#0F172A' }}>{sc?.attendedHours ?? '-'}</td>
                   {shown.map((c, col) => {
                     const v = read(st, c.key);
+                    const displayVal = rowDraft && c.key in rowDraft ? rowDraft[c.key] : (v ?? '');
                     return (
                       <td key={c.key} style={{ ...td, background: c.half === 'pre' ? '#F0F9FF' : '#F8FAFC' }}>
                         <input
                           type="number" min={0} max={c.full} step="any" inputMode="decimal"
-                          value={v ?? ''} disabled={locked}
+                          value={displayVal} disabled={locked}
                           aria-label={`${st.name} ${c.label} เต็ม ${c.full}`}
                           data-ind-row={row} data-ind-col={col}
                           onFocus={e => e.target.select()}
-                          onChange={e => saveRow(st, [{ key: c.key, value: e.target.value === '' ? null : clamp(c, Number(e.target.value)) }])}
+                          onChange={e => {
+                            const raw = e.target.value;
+                            const parsed = raw.trim() === '' ? null : clamp(c, Number(raw));
+                            queueCellEdit(st, c.key, raw, parsed !== null && Number.isNaN(parsed) ? null : parsed);
+                          }}
+                          onBlur={() => flushPending()}
                           onPaste={e => onPaste(e, row, col)}
                           onKeyDown={e => {
                             if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); focusCell(row + 1, col); }

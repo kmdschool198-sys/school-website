@@ -114,27 +114,39 @@ function Dashboard() {
     const scoreOf = (s: { id: string; code?: string; name: string }) => behaviorLogs.filter(l => sameStudent(l, s))
       .reduce((n, l) => n + (l.type === 'add' ? l.points : -l.points), 100);
     const lowBehavior = allStudents.map(s => ({ s, score: scoreOf(s) })).filter(x => x.score < LOW_BEHAVIOR_SCORE);
-    const visitList = Object.values(visits);
-    const visited = visitList.filter(v => v.visited).length;
-    const poor = visitList.filter(v => v.economicStatus !== 'ปกติ').length;
-    const scholarship = visitList.filter(v => v.scholarshipNeed).length;
+    const visitEntries = Object.entries(visits).map(([key, v]) => ({
+      ...v,
+      studentCode: v.studentCode || key,
+    }));
+    // Only count visits for students currently in the active roster (excludes transferred/graduated students)
+    const activeVisits = allStudents
+      .map(s => visitEntries.find(v => sameStudent(v, s)) || visits[s.code] || visits[s.id])
+      .filter((v): v is HomeVisitRecord => !!v);
+    const visited = activeVisits.filter(v => v.visited).length;
+    const poor = activeVisits.filter(v => v.economicStatus !== 'ปกติ').length;
+    const scholarship = activeVisits.filter(v => v.scholarshipNeed).length;
     const sortedBody = [...bodyLogs].filter(l => l.bmi).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     const bmiFlags = allStudents.map(s => ({ s, bmi: sortedBody.find(l => sameStudent(l, s))?.bmi ?? s.bmi }))
       .filter(x => x.bmi && bmiInterpretation(x.bmi) !== 'สมส่วน');
     return { lowBehavior, visited, poor, scholarship, bmiFlags };
   }, [allStudents, behaviorLogs, visits, bodyLogs]);
 
-  // ── วิชาการ ──
+  // ── วิชาการ (aligned with ปพ.6 core-12 & includes GPA 0.00 students where totalCredits > 0) ──
   const academic = useMemo(() => {
     const perClass = classesData.map(c => {
-      const gpas = c.students.map(st => ({ st, gpa: calculateStudentGPA(st, c.subjects).gpa })).filter(x => x.gpa > 0);
+      const gpas = c.students
+        .map(st => {
+          const info = calculateStudentGPA(st, c.subjects, true);
+          return { st, gpa: info.gpa, totalCredits: info.totalCredits };
+        })
+        .filter(x => x.totalCredits > 0);
       const avg = gpas.length ? gpas.reduce((n, x) => n + x.gpa, 0) / gpas.length : 0;
       return { label: c.shortName || c.className, count: gpas.length, avg, risk: gpas.filter(x => x.gpa < LOW_GPA) };
     });
-    const graded = perClass.filter(c => c.count);
+    const graded = perClass.filter(c => c.count > 0);
     const all = graded.reduce((n, c) => n + c.avg * c.count, 0);
     const n = graded.reduce((k, c) => k + c.count, 0);
-    return { perClass, schoolAvg: n ? all / n : 0, riskCount: perClass.reduce((k, c) => k + c.risk.length, 0) };
+    return { perClass, gradedCount: n, schoolAvg: n ? all / n : 0, riskCount: perClass.reduce((k, c) => k + c.risk.length, 0) };
   }, [classesData]);
 
   const pct = (a: number, b: number) => (b ? `${Math.round((a / b) * 100)}%` : '-');
@@ -167,7 +179,7 @@ function Dashboard() {
         <Stat label="ชั้นที่ยังไม่เช็คชื่อ" value={String(notChecked.length)} sub={notChecked.join(', ') || 'ครบทุกชั้น'} warn={notChecked.length > 0 && day.open} />
         <Stat label="ความประพฤติต่ำกว่า 80" value={String(care.lowBehavior.length)} sub="คน ต้องติดตาม" warn={care.lowBehavior.length > 0} />
         <Stat label="เยี่ยมบ้านแล้ว" value={`${care.visited}/${allStudents.length}`} sub={pct(care.visited, allStudents.length)} />
-        <Stat label="GPA เฉลี่ยทั้งโรงเรียน" value={academic.schoolAvg ? academic.schoolAvg.toFixed(2) : '-'} sub={`กลุ่มเสี่ยง ${academic.riskCount} คน`} />
+        <Stat label="GPA เฉลี่ยทั้งโรงเรียน" value={academic.gradedCount > 0 ? academic.schoolAvg.toFixed(2) : '-'} sub={`กลุ่มเสี่ยง ${academic.riskCount} คน`} />
       </div>
 
       <div className="no-print" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))', gap: 12, marginBottom: 16 }}>
@@ -183,7 +195,7 @@ function Dashboard() {
           <TrendLine points={trend} format={v => `${Math.round(v)}%`} selected={date} onSelect={setDate} />
         </ChartCard>
 
-        <ChartCard title="GPA เฉลี่ยรายชั้น" note={`ทั้งโรงเรียน ${academic.schoolAvg ? academic.schoolAvg.toFixed(2) : '-'} · กลุ่มเสี่ยง ${academic.riskCount} คน`}>
+        <ChartCard title="GPA เฉลี่ยรายชั้น" note={`ทั้งโรงเรียน ${academic.gradedCount > 0 ? academic.schoolAvg.toFixed(2) : '-'} · กลุ่มเสี่ยง ${academic.riskCount} คน`}>
           <HBars
             rows={academic.perClass.map(c => ({ label: c.label, value: c.count ? c.avg : null, detail: `${c.count} คน · เสี่ยง ${c.risk.length}` }))}
             max={4}
@@ -207,79 +219,99 @@ function Dashboard() {
         </ChartCard>
       </div>
 
+      <div className="exec-paper-wrap">
       <OfficialDocument style={paper}>
         <OfficialHeader title="รายงานสรุปข้อมูลนักเรียนสำหรับผู้บริหาร" lines={[`ประจำวันที่ ${thaiDateLong(date)}${day.open ? '' : ` (${day.label})`}`]} />
 
         <h4 style={sectionTitle}>1. ข้อมูลนักเรียนรายวัน</h4>
-        <table style={{ fontSize: '14pt' }}>
-          <thead>
-            <tr>
-              <th style={officialTh}>ชั้น</th><th style={officialTh}>นักเรียน</th><th style={officialTh}>มา</th>
-              <th style={officialTh}>ขาด</th><th style={officialTh}>ลา</th><th style={officialTh}>อาหารกลางวัน</th>
-              <th style={officialTh}>ดื่มนม</th><th style={officialTh}>แปรงฟัน</th><th style={officialTh}>หมายเหตุ</th>
-            </tr>
-          </thead>
-          <tbody>
-            {daily.map(r => (
-              <tr key={r.id}>
-                <td style={officialTd}>{r.label}</td><td style={officialTd}>{r.total}</td>
-                <td style={officialTd}>{r.checked ? r.present : '-'}</td><td style={officialTd}>{r.checked ? r.absent : '-'}</td>
-                <td style={officialTd}>{r.checked ? r.leave : '-'}</td><td style={officialTd}>{r.checked ? r.lunch : '-'}</td>
-                <td style={officialTd}>{r.checked ? r.milk : '-'}</td><td style={officialTd}>{r.checked ? r.brush : '-'}</td>
-                <td style={officialTd}>{r.checked ? '' : 'ยังไม่เช็คชื่อ'}</td>
+        <div className="exec-table-scroll">
+          <table style={{ fontSize: '14pt' }}>
+            <thead>
+              <tr>
+                <th style={officialTh}>ชั้น</th><th style={officialTh}>นักเรียน</th><th style={officialTh}>มา</th>
+                <th style={officialTh}>ขาด</th><th style={officialTh}>ลา</th><th style={officialTh}>อาหารกลางวัน</th>
+                <th style={officialTh}>ดื่มนม</th><th style={officialTh}>แปรงฟัน</th><th style={officialTh}>หมายเหตุ</th>
               </tr>
-            ))}
-            <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
-              <td style={officialTd}>รวม</td><td style={officialTd}>{dailyTotal.total}</td><td style={officialTd}>{dailyTotal.present}</td>
-              <td style={officialTd}>{dailyTotal.absent}</td><td style={officialTd}>{dailyTotal.leave}</td><td style={officialTd}>{dailyTotal.lunch}</td>
-              <td style={officialTd}>{dailyTotal.milk}</td><td style={officialTd}>{dailyTotal.brush}</td>
-              <td style={officialTd}>มาเรียน {pct(dailyTotal.present, dailyTotal.checkedTotal)}</td>
-            </tr>
-          </tbody>
-        </table>
-
-        <h4 style={sectionTitle}>2. การดูแลช่วยเหลือนักเรียน</h4>
-        <table style={{ fontSize: '14pt' }}>
-          <tbody>
-            <tr><td style={officialTdLeft}>เยี่ยมบ้านนักเรียนแล้ว</td><td style={{ ...officialTd, width: '30%' }}>{care.visited} จาก {allStudents.length} คน ({pct(care.visited, allStudents.length)})</td></tr>
-            <tr><td style={officialTdLeft}>นักเรียนยากจน / ยากจนพิเศษ (จากการเยี่ยมบ้าน)</td><td style={officialTd}>{care.poor} คน</td></tr>
-            <tr><td style={officialTdLeft}>นักเรียนที่ควรได้รับทุนการศึกษา</td><td style={officialTd}>{care.scholarship} คน</td></tr>
-            <tr><td style={officialTdLeft}>คะแนนความประพฤติต่ำกว่า {LOW_BEHAVIOR_SCORE} คะแนน</td><td style={officialTd}>{care.lowBehavior.length} คน</td></tr>
-            <tr><td style={officialTdLeft}>ภาวะโภชนาการไม่สมส่วน (ค่า BMI ล่าสุด เกณฑ์เดียวกับแบบบันทึกน้ำหนัก-ส่วนสูง)</td><td style={officialTd}>{care.bmiFlags.length} คน</td></tr>
-          </tbody>
-        </table>
-        {care.lowBehavior.length > 0 && (
-          <table style={{ fontSize: '13pt', marginTop: 6 }}>
-            <thead><tr><th style={officialTh}>ที่</th><th style={officialTh}>ชื่อ - สกุล</th><th style={officialTh}>ชั้น</th><th style={officialTh}>คะแนนความประพฤติ</th></tr></thead>
+            </thead>
             <tbody>
-              {care.lowBehavior.map((x, i) => (
-                <tr key={x.s.id}><td style={officialTd}>{i + 1}</td><td style={officialTdLeft}>{x.s.name}</td><td style={officialTd}>{x.s.classLabel}</td><td style={officialTd}>{x.score}</td></tr>
+              {daily.map(r => (
+                <tr key={r.id}>
+                  <td style={officialTd}>{r.label}</td><td style={officialTd}>{r.total}</td>
+                  <td style={officialTd}>{r.checked ? r.present : '-'}</td><td style={officialTd}>{r.checked ? r.absent : '-'}</td>
+                  <td style={officialTd}>{r.checked ? r.leave : '-'}</td><td style={officialTd}>{r.checked ? r.lunch : '-'}</td>
+                  <td style={officialTd}>{r.checked ? r.milk : '-'}</td><td style={officialTd}>{r.checked ? r.brush : '-'}</td>
+                  <td style={officialTd}>{r.checked ? '' : 'ยังไม่เช็คชื่อ'}</td>
+                </tr>
               ))}
+              <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
+                <td style={officialTd}>รวม</td><td style={officialTd}>{dailyTotal.total}</td><td style={officialTd}>{dailyTotal.present}</td>
+                <td style={officialTd}>{dailyTotal.absent}</td><td style={officialTd}>{dailyTotal.leave}</td><td style={officialTd}>{dailyTotal.lunch}</td>
+                <td style={officialTd}>{dailyTotal.milk}</td><td style={officialTd}>{dailyTotal.brush}</td>
+                <td style={officialTd}>มาเรียน {pct(dailyTotal.present, dailyTotal.checkedTotal)}</td>
+              </tr>
             </tbody>
           </table>
+        </div>
+
+        <h4 style={sectionTitle}>2. การดูแลช่วยเหลือนักเรียน</h4>
+        <div className="exec-table-scroll">
+          <table style={{ fontSize: '14pt' }}>
+            <tbody>
+              <tr><td style={officialTdLeft}>เยี่ยมบ้านนักเรียนแล้ว</td><td style={{ ...officialTd, width: '30%' }}>{care.visited} จาก {allStudents.length} คน ({pct(care.visited, allStudents.length)})</td></tr>
+              <tr><td style={officialTdLeft}>นักเรียนยากจน / ยากจนพิเศษ (จากการเยี่ยมบ้าน)</td><td style={officialTd}>{care.poor} คน</td></tr>
+              <tr><td style={officialTdLeft}>นักเรียนที่ควรได้รับทุนการศึกษา</td><td style={officialTd}>{care.scholarship} คน</td></tr>
+              <tr><td style={officialTdLeft}>คะแนนความประพฤติต่ำกว่า {LOW_BEHAVIOR_SCORE} คะแนน</td><td style={officialTd}>{care.lowBehavior.length} คน</td></tr>
+              <tr><td style={officialTdLeft}>ภาวะโภชนาการไม่สมส่วน (ค่า BMI ล่าสุด เกณฑ์เดียวกับแบบบันทึกน้ำหนัก-ส่วนสูง)</td><td style={officialTd}>{care.bmiFlags.length} คน</td></tr>
+            </tbody>
+          </table>
+        </div>
+        {care.lowBehavior.length > 0 && (
+          <div className="exec-table-scroll" style={{ marginTop: 6 }}>
+            <table style={{ fontSize: '13pt' }}>
+              <thead><tr><th style={officialTh}>ที่</th><th style={officialTh}>ชื่อ - สกุล</th><th style={officialTh}>ชั้น</th><th style={officialTh}>คะแนนความประพฤติ</th></tr></thead>
+              <tbody>
+                {care.lowBehavior.map((x, i) => (
+                  <tr key={x.s.id}><td style={officialTd}>{i + 1}</td><td style={officialTdLeft}>{x.s.name}</td><td style={officialTd}>{x.s.classLabel}</td><td style={officialTd}>{x.score}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
         <h4 style={sectionTitle}>3. วิชาการ</h4>
-        <table style={{ fontSize: '14pt' }}>
-          <thead><tr><th style={officialTh}>ชั้น</th><th style={officialTh}>นักเรียนที่มีผลการเรียน</th><th style={officialTh}>GPA เฉลี่ย</th><th style={officialTh}>กลุ่มเสี่ยง (GPA ต่ำกว่า {LOW_GPA})</th></tr></thead>
-          <tbody>
-            {academic.perClass.map(c => (
-              <tr key={c.label}><td style={officialTd}>{c.label}</td><td style={officialTd}>{c.count}</td><td style={officialTd}>{c.count ? c.avg.toFixed(2) : '-'}</td><td style={officialTd}>{c.risk.length}</td></tr>
-            ))}
-            <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
-              <td style={officialTd}>เฉลี่ยทั้งโรงเรียน</td><td style={officialTd}></td>
-              <td style={officialTd}>{academic.schoolAvg ? academic.schoolAvg.toFixed(2) : '-'}</td><td style={officialTd}>{academic.riskCount}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div className="exec-table-scroll">
+          <table style={{ fontSize: '14pt' }}>
+            <thead><tr><th style={officialTh}>ชั้น</th><th style={officialTh}>นักเรียนที่มีผลการเรียน</th><th style={officialTh}>GPA เฉลี่ย</th><th style={officialTh}>กลุ่มเสี่ยง (GPA ต่ำกว่า {LOW_GPA})</th></tr></thead>
+            <tbody>
+              {academic.perClass.map(c => (
+                <tr key={c.label}><td style={officialTd}>{c.label}</td><td style={officialTd}>{c.count}</td><td style={officialTd}>{c.count ? c.avg.toFixed(2) : '-'}</td><td style={officialTd}>{c.risk.length}</td></tr>
+              ))}
+              <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
+                <td style={officialTd}>เฉลี่ยทั้งโรงเรียน</td><td style={officialTd}>{academic.gradedCount || ''}</td>
+                <td style={officialTd}>{academic.gradedCount > 0 ? academic.schoolAvg.toFixed(2) : '-'}</td><td style={officialTd}>{academic.riskCount}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div className="no-print" style={{ marginTop: 6 }}>
           วิเคราะห์รายกลุ่มสาระและรายวิชาเพิ่มเติม: <Link to="/academic-summary">สรุปผลสัมฤทธิ์ 8 กลุ่มสาระ</Link>
         </div>
 
         <SignatureBlock signers={[{ role: 'ผู้รายงาน' }, DIRECTOR_SIGNER]} />
       </OfficialDocument>
+      </div>
 
-      <style>{`@media print { @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; } .print-area { padding: 0 !important; } }`}</style>
+      <style>{`
+        .exec-table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+        @media screen and (max-width: 640px) {
+          .exec-paper-wrap > div { padding: 14px 12px !important; }
+        }
+        @media print {
+          @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; }
+          .print-area { padding: 0 !important; }
+          .exec-table-scroll { overflow: visible !important; }
+        }
+      `}</style>
     </SmartSchoolLayout>
   );
 }
@@ -294,7 +326,7 @@ function Stat({ label, value, sub, warn }: { label: string; value: string; sub?:
   );
 }
 
-const paper: React.CSSProperties = { background: 'white', maxWidth: '210mm', margin: '0 auto', padding: '15mm 15mm 15mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
+const paper: React.CSSProperties = { background: 'white', maxWidth: '210mm', width: '100%', boxSizing: 'border-box', margin: '0 auto', padding: '15mm 15mm 15mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
 const sectionTitle: React.CSSProperties = { fontSize: '16pt', fontWeight: 700, margin: '12pt 0 4pt' };
 const inputStyle: React.CSSProperties = { padding: '7px 10px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.9rem' };
 const printBtn: React.CSSProperties = { background: '#7C3AED', color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };

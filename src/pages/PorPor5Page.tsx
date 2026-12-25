@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { collection, doc, getDocs, onSnapshot, query, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
@@ -10,16 +10,33 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
 import { useAssessmentPlans, useGradingStatus } from '../utils/assessmentStorage';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 import { useStaffScope } from '../utils/staffScope';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
 import { DEFAULT_ACTIVITIES } from '../data/defaultActivities';
-import { attendanceCount, attendanceRangeFor, attendedHours, autoHoursPatch, isUnderAttendance, type AttendanceDay } from '../utils/attendanceHours';
+import {
+  attendanceCount,
+  attendanceRangesFor,
+  autoHoursPatch,
+  filterSchoolAttendanceDays,
+  isUnderAttendance,
+  MIN_CHECKED_DAYS_FOR_MS,
+  type AttendanceDay,
+} from '../utils/attendanceHours';
 import { READ_ITEMS, TRAIT_ITEMS } from '../utils/assessment';
 import PlanEditor from '../components/sgs/PlanEditor';
 import IndicatorGrid from '../components/sgs/IndicatorGrid';
 import ItemsGrid from '../components/sgs/ItemsGrid';
-import { useAcademicData } from '../utils/academicStorage';
-import { calculateClassRanks, scoreScheme, type ScoreScheme } from '../data/academicData';
+import { useAcademicData, type ScorePatch } from '../utils/academicStorage';
+import {
+  calculateClassRanks,
+  defaultSemesterLabel,
+  effectiveGrade,
+  scoreScheme,
+  subjectsForSemester,
+  type ScoreScheme,
+} from '../data/academicData';
 import { downloadCsvReport } from '../utils/csvReport';
 import ExcelPasteModal from '../components/ExcelPasteModal';
 import { parseClipboardTable, cleanNumeric, isTabularPaste } from '../utils/excelPaste';
@@ -27,8 +44,10 @@ import { toast } from '../components/GlobalToast';
 import { normalizeResultCode, resultLookupDocId } from '../data/results';
 import type { BehaviorLogEntry } from './BehaviorPage';
 import SgsPorPor5PrintBook from '../components/SgsPorPor5PrintBook';
+import { DIRECTOR_NAME } from '../config/siteLinks';
 
 const DEPUTY_DIRECTOR_NAME = 'นางสาวเจนจีรา บุญเกตุ';
+const GRID_DEBOUNCE_MS = 500;
 
 // แปลงรหัสชั้นวิชาการ (เช่น m1, p1) เป็นรหัสห้องเช็คชื่อ (เช่น m1_1, p1_1)
 
@@ -59,8 +78,16 @@ function blankScore(hours: number) {
 }
 
 function PorPor5Content() {
-  const { classesData, loaded: scoresLoaded, updateStudentScore: writeStudentScore, updateStudentScores: writeStudentScores } = useAcademicData();
+  const {
+    classesData,
+    loaded: scoresLoaded,
+    loadError,
+    updateStudentScore: writeStudentScore,
+    updateStudentScores: writeStudentScores,
+    resetToDefault,
+  } = useAcademicData();
   const { classes: rosterClasses } = useSchoolRoster();
+  const { holidays, schoolDays } = useSchoolDays();
   const studentDetails = useStudentDetails(); // birth dates for the public results lookup (staff-only)
   const auth = useTeacherAuth();
   const { plans, savePlan } = useAssessmentPlans();
@@ -70,16 +97,18 @@ function PorPor5Content() {
   // A teacher changes only the subjects they teach (by the subject's teacher name); admins change
   // every subject. Every score write on this page goes through the two guards below.
   const staffScope = useStaffScope(auth, classesData);
-  const canEditSubjectIn = (classId: string, subjectCode: string) => {
+  const canEditSubjectIn = useCallback((classId: string, subjectCode: string) => {
     if (staffScope.isAdmin) return true;
     const subj = classesData.find(c => c.classId === classId)?.subjects.find(s => s.code === subjectCode);
     return staffScope.canEditSubject(subj?.teacher);
-  };
-  const updateStudentScore: typeof writeStudentScore = (classId, studentCode, subjectCode, patch) => {
+  }, [classesData, staffScope]);
+  const updateStudentScore = useCallback<typeof writeStudentScore>((classId, studentCode, subjectCode, patch) => {
     if (canEditSubjectIn(classId, subjectCode)) return writeStudentScore(classId, studentCode, subjectCode, patch);
-  };
-  const updateStudentScores: typeof writeStudentScores = cells =>
-    writeStudentScores(cells.filter(c => canEditSubjectIn(c.classId, c.subjectCode)));
+  }, [canEditSubjectIn, writeStudentScore]);
+  const updateStudentScores = useCallback<typeof writeStudentScores>(cells => {
+    const allowed = cells.filter(c => canEditSubjectIn(c.classId, c.subjectCode));
+    if (allowed.length) writeStudentScores(allowed);
+  }, [canEditSubjectIn, writeStudentScores]);
   // classes a teacher works with: the ones they teach a subject in, or are homeroom teacher of
   const myClasses = useMemo(() => staffScope.isAdmin ? classesData : classesData.filter(c =>
     staffScope.canManageClass(c) || c.subjects.some(s => staffScope.canEditSubject(s.teacher))), [classesData, staffScope]);
@@ -90,7 +119,7 @@ function PorPor5Content() {
   const [showPlanEditor, setShowPlanEditor] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('m1');
   const [selectedSubjectCode, setSelectedSubjectCode] = useState<string>('ง21201');
-  const [semesterLabel, setSemesterLabel] = useState<string>('ภาคเรียนที่ 1 ปีการศึกษา 2569');
+  const [semesterLabel, setSemesterLabel] = useState<string>(() => defaultSemesterLabel('2569'));
   const [savedToast, setSavedToast] = useState(false);
   const [printMode, setPrintMode] = useState(false);
   const [showPasteModal, setShowPasteModal] = useState(false);
@@ -98,6 +127,11 @@ function PorPor5Content() {
   const [publishingOnline, setPublishingOnline] = useState(false);
   const [academicHeadName, setAcademicHeadName] = useState<string>('หัวหน้างานวิชาการ/วัดผล');
   const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLogEntry[]>([]);
+  const [pendingAutoHours, setPendingAutoHours] = useState<{
+    checkedDays: number;
+    term: 1 | 2;
+    cells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }>;
+  } | null>(null);
 
   // ดึงรายชื่อหัวหน้างานวิชาการจากคอลเลกชัน personnel อัตโนมัติ
   useEffect(() => {
@@ -108,6 +142,8 @@ function PorPor5Content() {
           setAcademicHeadName(data.name);
         }
       });
+    }, err => {
+      console.error('Failed to load personnel for PorPor5:', err);
     });
   }, []);
 
@@ -117,6 +153,8 @@ function PorPor5Content() {
       if (snap.exists() && Array.isArray(snap.data()?.logs)) {
         setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
       }
+    }, err => {
+      console.error('Failed to load behavior_logs for PorPor5:', err);
     });
   }, []);
 
@@ -125,46 +163,63 @@ function PorPor5Content() {
     [classesData, selectedClassId]
   );
 
+  const selectedTerm: '1' | '2' = semesterLabel.includes('ภาคเรียนที่ 2') ? '2' : '1';
+  const semesterSubjects = useMemo(
+    () => subjectsForSemester(currentClass, selectedTerm),
+    [currentClass, selectedTerm]
+  );
+
+  // a homeroom teacher may look at every subject of their class; other teachers see their own subjects
+  const visibleSubjects = useMemo(() => {
+    const base = semesterSubjects.length ? semesterSubjects : currentClass.subjects;
+    return staffScope.isAdmin || staffScope.canManageClass(currentClass)
+      ? base
+      : base.filter(s => staffScope.canEditSubject(s.teacher));
+  }, [semesterSubjects, currentClass, staffScope]);
+
   const currentSubject = useMemo(
-    () => currentClass.subjects.find(s => s.code === selectedSubjectCode) || currentClass.subjects[0],
-    [currentClass, selectedSubjectCode]
+    () => visibleSubjects.find(s => s.code === selectedSubjectCode)
+      || semesterSubjects.find(s => s.code === selectedSubjectCode)
+      || visibleSubjects[0]
+      || currentClass.subjects[0],
+    [visibleSubjects, semesterSubjects, currentClass.subjects, selectedSubjectCode]
   );
 
   const subjectEditable = canEditSubjectIn(currentClass.classId, currentSubject.code);
   const entryLocked = baseLocked || !subjectEditable;
-  // a homeroom teacher may look at every subject of their class; other teachers see their own subjects
-  const visibleSubjects = staffScope.isAdmin || staffScope.canManageClass(currentClass)
-    ? currentClass.subjects
-    : currentClass.subjects.filter(s => staffScope.canEditSubject(s.teacher));
 
-  // open on a class and subject this teacher may edit
+  // open on a class and subject this teacher may edit, and keep subject valid when semester changes
   useEffect(() => {
-    if (staffScope.isAdmin || !classesData.length) return;
-    if (!myClasses.some(c => c.classId === selectedClassId)) {
+    if (!classesData.length) return;
+    if (!staffScope.isAdmin && !myClasses.some(c => c.classId === selectedClassId)) {
       const first = myClasses[0];
       if (!first) return;
       setSelectedClassId(first.classId);
-      const own = first.subjects.find(s => staffScope.canEditSubject(s.teacher)) || first.subjects[0];
+      const firstSemSubjs = subjectsForSemester(first, selectedTerm);
+      const own = firstSemSubjs.find(s => staffScope.canEditSubject(s.teacher)) || firstSemSubjs[0] || first.subjects[0];
       if (own) setSelectedSubjectCode(own.code);
-    } else if (!visibleSubjects.some(s => s.code === selectedSubjectCode) && visibleSubjects[0]) {
-      setSelectedSubjectCode(visibleSubjects[0].code);
+    } else if (visibleSubjects.length && !visibleSubjects.some(s => s.code === selectedSubjectCode)) {
+      const own = visibleSubjects.find(s => staffScope.canEditSubject(s.teacher)) || visibleSubjects[0];
+      if (own) setSelectedSubjectCode(own.code);
     }
-  }, [staffScope, classesData, myClasses, selectedClassId, selectedSubjectCode, visibleSubjects]);
+  }, [staffScope, classesData, myClasses, selectedClassId, selectedSubjectCode, visibleSubjects, selectedTerm]);
 
   const scheme = scoreScheme(currentClass.level);
   const GRID_COLS = gridColsFor(scheme);
   const subjectPlan = plans[currentClass.classId]?.[currentSubject.code];
-  const saveCell = (studentCode: string, patch: Parameters<typeof updateStudentScore>[3]) => {
+  const saveCell = useCallback((studentCode: string, patch: ScorePatch) => {
     updateStudentScore(currentClass.classId, studentCode, currentSubject.code, patch);
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 1500);
-  };
+  }, [currentClass.classId, currentSubject.code, updateStudentScore]);
 
   const handleClassChange = (cid: string) => {
     setSelectedClassId(cid);
     const nextCls = classesData.find(c => c.classId === cid);
     if (nextCls && nextCls.subjects.length > 0) {
-      const own = nextCls.subjects.find(s => staffScope.canEditSubject(s.teacher)) || nextCls.subjects[0];
+      const nextSubjs = subjectsForSemester(nextCls, selectedTerm);
+      const list = nextSubjs.length ? nextSubjs : nextCls.subjects;
+      const own = list.find(s => staffScope.canEditSubject(s.teacher)) || list[0];
       setSelectedSubjectCode(own.code);
     }
   };
@@ -173,66 +228,89 @@ function PorPor5Content() {
     const dist: Record<string, number> = {
       '4': 0, '3.5': 0, '3': 0, '2.5': 0, '2': 0, '1.5': 0, '1': 0, '0': 0, 'ร': 0, 'มส': 0,
     };
+    let undecided = 0;
     for (const st of currentClass.students) {
       const sc = st.scores[currentSubject.code];
-      const g = sc ? sc.grade : '0';
-      if (g in dist) dist[g] += 1;
+      const g = sc ? effectiveGrade(sc) : '';
+      if (g && g in dist) dist[g] += 1;
+      else undecided += 1;
     }
-    return dist;
+    return { dist, undecided };
   }, [currentClass.students, currentSubject.code]);
 
   const handleOpenPrint = () => {
+    flushGridDrafts();
     setPrintMode(true);
     setTimeout(() => {
       window.print();
     }, 180);
   };
 
-  // ================= 0. เวลาเรียนอัตโนมัติจากระบบเช็คชื่อ =================
-  // When a class sheet opens, every subject's study time follows the daily attendance check,
-  // except hours a teacher typed. Runs once per class and semester per visit.
-  const autoHoursDone = useRef<Set<string>>(new Set());
+  // ================= 0. ตรวจเทียบเวลาเรียนจากระบบเช็คชื่อ (อ่านอย่างเดียว — ไม่เขียน Firestore ตอนเปิดหน้า!) =================
   useEffect(() => {
-    if (!scoresLoaded || baseLocked) return;
+    let cancelled = false;
+    if (!scoresLoaded || baseLocked) {
+      setPendingAutoHours(null);
+      return;
+    }
     const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
-    if (!rosterClass?.students.length) return;
-    const term: 1 | 2 = semesterLabel.includes('ภาคเรียนที่ 2') ? 2 : 1;
-    // re-runs when a new subject cell gets its first score, so its hours follow attendance too
+    if (!rosterClass?.students.length) {
+      setPendingAutoHours(null);
+      return;
+    }
+    const term: 1 | 2 = selectedTerm === '2' ? 2 : 1;
     const cellCount = currentClass.students.reduce((n, st) => n + Object.keys(st.scores).length, 0);
-    if (!cellCount) return;
-    const key = `${currentClass.classId}|${term}|${cellCount}`;
-    if (autoHoursDone.current.has(key)) return;
-    autoHoursDone.current.add(key);
-    let range: { from: string; to: string };
-    try { range = attendanceRangeFor(DEFAULT_ACTIVITIES, scheme.yearly, term); } catch { return; }
+    if (!cellCount) {
+      setPendingAutoHours(null);
+      return;
+    }
+    let ranges: Array<{ from: string; to: string }>;
+    try {
+      ranges = attendanceRangesFor(DEFAULT_ACTIVITIES, scheme.yearly, term);
+    } catch {
+      setPendingAutoHours(null);
+      return;
+    }
+    const isOpenDay = (d: string) => resolveSchoolDay(d, schoolDays, holidays).open;
     void getDocs(query(collection(db, 'attendance'), where('classId', '==', rosterClass.id))).then(snap => {
-      const days = snap.docs.map(d => d.data() as AttendanceDay).filter(d => d.date >= range.from && d.date <= range.to);
-      if (!days.length) return;
-      const cells: Parameters<typeof updateStudentScores>[0] = [];
+      if (cancelled) return;
+      const rawDays = snap.docs.map(d => d.data() as AttendanceDay);
+      const validDays = filterSchoolAttendanceDays(rawDays, ranges, { isOpenDay });
+      if (!validDays.length) {
+        setPendingAutoHours(null);
+        return;
+      }
+      const cells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }> = [];
       for (const st of currentClass.students) {
         const rs = rosterClass.students.find(r => r.code === st.code) || rosterClass.students.find(r => r.name.trim() === st.name.trim());
         if (!rs) continue;
-        const count = attendanceCount(days, rs.id, range);
-        for (const subj of currentClass.subjects) {
-          // only subjects that already have a saved score: a new cell would get a made-up grade 0
+        const count = attendanceCount(validDays, rs.id, ranges, { isOpenDay });
+        for (const subj of semesterSubjects) {
+          if (!canEditSubjectIn(currentClass.classId, subj.code)) continue;
           const current = st.scores[subj.code];
           if (!current) continue;
           const patch = autoHoursPatch(current, count, subj.hours);
           if (patch) cells.push({ classId: currentClass.classId, studentCode: st.code, subjectCode: subj.code, patch });
         }
       }
-      updateStudentScores(cells);
-      if (cells.length) toast.info(`อัปเดตเวลาเรียนจากการเช็คชื่อ ${days.length} วัน อัตโนมัติ (${cells.length} รายการ)`);
+      setPendingAutoHours(cells.length ? { checkedDays: validDays.length, term, cells } : null);
     }).catch(err => {
-      autoHoursDone.current.delete(key);
-      console.error('auto study time failed', err);
+      console.error('compute study time diff failed', err);
+      if (!cancelled) setPendingAutoHours(null);
     });
-  }, [scoresLoaded, baseLocked, rosterClasses, currentClass, semesterLabel, scheme.yearly, updateStudentScores]);
+    return () => { cancelled = true; };
+  }, [scoresLoaded, baseLocked, rosterClasses, currentClass, selectedTerm, scheme.yearly, holidays, schoolDays, semesterSubjects, canEditSubjectIn]);
+
+  const applyPendingAutoHours = () => {
+    if (!pendingAutoHours?.cells.length || baseLocked) return;
+    updateStudentScores(pendingAutoHours.cells);
+    toast.success(`อัปเดตเวลาเรียนจากการเช็คชื่อ ${pendingAutoHours.checkedDays} วันเปิดเรียนแล้ว (${pendingAutoHours.cells.length} รายการ)`);
+    setPendingAutoHours(null);
+  };
 
   // ================= 1. ซิงค์เวลาเรียนจริงจากระบบเช็คชื่อรายวัน =================
   const syncAttendanceFromCloud = async () => {
     if (!canRunShortcut()) return;
-    // the attendance check keys classes by their cloud id and students by "{classId}_{code}"
     const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
     if (!rosterClass) {
       toast.error(`ไม่พบชั้น ${currentClass.shortName} ในรายชื่อที่ใช้เช็คชื่อ — ยังไม่ได้เปลี่ยนเวลาเรียน`);
@@ -240,42 +318,46 @@ function PorPor5Content() {
     }
     setSyncingAtt(true);
     try {
-      const term = semesterLabel.includes('ภาคเรียนที่ 2') ? 2 : 1;
-      const range = attendanceRangeFor(DEFAULT_ACTIVITIES, scheme.yearly, term);
+      const term: 1 | 2 = selectedTerm === '2' ? 2 : 1;
+      const ranges = attendanceRangesFor(DEFAULT_ACTIVITIES, scheme.yearly, term);
+      const isOpenDay = (d: string) => resolveSchoolDay(d, schoolDays, holidays).open;
       const snap = await getDocs(query(collection(db, 'attendance'), where('classId', '==', rosterClass.id)));
-      const days: AttendanceDay[] = snap.docs.map(d => d.data() as AttendanceDay)
-        .filter(d => d.date >= range.from && d.date <= range.to);
+      const rawDays: AttendanceDay[] = snap.docs.map(d => d.data() as AttendanceDay);
+      const days = filterSchoolAttendanceDays(rawDays, ranges, { isOpenDay });
 
       if (days.length === 0) {
-        toast.info(`ยังไม่มีการเช็คชื่อชั้น ${currentClass.shortName} ในภาคเรียนที่ ${term} — ยังไม่ได้เปลี่ยนเวลาเรียน`);
+        toast.info(`ยังไม่มีการเช็คชื่อในวันเปิดเรียนชั้น ${currentClass.shortName} (${scheme.yearly ? 'ตลอดปีการศึกษา' : `ภาคเรียนที่ ${term}`}) — ยังไม่ได้เปลี่ยนเวลาเรียน`);
         return;
       }
 
-      let updated = 0;
-      let lowAttendance = 0;
+      const cells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }> = [];
+      let lowAttendanceMs = 0;
+      let underBelowThreshold = 0;
       const unmatched: string[] = [];
       currentClass.students.forEach(st => {
         const rosterStudent = rosterClass.students.find(r => r.code === st.code) || rosterClass.students.find(r => r.name.trim() === st.name.trim());
-        const hours = rosterStudent ? attendedHours(attendanceCount(days, rosterStudent.id, range), currentSubject.hours) : null;
-        if (hours === null) { unmatched.push(st.name); return; }
-        const under = isUnderAttendance(hours, currentSubject.hours);
-        if (under) lowAttendance++;
+        if (!rosterStudent) { unmatched.push(st.name); return; }
+        const count = attendanceCount(days, rosterStudent.id, ranges, { isOpenDay });
         const sc = st.scores[currentSubject.code];
-        // set มส under 80%, lift an earlier มส once attendance is enough; ร stays
-        updateStudentScore(currentClass.classId, st.code, currentSubject.code, {
-          attendedHours: hours,
-          attendedHoursManual: false, // back to the automatic fill
-          specialGrade: under ? 'มส' : sc?.grade === 'มส' ? null : undefined,
-        });
-        updated++;
+        // Enforces MIN_CHECKED_DAYS_FOR_MS (20 days) and NEVER overwrites existing 'ร' with 'มส'
+        const patch = autoHoursPatch(sc, count, currentSubject.hours, { force: true });
+        if (!patch) { unmatched.push(st.name); return; }
+        if (patch.specialGrade === 'มส') lowAttendanceMs++;
+        else if (isUnderAttendance(patch.attendedHours, currentSubject.hours) && count.checked < MIN_CHECKED_DAYS_FOR_MS) {
+          underBelowThreshold++;
+        }
+        cells.push({ classId: currentClass.classId, studentCode: st.code, subjectCode: currentSubject.code, patch });
       });
+
+      if (cells.length) updateStudentScores(cells);
 
       setEntryTab('scores');
       setSavedToast(true);
       setTimeout(() => setSavedToast(false), 2200);
       toast.success(
-        `ดึงเวลาเรียนจากการเช็คชื่อ ${days.length} วัน (ภาคเรียนที่ ${term}) ให้ ${updated} คน` +
-        (lowAttendance > 0 ? ` · มาเรียนไม่ถึง 80% ${lowAttendance} คน (ติด มส)` : '') +
+        `ดึงเวลาเรียนจากการเช็คชื่อ ${days.length} วันเปิดเรียน (${scheme.yearly ? 'ทั้งปี ไม่รวมปิดเทอม' : `ภาคเรียนที่ ${term}`}) ให้ ${cells.length} คน` +
+        (lowAttendanceMs > 0 ? ` · ติด มส ${lowAttendanceMs} คน` : '') +
+        (underBelowThreshold > 0 ? ` · ต่ำกว่า 80% ${underBelowThreshold} คน (ยังไม่ติด มส เนื่องจากเช็คชื่อยังไม่ครบ ${MIN_CHECKED_DAYS_FOR_MS} วัน)` : '') +
         (unmatched.length > 0 ? ` · ไม่พบข้อมูลเช็คชื่อของ ${unmatched.length} คน: ${unmatched.slice(0, 3).join(', ')}${unmatched.length > 3 ? '…' : ''}` : '')
       );
     } catch (err: any) {
@@ -289,14 +371,20 @@ function PorPor5Content() {
   const syncTraitFromBehavior = () => {
     if (!canRunShortcut()) return;
     if (!window.confirm(`ตั้งคุณลักษณะทั้ง ${TRAIT_ITEMS.length} ข้อของทั้งห้องตามแต้มความประพฤติ (95+ = 3, 80+ = 2, 60+ = 1, ต่ำกว่า = 0)? ค่าที่กรอกไว้จะถูกแทนที่`)) return;
-    currentClass.students.forEach(st => {
+    const cells = currentClass.students.map(st => {
       const stLogs = behaviorLogs.filter(l => l.studentCode === st.code);
       const added = stLogs.filter(l => l.type === 'add').reduce((s, l) => s + l.points, 0);
       const deducted = stLogs.filter(l => l.type === 'deduct').reduce((s, l) => s + l.points, 0);
       const net = 100 + added - deducted;
       const autoTrait: 0 | 1 | 2 | 3 = net >= 95 ? 3 : net >= 80 ? 2 : net >= 60 ? 1 : 0;
-      updateStudentScore(currentClass.classId, st.code, currentSubject.code, { traitItems: TRAIT_ITEMS.map(() => autoTrait) });
+      return {
+        classId: currentClass.classId,
+        studentCode: st.code,
+        subjectCode: currentSubject.code,
+        patch: { traitItems: TRAIT_ITEMS.map(() => autoTrait) } as ScorePatch,
+      };
     });
+    updateStudentScores(cells);
 
     setEntryTab('items');
     setSavedToast(true);
@@ -307,21 +395,23 @@ function PorPor5Content() {
   // ================= 3. ส่งคะแนน ปพ.5/ปพ.6 ขึ้นระบบประกาศผลสอบออนไลน์ (/results) ทันที =================
   const publishClassResultsOnline = async () => {
     if (!staffScope.isAdmin) { toast.warn('การเผยแพร่ผลสอบทำได้เฉพาะผู้ดูแลระบบ'); return; }
-    if (!window.confirm(`ยืนยันการส่งคะแนนทุกวิชาของชั้น ${currentClass.shortName}/1 ขึ้นหน้า "ประกาศผลสอบออนไลน์ (/results)" เพื่อให้ผู้ปกครองและนักเรียนค้นหาด้วยเลขประจำตัวได้ทันที?`)) {
+    if (!window.confirm(`ยืนยันการส่งคะแนนทุกวิชาของชั้น ${currentClass.shortName}/1 (${semesterLabel}) ขึ้นหน้า "ประกาศผลสอบออนไลน์ (/results)" เพื่อให้ผู้ปกครองและนักเรียนค้นหาด้วยเลขประจำตัวได้ทันที?`)) {
       return;
     }
+    flushGridDrafts();
     setPublishingOnline(true);
     try {
-      const announcementId = `acad_${currentClass.classId}_2569_1`;
-      const ranksMap = calculateClassRanks(currentClass.students, currentClass.subjects);
+      const announcementId = `acad_${currentClass.classId}_${currentClass.year}_${selectedTerm}`;
+      const publishSubjects = semesterSubjects.length ? semesterSubjects : currentClass.subjects;
+      const ranksMap = calculateClassRanks(currentClass.students, publishSubjects);
       const batch = writeBatch(db);
       const publishedAt = Date.now();
       const noBirthDate: string[] = [];
 
-      const subjectsMeta = currentClass.subjects.map(s => ({
+      const subjectsMeta = publishSubjects.map(s => ({
         name: `${s.code} ${s.name}`,
         // ประถม before term 2 is out of 50 (term 1 only)
-        maxScore: scheme.yearly && !currentClass.students.some(st => st.scores[s.code]?.term2Coursework !== undefined) ? 50 : 100,
+        maxScore: scheme.yearly && !currentClass.students.some(st => st.scores[s.code]?.term2Coursework !== undefined || st.scores[s.code]?.term2FinalExam !== undefined) ? 50 : 100,
         teacher: s.teacher,
       }));
 
@@ -338,7 +428,7 @@ function PorPor5Content() {
       for (const st of currentClass.students) {
         const normalizedCode = normalizeResultCode(st.code);
         const scoresObj: Record<string, number> = {};
-        for (const s of currentClass.subjects) {
+        for (const s of publishSubjects) {
           const total = st.scores[s.code]?.total;
           if (total !== undefined) scoresObj[`${s.code} ${s.name}`] = total;
         }
@@ -352,7 +442,7 @@ function PorPor5Content() {
           code: normalizedCode,
           name: st.name,
           scores: scoresObj,
-          note: `เกรดเฉลี่ย (GPA): ${rInfo ? rInfo.gpa.toFixed(2) : '-'} · คุณลักษณะฯ: ${st.traitResult}`,
+          note: `เกรดเฉลี่ย (GPA): ${rInfo?.hasGrades ? rInfo.gpa.toFixed(2) : '-'} · คุณลักษณะฯ: ${st.traitResult}`,
           className: `${currentClass.shortName}/${currentClass.room}`,
           publishedAt,
           visible: true, // firestore.rules lets visitors read only visible results
@@ -361,7 +451,7 @@ function PorPor5Content() {
       }
 
       await batch.commit();
-      toast.success(`เผยแพร่ผลสอบชั้น ${currentClass.shortName}/1 ขึ้นหน้าเว็บ /results แล้ว (ค้นด้วยเลขประจำตัว + วันเกิด)` +
+      toast.success(`เผยแพร่ผลสอบชั้น ${currentClass.shortName}/1 (${semesterLabel}) ขึ้นหน้าเว็บ /results แล้ว (ค้นด้วยเลขประจำตัว + วันเกิด)` +
         (noBirthDate.length ? ` · ไม่มีวันเกิดในระบบ ${noBirthDate.length} คน จึงยังค้นไม่ได้: ${noBirthDate.slice(0, 3).join(', ')}` : ''));
     } catch (err: any) {
       toast.error('เผยแพร่ผลสอบออนไลน์ไม่สำเร็จ: ' + (err?.message || err));
@@ -384,48 +474,102 @@ function PorPor5Content() {
     const label = mode === 'full_hours' ? `เวลาเรียนเต็ม ${currentSubject.hours} ชม.`
       : mode === 'trait_3' ? `คุณลักษณะทั้ง ${TRAIT_ITEMS.length} ข้อ = 3` : `อ่าน คิด เขียนทั้ง ${READ_ITEMS.length} ข้อ = 3`;
     if (!window.confirm(`ตั้ง${label} ให้ทั้งห้อง (${currentClass.students.length} คน)? ค่าที่กรอกไว้จะถูกแทนที่`)) return;
-    const patch = mode === 'full_hours' ? { attendedHours: currentSubject.hours, attendedHoursManual: true }
+    const patch: ScorePatch = mode === 'full_hours' ? { attendedHours: currentSubject.hours, attendedHoursManual: true }
       : mode === 'trait_3' ? { traitItems: TRAIT_ITEMS.map(() => 3) } : { readItems: READ_ITEMS.map(() => 3) };
-    currentClass.students.forEach(st => updateStudentScore(currentClass.classId, st.code, currentSubject.code, patch));
+    const cells = currentClass.students.map(st => ({
+      classId: currentClass.classId,
+      studentCode: st.code,
+      subjectCode: currentSubject.code,
+      patch,
+    }));
+    updateStudentScores(cells);
     setEntryTab(mode === 'full_hours' ? 'scores' : 'items');
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 2000);
     toast.success(`ตั้ง${label} ทั้งห้องแล้ว`);
   };
 
-  // ── Spreadsheet-style entry ─────────────────────────────────────────────
-  // Editable number columns in table order. Paste a block copied from Excel into any of them
-  // (rows go down the class list, columns continue to the right), drag the small square at the
-  // bottom-right of a cell to copy its value down, and use Enter / arrow keys to move.
-  const scoreOf = (st: (typeof currentClass.students)[number]) =>
-    st.scores[currentSubject.code] || blankScore(currentSubject.hours);
+  // ── Spreadsheet-style entry (debounced keystrokes + batched paste/fill) ──────────────
+  const scoreOf = useCallback((st: (typeof currentClass.students)[number]) =>
+    st.scores[currentSubject.code] || blankScore(currentSubject.hours),
+    [currentSubject.code, currentSubject.hours],
+  );
 
-  const applyCells = (changes: Array<{ row: number; col: GridCol; value: number }>) => {
-    const byRow = new Map<number, Partial<Record<GridCol, number>>>();
-    changes.forEach(c => byRow.set(c.row, { ...(byRow.get(c.row) || {}), [c.col]: c.value }));
-    byRow.forEach((vals, row) => {
+  const applyCells = useCallback((changes: Array<{ row: number; col: GridCol; value: number | null }>) => {
+    const byRow = new Map<number, ScorePatch>();
+    changes.forEach(c => {
+      const cur = byRow.get(c.row) || {};
+      if (c.col === 'term2Coursework' || c.col === 'term2FinalExam') {
+        cur[c.col] = c.value; // null explicitly deletes the term-2 field in Firestore
+      } else if (c.value !== null) {
+        cur[c.col] = c.value;
+      }
+      if (c.col === 'attendedHours') cur.attendedHoursManual = true;
+      byRow.set(c.row, cur);
+    });
+    const batchCells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }> = [];
+    byRow.forEach((patch, row) => {
       const st = currentClass.students[row];
       if (!st) return;
-      // hours typed or pasted by the teacher are kept; the automatic fill skips them
-      updateStudentScore(currentClass.classId, st.code, currentSubject.code,
-        'attendedHours' in vals ? { ...vals, attendedHoursManual: true } : vals);
+      batchCells.push({ classId: currentClass.classId, studentCode: st.code, subjectCode: currentSubject.code, patch });
     });
+    if (batchCells.length) updateStudentScores(batchCells);
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 1800);
-    return byRow.size;
-  };
+    return batchCells.length;
+  }, [currentClass.classId, currentClass.students, currentSubject.code, updateStudentScores]);
 
-  const clampFor = (col: GridCol, v: number) => {
+  const clampFor = useCallback((col: GridCol, v: number) => {
     return Math.min(gridMaxFor(scheme, col, currentSubject.hours), Math.max(0, v));
+  }, [scheme, currentSubject.hours]);
+
+  // Debounced typing buffer so each keystroke doesn't fire a Firestore write
+  const [gridDrafts, setGridDrafts] = useState<Record<string, string>>({});
+  const pendingGridRef = useRef<Map<string, { row: number; col: GridCol; value: number | null }>>(new Map());
+  const gridTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushGridDrafts = useCallback(() => {
+    if (gridTimerRef.current) {
+      clearTimeout(gridTimerRef.current);
+      gridTimerRef.current = null;
+    }
+    const items = [...pendingGridRef.current.values()];
+    if (!items.length) return;
+    pendingGridRef.current.clear();
+    applyCells(items);
+    setGridDrafts({});
+  }, [applyCells]);
+
+  useEffect(() => {
+    return () => { flushGridDrafts(); };
+  }, [flushGridDrafts, currentClass.classId, currentSubject.code]);
+
+  const handleGridInputChange = (stCode: string, row: number, col: GridCol, raw: string) => {
+    const key = `${stCode}|${col}`;
+    setGridDrafts(prev => ({ ...prev, [key]: raw }));
+    const isTerm2Col = col === 'term2Coursework' || col === 'term2FinalExam';
+    let parsed: number | null;
+    if (raw.trim() === '') {
+      // Clearing a primary Term 2 cell deletes the field (undefined/null) instead of writing 0!
+      parsed = isTerm2Col ? null : 0;
+    } else {
+      const n = Number(raw);
+      if (Number.isNaN(n)) return;
+      parsed = clampFor(col, n);
+    }
+    pendingGridRef.current.set(key, { row, col, value: parsed });
+    if (gridTimerRef.current) clearTimeout(gridTimerRef.current);
+    gridTimerRef.current = setTimeout(() => { flushGridDrafts(); }, GRID_DEBOUNCE_MS);
   };
 
   const handleGridPaste = (e: React.ClipboardEvent<HTMLInputElement>, startRow: number, startCol: GridCol) => {
     const text = e.clipboardData.getData('text');
     if (!isTabularPaste(text)) return;
     e.preventDefault();
+    flushGridDrafts();
     const rows = parseClipboardTable(text);
     const c0 = GRID_COLS.indexOf(startCol);
-    const changes: Array<{ row: number; col: GridCol; value: number }> = [];
+    const changes: Array<{ row: number; col: GridCol; value: number | null }> = [];
     rows.forEach((cells, r) => {
       if (startRow + r >= currentClass.students.length) return;
       cells.forEach((cell, c) => {
@@ -461,19 +605,23 @@ function PorPor5Content() {
       if (fill.to === fill.from) return;
       const src = currentClass.students[fill.from];
       if (!src) return;
-      const value = Number(scoreOf(src)[fill.col] ?? 0);
+      const rawSrcVal = scoreOf(src)[fill.col];
+      const isTerm2Col = fill.col === 'term2Coursework' || fill.col === 'term2FinalExam';
+      const value = rawSrcVal === undefined && isTerm2Col ? null : Number(rawSrcVal ?? 0);
       const [a, b] = fill.to > fill.from ? [fill.from + 1, fill.to] : [fill.to, fill.from - 1];
-      const changes = [];
+      const changes: Array<{ row: number; col: GridCol; value: number | null }> = [];
       for (let r = a; r <= b; r++) changes.push({ row: r, col: fill.col, value });
       const n = applyCells(changes);
-      toast.success(`คัดลอกค่า ${value} ให้อีก ${n} คน`);
+      toast.success(value === null ? `ล้างค่าให้อีก ${n} คน` : `คัดลอกค่า ${value} ให้อีก ${n} คน`);
     };
     window.addEventListener('mouseup', finish);
     return () => window.removeEventListener('mouseup', finish);
-  });
+  }, [fill, currentClass.students, scoreOf, applyCells]);
 
   const gridInput = (st: (typeof currentClass.students)[number], row: number, col: GridCol, style: React.CSSProperties) => {
     const sc = scoreOf(st);
+    const key = `${st.code}|${col}`;
+    const displayValue = key in gridDrafts ? gridDrafts[key] : (sc[col] ?? '');
     const inFill = fill && fill.col === col && row >= Math.min(fill.from, fill.to) && row <= Math.max(fill.from, fill.to);
     return (
       <div
@@ -485,14 +633,16 @@ function PorPor5Content() {
           type="number"
           min={0}
           max={gridMaxFor(scheme, col, currentSubject.hours)}
-          value={sc[col] ?? ''}
+          step="any"
+          value={displayValue}
           disabled={entryLocked}
           data-grid-row={row}
           data-grid-col={col}
           onPaste={ev => handleGridPaste(ev, row, col)}
           onKeyDown={ev => handleGridKey(ev, row, col)}
           onFocus={ev => ev.target.select()}
-          onChange={e => applyCells([{ row, col, value: clampFor(col, Number(e.target.value)) }])}
+          onChange={e => handleGridInputChange(st.code, row, col, e.target.value)}
+          onBlur={() => flushGridDrafts()}
           title="วางหลายช่องจาก Excel ได้ (Ctrl+V) · ลากจุดมุมขวาล่างเพื่อคัดลอกลง · Enter ไปแถวถัดไป"
           style={style}
         />
@@ -506,21 +656,24 @@ function PorPor5Content() {
   };
 
   const handlePasteModalApply = (records: Array<{ studentId: string; values: Record<string, number | null> }>) => {
-    let count = 0;
+    flushGridDrafts();
+    const cells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }> = [];
     for (const rec of records) {
       const st = currentClass.students.find(s => s.code === rec.studentId);
       if (!st) continue;
-      const patch: Partial<Record<GridCol, number>> = {};
+      const patch: ScorePatch = {};
       for (const col of ['coursework', 'finalExam', 'term2Coursework', 'term2FinalExam'] as const) {
         const v = rec.values[col];
         if (v !== null && v !== undefined) patch[col] = clampFor(col, v);
       }
-      updateStudentScore(currentClass.classId, st.code, currentSubject.code, patch);
-      count++;
+      if (Object.keys(patch).length > 0) {
+        cells.push({ classId: currentClass.classId, studentCode: st.code, subjectCode: currentSubject.code, patch });
+      }
     }
+    if (cells.length) updateStudentScores(cells);
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 2000);
-    toast.success(`บันทึกคะแนนจาก Excel สำเร็จ ${count} คน`);
+    toast.success(`บันทึกคะแนนจาก Excel สำเร็จ ${cells.length} คน`);
   };
 
   const pasteStudentRows = useMemo(() => {
@@ -533,16 +686,17 @@ function PorPor5Content() {
         currentValues: {
           coursework: sc?.coursework ?? 0,
           finalExam: sc?.finalExam ?? 0,
-          ...(scheme.yearly ? { term2Coursework: sc?.term2Coursework ?? 0, term2FinalExam: sc?.term2FinalExam ?? 0 } : {}),
+          ...(scheme.yearly ? { term2Coursework: sc?.term2Coursework ?? '', term2FinalExam: sc?.term2FinalExam ?? '' } : {}),
         },
       };
     });
   }, [currentClass.students, currentSubject.code, scheme.yearly]);
 
   const exportSubjectCsv = () => {
+    flushGridDrafts();
     const rows: Array<Array<string | number>> = [
       [`ผลการประเมินกลุ่มสาระการเรียนรู้ ${currentSubject.group} รายวิชา ${currentSubject.name} รหัสวิชา ${currentSubject.code}`],
-      [`ชั้น ${currentClass.className} (${currentClass.shortName}/${currentClass.room})`, semesterLabel, `ครูผู้สอน: ${currentSubject.teacher}`],
+      [`ชั้น ${currentClass.className} (${currentClass.shortName}/${currentClass.room})`, semesterLabel, `ครูผู้สอน: ${currentSubject.teacher}`, `ผู้อำนวยการ: ${DIRECTOR_NAME}`],
       [],
       [
         'เลขที่', 'เลขประจำตัว', 'ชื่อ-สกุล',
@@ -571,12 +725,13 @@ function PorPor5Content() {
         ];
       }),
     ];
-    downloadCsvReport(`ปพ5_${currentClass.shortName}_${currentSubject.code}_${currentSubject.name}.csv`, rows);
+    downloadCsvReport(`ปพ5_${currentClass.shortName}_${currentSubject.code}_${currentSubject.name}`, rows);
   };
 
   if (printMode) {
     return (
-      <div style={{ background: '#475569', minHeight: '100vh', padding: '24px 16px' }}>
+      <div className="pp5-print-wrapper" style={{ background: '#475569', minHeight: '100vh', padding: '24px 16px' }}>
+        <style>{`@media print { .pp5-print-wrapper { background: #FFFFFF !important; padding: 0 !important; min-height: auto !important; } }`}</style>
         <div
           className="no-print"
           style={{
@@ -796,12 +951,75 @@ function PorPor5Content() {
               }}>
                 <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#64748B' }}>เกรด {g}</div>
                 <div style={{ fontSize: '0.95rem', fontWeight: 900, color: g === '0' || g === 'ร' || g === 'มส' ? '#DC2626' : '#0284C7' }}>
-                  {gradeDistribution[g]}
+                  {gradeDistribution.dist[g]}
                 </div>
               </div>
             ))}
+            {gradeDistribution.undecided > 0 && (
+              <div style={{
+                padding: '6px 10px', borderRadius: 10, background: '#FFFBEB',
+                border: '1px solid #FDE68A', textAlign: 'center', minWidth: 58,
+              }}>
+                <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#92400E' }}>รอตัดสิน</div>
+                <div style={{ fontSize: '0.95rem', fontWeight: 900, color: '#B45309' }}>
+                  {gradeDistribution.undecided}
+                </div>
+              </div>
+            )}
           </div>
         </div>
+
+        {/* Explicit Study-Time Diff Banner (No Writes on Load!) */}
+        {pendingAutoHours && !baseLocked && (
+          <div role="status" className="no-print" style={{
+            background: '#FEF3C7', border: '1px solid #F59E0B', borderRadius: 12,
+            padding: '10px 14px', marginBottom: 12, display: 'flex', alignItems: 'center',
+            justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, color: '#78350F',
+          }}>
+            <div style={{ fontSize: '0.84rem', fontWeight: 800 }}>
+              🕒 พบเวลาเรียนจากระบบเช็คชื่อ ({pendingAutoHours.checkedDays} วันเปิดเรียน) ที่ต่างจากที่บันทึกไว้ {pendingAutoHours.cells.length} รายการ (ยังไม่ได้เขียนทับจนกว่าจะกดยืนยัน)
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                onClick={applyPendingAutoHours}
+                style={{
+                  background: '#D97706', color: 'white', border: 'none', borderRadius: 8,
+                  padding: '6px 14px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                }}
+              >
+                อัปเดตเวลาเรียนที่เปลี่ยน ({pendingAutoHours.cells.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingAutoHours(null)}
+                style={{
+                  background: 'white', color: '#78350F', border: '1px solid #F59E0B', borderRadius: 8,
+                  padding: '6px 10px', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer',
+                }}
+              >
+                ปิดไว้ก่อน
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loadError && (
+          <div role="alert" className="no-print" style={{
+            background: '#FEF2F2', border: '1px solid #FCA5A5', color: '#991B1B',
+            borderRadius: 10, padding: '10px 14px', marginBottom: 12, display: 'flex',
+            alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, fontWeight: 700,
+          }}>
+            <span>⚠️ โหลดคะแนนจากเซิร์ฟเวอร์ไม่สำเร็จ ({loadError})</span>
+            <button
+              type="button"
+              onClick={() => void resetToDefault()}
+              style={{ background: '#DC2626', color: 'white', border: 'none', borderRadius: 8, padding: '5px 12px', fontWeight: 800, cursor: 'pointer' }}
+            >
+              ลองโหลดใหม่
+            </button>
+          </div>
+        )}
 
         {/* Smart Auto-Sync & 1-Click Bulk Action Strip */}
         <div style={{
@@ -933,6 +1151,16 @@ function PorPor5Content() {
               term={scheme.yearly ? planTerm : 0}
               locked={entryLocked}
               onSave={saveCell}
+              onBatchSave={items => {
+                updateStudentScores(items.map(it => ({
+                  classId: currentClass.classId,
+                  studentCode: it.studentCode,
+                  subjectCode: currentSubject.code,
+                  patch: it.patch,
+                })));
+                setSavedToast(true);
+                setTimeout(() => setSavedToast(false), 1800);
+              }}
             />
           </div>
         ) : (
@@ -946,7 +1174,7 @@ function PorPor5Content() {
                 <tr style={{ background: '#1E293B', color: 'white' }}>
                   <th style={{ ...thP5, width: 52 }}>เลขที่</th>
                   <th style={{ ...thP5, width: 88 }}>รหัส</th>
-                  <th style={{ ...thP5, textAlign: 'left' }}>ชื่อ-นามสกุล</th>
+                  <th style={{ ...thP5, textAlign: 'left', minWidth: 165, position: 'sticky', left: 0, zIndex: 3, background: '#1E293B', boxShadow: '2px 0 4px rgba(0,0,0,0.18)' }}>ชื่อ-นามสกุล</th>
                   <th style={{ ...thP5, width: 88 }}>เวลาเรียน<br />({currentSubject.hours} ชม.)</th>
                   {scheme.yearly ? (
                     <>
@@ -981,10 +1209,10 @@ function PorPor5Content() {
                   };
 
                   return (
-                    <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
+                    <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0', background: '#FFFFFF' }}>
                       <td style={{ ...tdP5, fontWeight: 800 }}>{st.no}</td>
                       <td style={{ ...tdP5, color: '#475569', fontWeight: 700 }}>{st.code}</td>
-                      <td style={{ ...tdP5, textAlign: 'left', fontWeight: 800, color: '#0F172A' }}>{st.name}</td>
+                      <td style={{ ...tdP5, textAlign: 'left', fontWeight: 800, color: '#0F172A', position: 'sticky', left: 0, zIndex: 2, background: '#FFFFFF', boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{st.name}</td>
                       <td style={tdP5}>
                         {gridInput(st, idx, 'attendedHours', inpStyle)}
                       </td>

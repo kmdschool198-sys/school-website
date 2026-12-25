@@ -2,23 +2,27 @@ import { useState, useMemo, useEffect } from 'react';
 import { collection, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { toast } from '../components/GlobalToast';
-import { SCHOOL_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
 import { Printer, Search, Eye, FileText, ArrowLeft, Edit3, Check, RotateCcw } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
 import { useStaffScope } from '../utils/staffScope';
+import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useAssessmentPlans, useGradingStatus } from '../utils/assessmentStorage';
 import ActivityGrid from '../components/sgs/ActivityGrid';
-import { useAcademicData } from '../utils/academicStorage';
+import { useAcademicData, type ScorePatch } from '../utils/academicStorage';
 import {
   calculateStudentGPA,
   calculateClassRanks,
+  defaultSemesterForDate,
   scoreScheme,
+  subjectsForSemester,
   effectiveGrade,
   type ClassAcademicData,
   type AcademicStudentRecord,
 } from '../data/academicData';
+import { sameStudent, studentCodeOf } from '../utils/studentKey';
 import SssPorPor6PrintBook, { type SssPp6SheetKey } from '../components/SssPorPor6PrintBook';
 
 type PrintMode = 'none' | 'single' | 'batch';
@@ -34,6 +38,7 @@ export default function PorPor6Page() {
 
 function PorPor6Content() {
   const { classesData, loaded: scoresLoaded, updateStudentScore: writeStudentScore, updateStudentEvaluation: writeStudentEvaluation, updateStudentActivities: writeStudentActivities, resetToDefault } = useAcademicData();
+  const { classes: rosterClasses } = useSchoolRoster();
   const auth = useTeacherAuth();
   // A teacher changes only the subjects they teach, and the class record (traits, reading,
   // activities) only of the classes they are homeroom teacher of. Admins change everything.
@@ -76,7 +81,9 @@ function PorPor6Content() {
   };
   const [showActivities, setShowActivities] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('m1');
-  const [semesterLabel, setSemesterLabel] = useState<string>('เทอม 1/2569 (ปัจจุบัน)');
+  const [semesterLabel, setSemesterLabel] = useState<string>(() =>
+    defaultSemesterForDate() === '2' ? 'เทอม 2/2569' : 'เทอม 1/2569 (ปัจจุบัน)'
+  );
   const [search, setSearch] = useState<string>('');
   const [rowsLimit, setRowsLimit] = useState<number>(50);
 
@@ -86,11 +93,45 @@ function PorPor6Content() {
   const [printStudentCode, setPrintStudentCode] = useState<string | null>(null);
   const [formTemplate, setFormTemplate] = useState<FormTemplate>('sss_excel');
   const [defaultSssSheet, setDefaultSssSheet] = useState<SssPp6SheetKey>('all_workbook');
+  // Lightweight Ctrl+P hook: only mount heavy <SssPorPor6PrintBook> when user actually prints
+  const [printingCtrlP, setPrintingCtrlP] = useState(false);
 
-  const currentClass = useMemo(
+  useEffect(() => {
+    const onBeforePrint = () => { if (printMode === 'none') setPrintingCtrlP(true); };
+    const onAfterPrint = () => setPrintingCtrlP(false);
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+    };
+  }, [printMode]);
+
+  const rawCurrentClass = useMemo(
     () => classesData.find(c => c.classId === selectedClassId) || classesData[0],
     [classesData, selectedClassId]
   );
+
+  const selectedTerm: '1' | '2' | 'all' = semesterLabel.includes('ตลอดปี')
+    ? 'all'
+    : semesterLabel.includes('2/')
+      ? '2'
+      : '1';
+
+  // Wire semesterLabel into classData so views, GPA, ranks, and print sheets reflect the chosen term
+  const currentClass = useMemo<ClassAcademicData>(() => {
+    const activeSubjects = subjectsForSemester(rawCurrentClass, selectedTerm);
+    const termDisplay = rawCurrentClass.level === 'ประถม'
+      ? (selectedTerm === '2' ? '2' : selectedTerm === 'all' ? '1–2' : '1')
+      : (selectedTerm === 'all' ? '1–2' : selectedTerm);
+    return {
+      ...rawCurrentClass,
+      semester: termDisplay,
+      director: DIRECTOR_NAME,
+      subjects: activeSubjects.length ? activeSubjects : rawCurrentClass.subjects,
+    };
+  }, [rawCurrentClass, selectedTerm]);
+
   // open on a class this teacher works with
   useEffect(() => {
     if (!staffScope.isAdmin && myClasses.length && !myClasses.some(c => c.classId === selectedClassId)) setSelectedClassId(myClasses[0].classId);
@@ -296,32 +337,56 @@ function PorPor6Content() {
                 if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
                 try {
                   const snap = await getDocs(collection(db, 'club_evaluations'));
-                  const evalMap: Record<string, 'ผ' | 'มผ'> = {};
+                  const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
+                  const evalEntries: Array<{ sid: string; codeSuffix: string; result: 'ผ' | 'มผ' }> = [];
                   snap.forEach(d => {
                     const recs = d.data()?.records || {};
                     for (const [sid, val] of Object.entries(recs as Record<string, { result?: 'ผ' | 'มผ' }>)) {
-                      if (val?.result) evalMap[sid] = val.result;
+                      if (val?.result === 'ผ' || val?.result === 'มผ') {
+                        const lastSeg = sid.includes('_') ? sid.slice(sid.lastIndexOf('_') + 1) : sid;
+                        evalEntries.push({ sid, codeSuffix: studentCodeOf(lastSeg), result: val.result });
+                      }
                     }
                   });
                   let updated = 0;
+                  let failCount = 0;
+                  const clubActCode = currentClass.activities.find(a => a.name.includes('ชุมนุม'))?.code;
                   for (const st of currentClass.students) {
-                    const res = evalMap[st.code] || evalMap[`s_${st.code}`];
-                    if (res) {
-                      updateStudentEvaluation(
-                        currentClass.classId,
-                        st.code,
-                        st.traitResult,
-                        st.readThinkResult,
-                        res === 'มผ' ? 'ไม่ผ่าน' : 'ผ่าน'
-                      );
-                      updated += 1;
+                    const rs = rosterClass?.students.find(r => r.code === st.code || r.name.trim() === st.name.trim());
+                    const studentRef = { id: rs?.id || st.code, code: st.code, name: st.name };
+                    const matched = evalEntries.filter(e =>
+                      sameStudent({ studentId: e.sid }, studentRef) ||
+                      sameStudent({ studentCode: e.sid }, studentRef) ||
+                      e.sid === `s_${st.code}` ||
+                      (!!st.code && e.codeSuffix === studentCodeOf(st.code))
+                    );
+                    if (!matched.length) continue;
+                    // If any club evaluation marks มผ, the student fails that activity
+                    const res: 'ผ' | 'มผ' = matched.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
+                    if (res === 'มผ') failCount += 1;
+                    if (clubActCode) {
+                      updateStudentActivities(currentClass.classId, st.code, {
+                        ...(st.activities || {}),
+                        [clubActCode]: res,
+                      });
                     }
+                    updateStudentEvaluation(
+                      currentClass.classId,
+                      st.code,
+                      st.traitResult,
+                      st.readThinkResult,
+                      res === 'มผ' ? 'ไม่ผ่าน' : 'ผ่าน'
+                    );
+                    updated += 1;
                   }
-                  toast.success(
-                    updated > 0
-                      ? `ซิงค์ผลกิจกรรมชุมนุมเข้าใบ ปพ.6 สำเร็จ ${updated} คน`
-                      : 'ตรวจสอบแล้ว นักเรียนทุกคนผ่านกิจกรรมพัฒนาผู้เรียน'
-                  );
+                  if (updated > 0) {
+                    toast.success(
+                      `ซิงค์ผลกิจกรรมชุมนุมเข้าใบ ปพ.6 สำเร็จ ${updated} คน` +
+                      (failCount > 0 ? ` (ไม่ผ่าน/มผ ${failCount} คน)` : ' (ผ่านทั้งหมด)')
+                    );
+                  } else {
+                    toast.info(`ยังไม่มีผลการประเมินชุมนุมที่ตรงกับนักเรียนชั้น ${currentClass.shortName}/1`);
+                  }
                 } catch (err: any) {
                   toast.error('ซิงค์ผลชุมนุมไม่สำเร็จ: ' + (err?.message || err));
                 }
@@ -549,7 +614,7 @@ function PorPor6Content() {
                 <tr style={{ background: '#F8FAFC', borderBottom: '2px solid #E2E8F0', color: '#334155' }}>
                   <th style={{ ...thStyle, width: 70, textAlign: 'center' }}>เลขที่</th>
                   <th style={{ ...thStyle, width: 120, textAlign: 'center' }}>รหัสนักเรียน</th>
-                  <th style={{ ...thStyle, textAlign: 'left' }}>ชื่อ-นามสกุล</th>
+                  <th style={{ ...thStyle, textAlign: 'left', minWidth: 165, position: 'sticky', left: 0, zIndex: 3, background: '#F8FAFC', boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>ชื่อ-นามสกุล</th>
                   <th style={{ ...thStyle, width: 110, textAlign: 'center' }}>หน่วยกิตที่ได้</th>
                   <th style={{ ...thStyle, width: 110, textAlign: 'center' }}>GPA</th>
                   <th style={{ ...thStyle, width: 110, textAlign: 'center' }}>ลำดับที่</th>
@@ -574,11 +639,11 @@ function PorPor6Content() {
                       <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 700, color: '#475569' }}>
                         {st.code}
                       </td>
-                      <td style={{ ...tdStyle, fontWeight: 800, color: '#1E293B' }}>
+                      <td style={{ ...tdStyle, fontWeight: 800, color: '#1E293B', position: 'sticky', left: 0, zIndex: 2, background: '#FFFFFF', boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>
                         {st.name}
                       </td>
                       <td style={{ ...tdStyle, textAlign: 'center', color: '#475569', fontWeight: 700 }}>
-                        {gpaInfo.earnedCredits.toFixed(1)} / {gpaInfo.totalCredits.toFixed(1)}
+                        {gpaInfo.totalCredits > 0 ? `${gpaInfo.earnedCredits.toFixed(1)} / ${gpaInfo.totalCredits.toFixed(1)}` : '-'}
                       </td>
                       <td style={{ ...tdStyle, textAlign: 'center' }}>
                         <span style={{
@@ -587,14 +652,14 @@ function PorPor6Content() {
                           borderRadius: 999,
                           fontWeight: 900,
                           fontSize: '0.84rem',
-                          background: gpaInfo.gpa >= 3.5 ? '#DCFCE7' : gpaInfo.gpa >= 2.5 ? '#DBEAFE' : '#FEF3C7',
-                          color: gpaInfo.gpa >= 3.5 ? '#15803D' : gpaInfo.gpa >= 2.5 ? '#1D4ED8' : '#B45309',
+                          background: gpaInfo.totalCredits === 0 ? '#F1F5F9' : gpaInfo.gpa >= 3.5 ? '#DCFCE7' : gpaInfo.gpa >= 2.5 ? '#DBEAFE' : '#FEF3C7',
+                          color: gpaInfo.totalCredits === 0 ? '#64748B' : gpaInfo.gpa >= 3.5 ? '#15803D' : gpaInfo.gpa >= 2.5 ? '#1D4ED8' : '#B45309',
                         }}>
                           {gpaInfo.gpaFormatted}
                         </span>
                       </td>
                       <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 800, color: '#334155' }}>
-                        {rInfo ? `${rInfo.rank} / ${rInfo.total}` : '-'}
+                        {rInfo?.hasGrades ? `${rInfo.rank} / ${rInfo.total}` : '-'}
                       </td>
                       <td style={{ ...tdStyle, textAlign: 'center' }}>
                         <button
@@ -648,16 +713,18 @@ function PorPor6Content() {
         </div>
       </div>
 
-      {/* Print-Only Fallback: if user presses Ctrl+P directly on the list page, print all official SSS PorPor 6 sheets! */}
-      <div className="only-print-batch">
-        <SssPorPor6PrintBook
-          classData={currentClass}
-          targetStudents={currentClass.students}
-          ranksMap={ranksMap}
-          plans={plans[currentClass.classId]}
-          defaultSheet="all_workbook"
-        />
-      </div>
+      {/* Print-Only Fallback: mounted only during browser print (beforeprint) so screen DOM stays light */}
+      {printingCtrlP && (
+        <div className="only-print-batch">
+          <SssPorPor6PrintBook
+            classData={currentClass}
+            targetStudents={currentClass.students}
+            ranksMap={ranksMap}
+            plans={plans[currentClass.classId]}
+            defaultSheet="all_workbook"
+          />
+        </div>
+      )}
 
       {/* Modal: ดูข้อมูล/ตรวจสอบและแก้ไขเกรดรายบุคคล */}
       {inspectStudent && (
@@ -715,6 +782,18 @@ export function OfficialPorPor6Form({
       s => !['ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104'].includes(s.code)
     );
   }, [classData.subjects, variant]);
+
+  const scheme = scoreScheme(classData.level);
+  const anyTerm2 = useMemo(
+    () => subjectsToShow.some(subj => {
+      const sc = student.scores[subj.code];
+      return sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined);
+    }),
+    [subjectsToShow, student.scores],
+  );
+  const cwHeaderMax = scheme.yearly ? scheme.courseworkMax * (anyTerm2 ? 2 : 1) : scheme.courseworkMax;
+  const finHeaderMax = scheme.yearly ? scheme.finalMax * (anyTerm2 ? 2 : 1) : scheme.finalMax;
+  const totalHeaderMax = cwHeaderMax + finHeaderMax;
 
   const gpaStats = useMemo(
     () => calculateStudentGPA(student, subjectsToShow, false),
@@ -800,9 +879,9 @@ export function OfficialPorPor6Form({
           <tr style={{ background: '#F8FAFC' }}>
             <th style={{ ...pTh, width: 34 }}>เต็ม</th>
             <th style={{ ...pTh, width: 34 }}>มา</th>
-            <th style={pTh}>70</th>
-            <th style={pTh}>30</th>
-            <th style={pTh}>100</th>
+            <th style={pTh}>{cwHeaderMax}</th>
+            <th style={pTh}>{finHeaderMax}</th>
+            <th style={pTh}>{totalHeaderMax}</th>
             <th style={pTh}>4</th>
             <th style={pTh}>0, 1, 2, 3</th>
             <th style={pTh}>0, 1, 2, 3</th>
@@ -811,6 +890,13 @@ export function OfficialPorPor6Form({
         <tbody>
           {subjectsToShow.map(subj => {
             const sc = student.scores[subj.code];
+            const hasT2 = sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined);
+            const cwTotal = sc
+              ? (scheme.yearly && hasT2 ? (sc.coursework ?? 0) + (sc.term2Coursework ?? 0) : sc.coursework)
+              : undefined;
+            const finTotal = sc
+              ? (scheme.yearly && hasT2 ? (sc.finalExam ?? 0) + (sc.term2FinalExam ?? 0) : sc.finalExam)
+              : undefined;
             return (
               <tr key={subj.code}>
                 <td style={{ ...pTd, textAlign: 'center' }}>{subj.code}</td>
@@ -819,8 +905,8 @@ export function OfficialPorPor6Form({
                 <td style={{ ...pTd, textAlign: 'center' }}>{subj.credits.toFixed(1)}</td>
                 <td style={{ ...pTd, textAlign: 'center' }}>{subj.hours}</td>
                 <td style={{ ...pTd, textAlign: 'center' }}>{dash(sc?.attendedHours)}</td>
-                <td style={{ ...pTd, textAlign: 'center' }}>{dash(sc?.coursework)}</td>
-                <td style={{ ...pTd, textAlign: 'center' }}>{dash(sc?.finalExam)}</td>
+                <td style={{ ...pTd, textAlign: 'center' }}>{dash(cwTotal)}</td>
+                <td style={{ ...pTd, textAlign: 'center' }}>{dash(finTotal)}</td>
                 <td style={{ ...pTd, textAlign: 'center', fontWeight: 700 }}>{dash(sc?.total)}</td>
                 <td style={{ ...pTd, textAlign: 'center', fontWeight: 900 }}>{effectiveGrade(sc) || '-'}</td>
                 <td style={{ ...pTd, textAlign: 'center' }}>{dash(sc?.traitScore)}</td>
@@ -1196,18 +1282,7 @@ function StudentGradeInspectModal({
   canEditSubject: (subjectCode: string) => boolean;
   onClose: () => void;
   onPrint: () => void;
-  onUpdateScore: (
-    subjectCode: string,
-    patch: {
-      coursework?: number;
-      finalExam?: number;
-      specialGrade?: string | null;
-      traitScore?: number;
-      readThinkScore?: number;
-      attendedHours?: number;
-      attendedHoursManual?: boolean;
-    }
-  ) => void;
+  onUpdateScore: (subjectCode: string, patch: ScorePatch) => void;
   onUpdateEval: (
     traitResult: AcademicStudentRecord['traitResult'],
     readThinkResult: AcademicStudentRecord['readThinkResult'],
@@ -1218,6 +1293,7 @@ function StudentGradeInspectModal({
   const [editMode, setEditMode] = useState(false);
   const effectiveEditMode = editMode && !entryLocked;
   const gpaInfo = calculateStudentGPA(student, classData.subjects, true);
+  const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
 
   return (
     <div
@@ -1233,16 +1309,16 @@ function StudentGradeInspectModal({
       <div
         onClick={e => e.stopPropagation()}
         style={{
-          background: '#FFFFFF', borderRadius: 18, maxWidth: 960, width: '100%',
+          background: '#FFFFFF', borderRadius: 18, maxWidth: 1040, width: '100%',
           maxHeight: '90vh', display: 'flex', flexDirection: 'column',
           boxShadow: '0 25px 60px rgba(0,0,0,0.3)', overflow: 'hidden',
         }}
       >
         <div style={{
           background: 'linear-gradient(135deg,#1E293B,#0F172A)', color: 'white',
-          padding: '16px 22px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
+          padding: '16px 22px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12,
         }}>
-          <div>
+          <div style={{ minWidth: 200 }}>
             <div style={{ fontSize: '0.76rem', color: '#38BDF8', fontWeight: 800 }}>
               ตรวจสอบและแก้ไขผลการเรียนรายบุคคล (ปพ.6)
             </div>
@@ -1250,7 +1326,7 @@ function StudentGradeInspectModal({
               เลขที่ {student.no} · {student.name} (รหัส {student.code})
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               disabled={entryLocked}
@@ -1381,6 +1457,7 @@ function StudentGradeInspectModal({
             </div>
           </div>
 
+          <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem', border: '1px solid #E2E8F0' }}>
             <thead>
               <tr style={{ background: '#F1F5F9', color: '#1E293B', borderBottom: '2px solid #CBD5E1' }}>
@@ -1391,7 +1468,13 @@ function StudentGradeInspectModal({
                 <th style={thStyle}>เวลาเรียน</th>
                 <th style={thStyle}>{scheme.yearly ? 'ภาค 1 เก็บ' : 'ระหว่างภาค'} ({scheme.courseworkMax})</th>
                 <th style={thStyle}>{scheme.yearly ? 'ภาค 1 ปลายภาค' : 'ปลายภาค'} ({scheme.finalMax})</th>
-                <th style={thStyle}>{scheme.yearly ? 'รวม (ปี/100)' : 'รวม (100)'}</th>
+                {scheme.yearly && (
+                  <>
+                    <th style={thStyle}>ภาค 2 เก็บ ({scheme.courseworkMax})</th>
+                    <th style={thStyle}>ภาค 2 ปลายภาค ({scheme.finalMax})</th>
+                  </>
+                )}
+                <th style={thStyle}>{scheme.yearly ? 'รวม' : 'รวม (100)'}</th>
                 <th style={thStyle}>เกรด</th>
                 <th style={thStyle}>คุณลักษณะ</th>
                 <th style={thStyle}>อ่านคิดฯ</th>
@@ -1404,6 +1487,8 @@ function StudentGradeInspectModal({
                   attendedHours: subj.hours, traitScore: 3, readThinkScore: 3,
                 };
                 const rowEditable = effectiveEditMode && canEditSubject(subj.code);
+                const effGrade = effectiveGrade(sc);
+                const hasT2 = sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined;
                 return (
                   <tr key={subj.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                     <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 700 }}>{subj.code}</td>
@@ -1418,7 +1503,11 @@ function StudentGradeInspectModal({
                           min={0}
                           max={subj.hours}
                           value={sc.attendedHours}
-                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { attendedHours: Number(e.target.value), attendedHoursManual: true }); }}
+                          onChange={e => {
+                            if (entryLocked) return;
+                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), subj.hours);
+                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { attendedHours: v, attendedHoursManual: true });
+                          }}
                           style={numInput}
                         />
                       ) : `${sc.attendedHours}/${subj.hours}`}
@@ -1431,7 +1520,11 @@ function StudentGradeInspectModal({
                           min={0}
                           max={scheme.courseworkMax}
                           value={sc.coursework}
-                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { coursework: Number(e.target.value) }); }}
+                          onChange={e => {
+                            if (entryLocked) return;
+                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), scheme.courseworkMax);
+                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { coursework: v });
+                          }}
                           style={numInput}
                         />
                       ) : sc.coursework}
@@ -1444,16 +1537,69 @@ function StudentGradeInspectModal({
                           min={0}
                           max={scheme.finalMax}
                           value={sc.finalExam}
-                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { finalExam: Number(e.target.value) }); }}
+                          onChange={e => {
+                            if (entryLocked) return;
+                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), scheme.finalMax);
+                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { finalExam: v });
+                          }}
                           style={numInput}
                         />
                       ) : sc.finalExam}
                     </td>
+                    {scheme.yearly && (
+                      <>
+                        <td style={{ ...tdStyle, textAlign: 'center' }}>
+                          {rowEditable ? (
+                            <input
+                              type="number"
+                              disabled={entryLocked}
+                              min={0}
+                              max={scheme.courseworkMax}
+                              value={sc.term2Coursework ?? ''}
+                              onChange={e => {
+                                if (entryLocked) return;
+                                if (e.target.value === '') {
+                                  onUpdateScore(subj.code, { term2Coursework: null });
+                                  return;
+                                }
+                                const v = clamp(Number(e.target.value), scheme.courseworkMax);
+                                if (!Number.isNaN(v)) onUpdateScore(subj.code, { term2Coursework: v });
+                              }}
+                              style={numInput}
+                            />
+                          ) : (sc.term2Coursework ?? '-')}
+                        </td>
+                        <td style={{ ...tdStyle, textAlign: 'center' }}>
+                          {rowEditable ? (
+                            <input
+                              type="number"
+                              disabled={entryLocked}
+                              min={0}
+                              max={scheme.finalMax}
+                              value={sc.term2FinalExam ?? ''}
+                              onChange={e => {
+                                if (entryLocked) return;
+                                if (e.target.value === '') {
+                                  onUpdateScore(subj.code, { term2FinalExam: null });
+                                  return;
+                                }
+                                const v = clamp(Number(e.target.value), scheme.finalMax);
+                                if (!Number.isNaN(v)) onUpdateScore(subj.code, { term2FinalExam: v });
+                              }}
+                              style={numInput}
+                            />
+                          ) : (sc.term2FinalExam ?? '-')}
+                        </td>
+                      </>
+                    )}
                     <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 800, color: '#0F172A' }}>
                       {sc.total}
+                      {scheme.yearly && !hasT2 && (
+                        <div style={{ fontSize: '0.68rem', color: '#64748B', fontWeight: 700 }}>/50</div>
+                      )}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 900, color: '#0284C7' }}>
-                      {sc.grade}
+                      {effGrade || (scheme.yearly ? 'รอภาค 2' : '-')}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
                       {rowEditable ? (
@@ -1484,6 +1630,7 @@ function StudentGradeInspectModal({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       </div>
     </div>

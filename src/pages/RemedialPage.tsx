@@ -1,6 +1,6 @@
 // งานทะเบียน/วัดผล (SGS): open or close score entry, then record ผลการแก้ตัว for 0 / ร / มส and
 // activity มผ. The original grade stays; the remedial result is what counts in GPA and ปพ.6.
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
@@ -8,6 +8,11 @@ import { useAcademicData } from '../utils/academicStorage';
 import { useGradingStatus } from '../utils/assessmentStorage';
 import { needsRemedial, remedialGradeOptions, type RemedialType } from '../utils/assessment';
 import { todayIso, thaiDateLong } from '../utils/dates';
+
+function localIsoFromMs(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
 export default function RemedialPage() {
   const auth = useTeacherAuth();
@@ -51,7 +56,7 @@ function Remedial({ userName, isRegistrar }: { userName: string; isRegistrar: bo
               {status.entryOpen
                 ? 'ครูผู้สอนกรอกและแก้คะแนนได้ · ปิดการบันทึกก่อน จึงบันทึกผลการแก้ตัวได้ (ตามขั้นตอน SGS)'
                 : 'ครูผู้สอนแก้คะแนนไม่ได้ · งานทะเบียนบันทึกผลการแก้ตัวได้'}
-              {status.updatedBy && ` · ล่าสุดโดย ${status.updatedBy}${status.updatedAt ? ` ${thaiDateLong(new Date(status.updatedAt).toISOString().slice(0, 10))}` : ''}`}
+              {status.updatedBy && ` · ล่าสุดโดย ${status.updatedBy}${status.updatedAt ? ` ${thaiDateLong(localIsoFromMs(status.updatedAt))}` : ''}`}
             </p>
           </div>
           {isRegistrar ? (
@@ -88,6 +93,11 @@ function Remedial({ userName, isRegistrar }: { userName: string; isRegistrar: bo
                     classLabel={cls.shortName} no={st.no} name={st.name} subject={`${subj.code} ${subj.name}`}
                     original={sc.grade} remedial={sc.remedial} canEdit={canEdit}
                     onSave={(grade, type) => updateStudentScore(cls.classId, st.code, subj.code, { remedial: { grade, type, date: todayIso(), by: userName } })}
+                    onClear={() => {
+                      if (window.confirm(`ลบผลการแก้ตัวของ ${st.name} วิชา ${subj.code} ${subj.name} กลับไปใช้ผลเดิม (${sc.grade})?`)) {
+                        updateStudentScore(cls.classId, st.code, subj.code, { remedial: null });
+                      }
+                    }}
                   />
                 ))}
               </tbody>
@@ -127,13 +137,18 @@ function Remedial({ userName, isRegistrar }: { userName: string; isRegistrar: bo
   );
 }
 
-function RemedialRow({ classLabel, no, name, subject, original, remedial, canEdit, onSave }: {
+function RemedialRow({ classLabel, no, name, subject, original, remedial, canEdit, onSave, onClear }: {
   classLabel: string; no: number; name: string; subject: string; original: string;
   remedial?: { grade: string; type: RemedialType; date: string; by: string };
   canEdit: boolean;
   onSave: (grade: string, type: RemedialType) => void;
+  onClear: () => void;
 }) {
   const [type, setType] = useState<RemedialType>(remedial?.type || 'แก้ตัว');
+  useEffect(() => {
+    if (remedial?.type) setType(remedial.type);
+    else setType('แก้ตัว');
+  }, [remedial?.type]);
   const options = remedialGradeOptions(original, type);
   return (
     <tr style={{ borderBottom: '1px solid #E2E8F0' }}>
@@ -143,16 +158,37 @@ function RemedialRow({ classLabel, no, name, subject, original, remedial, canEdi
       <td style={{ ...td, textAlign: 'left' }}>{subject}</td>
       <td style={{ ...td, fontWeight: 900, color: '#B91C1C' }}>{original}</td>
       <td style={td}>
-        <div style={{ display: 'flex', gap: 6, justifyContent: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, justifyContent: 'center', alignItems: 'center', flexWrap: 'wrap' }}>
           <select value={type} onChange={e => setType(e.target.value as RemedialType)} disabled={!canEdit} style={input} aria-label={`${name} ประเภท`}>
             <option value="แก้ตัว">แก้ตัว</option>
             <option value="เรียนซ้ำ">เรียนซ้ำ</option>
           </select>
           <select value={remedial?.type === type ? remedial.grade : ''} disabled={!canEdit} style={{ ...input, fontWeight: 900 }} aria-label={`${name} ผลการแก้ตัว`}
-            onChange={e => e.target.value && onSave(e.target.value, type)}>
+            onChange={e => {
+              if (e.target.value) onSave(e.target.value, type);
+            }}>
             <option value="">เลือกผล</option>
             {options.map(g => <option key={g} value={g}>{g}</option>)}
           </select>
+          {remedial && canEdit && (
+            <button
+              type="button"
+              onClick={onClear}
+              title="ล้างผลการแก้ตัวที่บันทึกผิด"
+              style={{
+                background: '#FEE2E2',
+                color: '#B91C1C',
+                border: '1px solid #FCA5A5',
+                borderRadius: 8,
+                padding: '5px 8px',
+                fontSize: '0.78rem',
+                fontWeight: 800,
+                cursor: 'pointer',
+              }}
+            >
+              ล้างผล
+            </button>
+          )}
         </div>
       </td>
       <td style={{ ...td, fontSize: '0.8rem', color: '#475569' }}>{remedial ? `${thaiDateLong(remedial.date)} · ${remedial.by}` : '-'}</td>

@@ -8,8 +8,33 @@ import {
 } from '../data/academicData';
 import { detailHasMarks, fitDetail, type SubjectPlan } from '../utils/assessment';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
 import { effectiveGrade } from '../data/academicData';
+
+const SSS_PP6_PRINT_STYLES = `
+  .sss-pp6-sheet-landscape { width: 297mm; max-width: 100%; box-sizing: border-box; }
+  .sss-pp6-pages .porpor6-sheet:last-of-type {
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+  .sss-pp6-pages > div:last-child .porpor6-sheet:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+  @media print {
+    @page sss-pp6-landscape { size: A4 landscape; margin: 8mm 10mm; }
+    .sss-pp6-sheet-landscape {
+      page: sss-pp6-landscape;
+      width: 100% !important;
+      max-width: 100% !important;
+    }
+    .sss-pp6-pages > .porpor6-sheet:last-child,
+    .sss-pp6-pages > div:last-child > .porpor6-sheet:last-child {
+      page-break-after: auto !important;
+      break-after: auto !important;
+    }
+  }
+`;
 
 export type SssPp6SheetKey =
   | 'all_workbook'     // พิมพ์ครบทุกหน้าในไฟล์ ปพ6.xlsx (8 ชีตสรุปห้อง + ใบรายงานรายบุคคลทุกคน)
@@ -176,6 +201,7 @@ export default function SssPorPor6PrintBook({
 
   return (
     <div>
+      <style>{SSS_PP6_PRINT_STYLES}</style>
       {/* แถบเลือกชีตของ SSS ปพ.6 (ซ่อนตอนสั่งปริ้น) */}
       <div
         className="no-print"
@@ -227,6 +253,7 @@ export default function SssPorPor6PrintBook({
         </div>
       </div>
 
+      <div className="sss-pp6-pages">
       {/* =====================================================================
           ชีตที่ 1: ข้อมูลสถานศึกษา (ตรงตามชีต 'ข้อมูลสถานศึกษา' A1:L19)
           ===================================================================== */}
@@ -253,8 +280,8 @@ export default function SssPorPor6PrintBook({
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>ระดับชั้น</td><td style={{ ...cellTd, fontWeight: 800 }}>ชั้น{classData.className} ({classData.shortName}/{classData.room})</td></tr>
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>ชื่อครูประจำชั้น ระหว่างเรียน 1</td><td style={{ ...cellTd, fontWeight: 800 }}>{classData.homeroomTeachers.join(' / ')}</td></tr>
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>ชื่อครูประจำชั้น ระหว่างเรียน 2</td><td style={{ ...cellTd, fontWeight: 800 }}>{classData.homeroomTeachers.join(' / ')}</td></tr>
-              <tr><td style={{ ...cellTd, fontWeight: 800 }}>ผู้บริหาร ระหว่างเรียน 1</td><td style={{ ...cellTd, fontWeight: 800 }}>{classData.director}</td></tr>
-              <tr><td style={{ ...cellTd, fontWeight: 800 }}>ผู้บริหาร ระหว่างเรียน 2</td><td style={{ ...cellTd, fontWeight: 800 }}>{classData.director}</td></tr>
+              <tr><td style={{ ...cellTd, fontWeight: 800 }}>ผู้บริหาร ระหว่างเรียน 1</td><td style={{ ...cellTd, fontWeight: 800 }}>{DIRECTOR_NAME}</td></tr>
+              <tr><td style={{ ...cellTd, fontWeight: 800 }}>ผู้บริหาร ระหว่างเรียน 2</td><td style={{ ...cellTd, fontWeight: 800 }}>{DIRECTOR_NAME}</td></tr>
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>ตำแหน่งผู้บริหาร</td><td style={cellTd}>ผู้อำนวยการ{SCHOOL_NAME}</td></tr>
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>วันอนุมัติระหว่างเรียน 1</td><td style={cellTd}>15 ตุลาคม พ.ศ. {classData.year}</td></tr>
               <tr><td style={{ ...cellTd, fontWeight: 800 }}>วันอนุมัติระหว่างเรียน 2</td><td style={cellTd}>31 มีนาคม พ.ศ. {Number(classData.year) + 1}</td></tr>
@@ -362,10 +389,10 @@ export default function SssPorPor6PrintBook({
       )}
 
       {/* =====================================================================
-          ชีตที่ 4: ระหว่างเรียน 1 (ตรงตามชีต 'ระหว่างเรียน 1' A1:AB54)
+          ชีตที่ 4: ระหว่างเรียน 1 (ตรงตามชีต 'ระหว่างเรียน 1' A1:AB54 — แนวนอน A4)
           ===================================================================== */}
       {showTerm1 && (
-        <div className="porpor6-sheet porpor6-page-break" style={sheetBoxStyle}>
+        <div className="porpor6-sheet porpor6-page-break sss-pp6-sheet-landscape" style={sheetBoxStyle}>
           <div style={{ textAlign: 'center', marginBottom: 8 }}>
             <div style={{ fontSize: '12.5pt', fontWeight: 900 }}>{SCHOOL_NAME} · {SCHOOL_AFFILIATION}</div>
             <div style={{ fontSize: '11pt', fontWeight: 900 }}>
@@ -428,10 +455,10 @@ export default function SssPorPor6PrintBook({
       )}
 
       {/* =====================================================================
-          ชีตที่ 5: ระหว่างเรียน 2 (ตรงตามชีต 'ระหว่างเรียน 2' A1:AB54)
+          ชีตที่ 5: ระหว่างเรียน 2 (ตรงตามชีต 'ระหว่างเรียน 2' A1:AB54 — แนวนอน A4)
           ===================================================================== */}
       {showTerm2 && (
-        <div className="porpor6-sheet porpor6-page-break" style={sheetBoxStyle}>
+        <div className="porpor6-sheet porpor6-page-break sss-pp6-sheet-landscape" style={sheetBoxStyle}>
           <div style={{ textAlign: 'center', marginBottom: 8 }}>
             <div style={{ fontSize: '12.5pt', fontWeight: 900 }}>{SCHOOL_NAME} · {SCHOOL_AFFILIATION}</div>
             <div style={{ fontSize: '11pt', fontWeight: 900 }}>
@@ -494,10 +521,10 @@ export default function SssPorPor6PrintBook({
       )}
 
       {/* =====================================================================
-          ชีตที่ 6: คะแนนสอบ (ตรงตามชีต 'คะแนนสอบ' A1:AB54)
+          ชีตที่ 6: คะแนนสอบ (ตรงตามชีต 'คะแนนสอบ' A1:AB54 — แนวนอน A4)
           ===================================================================== */}
       {showExam && (
-        <div className="porpor6-sheet porpor6-page-break" style={sheetBoxStyle}>
+        <div className="porpor6-sheet porpor6-page-break sss-pp6-sheet-landscape" style={sheetBoxStyle}>
           <div style={{ textAlign: 'center', marginBottom: 8 }}>
             <div style={{ fontSize: '12.5pt', fontWeight: 900 }}>{SCHOOL_NAME} · {SCHOOL_AFFILIATION}</div>
             <div style={{ fontSize: '11pt', fontWeight: 900 }}>
@@ -977,11 +1004,11 @@ export default function SssPorPor6PrintBook({
                     <td style={{ ...cellTd, fontWeight: 800 }}>ชื่อผู้อำนวยการโรงเรียน</td>
                     <td style={{ ...cellTd, textAlign: 'center', padding: '6px 4px' }}>
                       <div>ลงชื่อ ....................................................</div>
-                      <div style={{ fontWeight: 800 }}>({classData.director})</div>
+                      <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
                     </td>
                     <td style={{ ...cellTd, textAlign: 'center', padding: '6px 4px' }}>
                       <div>ลงชื่อ ....................................................</div>
-                      <div style={{ fontWeight: 800 }}>({classData.director})</div>
+                      <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
                     </td>
                   </tr>
                 </tbody>
@@ -1055,27 +1082,27 @@ export default function SssPorPor6PrintBook({
                   <tbody>
                     <tr>
                       <td style={{ ...cellTd, padding: '14px 16px', verticalAlign: 'top', height: 210, lineHeight: 1.8 }}>
-                        <div>
-                          นักเรียนมีความตั้งใจเรียนดี ปฏิบัติตามกฎระเบียบของโรงเรียน มีความรับผิดชอบต่องานที่ได้รับมอบหมาย และอยู่ร่วมกับเพื่อนในชั้นเรียนได้อย่างมีความสุข
-                        </div>
-                        <div style={{ marginTop: 14, borderBottom: '1px dotted #64748B', height: 22 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 22 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
                         <div style={{ marginTop: 32, textAlign: 'center' }}>
                           <div>ลงชื่อ ...........................................................</div>
                           <div style={{ fontWeight: 800, marginTop: 4 }}>({classData.homeroomTeachers.join(' / ')})</div>
                           <div style={{ fontWeight: 800 }}>ครูประจำชั้น</div>
+                          <div style={{ fontSize: '8.5pt', marginTop: 2 }}>วันที่ ....... เดือน ...................... พ.ศ. .......</div>
                         </div>
                       </td>
                       <td style={{ ...cellTd, padding: '14px 16px', verticalAlign: 'top', height: 210, lineHeight: 1.8 }}>
-                        <div>
-                          นักเรียนมีพัฒนาการทางการเรียนดีขึ้นอย่างต่อเนื่อง มีระเบียบวินัย มีจิตอาสา ช่วยเหลือส่วนรวม และมีคุณลักษณะอันพึงประสงค์เป็นไปตามเกณฑ์ที่สถานศึกษากำหนด
-                        </div>
-                        <div style={{ marginTop: 14, borderBottom: '1px dotted #64748B', height: 22 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 22 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
                         <div style={{ marginTop: 32, textAlign: 'center' }}>
                           <div>ลงชื่อ ...........................................................</div>
                           <div style={{ fontWeight: 800, marginTop: 4 }}>({classData.homeroomTeachers.join(' / ')})</div>
                           <div style={{ fontWeight: 800 }}>ครูประจำชั้น</div>
+                          <div style={{ fontSize: '8.5pt', marginTop: 2 }}>วันที่ ....... เดือน ...................... พ.ศ. .......</div>
                         </div>
                       </td>
                     </tr>
@@ -1135,6 +1162,7 @@ export default function SssPorPor6PrintBook({
           </div>
         );
       })}
+      </div>
     </div>
   );
 }

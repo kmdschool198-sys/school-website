@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
+import { deleteField, doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   INITIAL_ACADEMIC_DATA,
@@ -27,6 +27,9 @@ import { activityOverall, courseworkFromDetail, detailHasMarks, itemsLevel, type
 const SCORES_DOC = doc(db, 'config', 'academic_scores_2569');
 const CACHE_KEY = 'kmd_academic_scores_cache_v2_2569';
 
+const CLEARABLE_SCORE_KEYS = ['term2Coursework', 'term2FinalExam', 'remedial'] as const;
+type ClearableScoreKey = (typeof CLEARABLE_SCORE_KEYS)[number];
+
 function readCache(): ScoreOverrides {
   try {
     return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') as ScoreOverrides;
@@ -39,35 +42,117 @@ function writeCache(overrides: ScoreOverrides) {
   try { localStorage.setItem(CACHE_KEY, JSON.stringify(overrides)); } catch { /* storage full or blocked */ }
 }
 
-async function saveCell(write: ScoreOverrides) {
+/**
+ * Replace updated score leaves cleanly (instead of deep-merging into old leaves) so cleared
+ * optional fields (term2Coursework, term2FinalExam, remedial) disappear immediately from local
+ * state and cache, while evaluations still merge per student.
+ */
+function applyLocalOverrides(prev: ScoreOverrides, write: ScoreOverrides): ScoreOverrides {
+  let nextScores = prev.scores;
+  if (write.scores) {
+    nextScores = { ...(prev.scores || {}) };
+    for (const [classId, students] of Object.entries(write.scores)) {
+      const nextClass = { ...(nextScores[classId] || {}) };
+      for (const [studentCode, subjects] of Object.entries(students)) {
+        const nextStudent = { ...(nextClass[studentCode] || {}) };
+        for (const [subjectCode, scoreObj] of Object.entries(subjects)) {
+          nextStudent[subjectCode] = scoreObj;
+        }
+        nextClass[studentCode] = nextStudent;
+      }
+      nextScores[classId] = nextClass;
+    }
+  }
+  const nextEvaluations = write.evaluations
+    ? mergeWrite(prev.evaluations || {}, write.evaluations)
+    : prev.evaluations;
+  return {
+    ...(nextScores ? { scores: nextScores } : {}),
+    ...(nextEvaluations ? { evaluations: nextEvaluations } : {}),
+  };
+}
+
+/** Merge Firestore payload maps while preserving FieldValue sentinels (deleteField()). */
+function mergeFirestorePayload(
+  target: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...target };
+  for (const [k, v] of Object.entries(patch)) {
+    const cur = out[k];
+    const isPlainObj = (x: unknown): x is Record<string, unknown> =>
+      !!x && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype;
+    out[k] = isPlainObj(v) && isPlainObj(cur) ? mergeFirestorePayload(cur, v) : v;
+  }
+  return out;
+}
+
+async function saveCell(
+  firestoreWrite: Record<string, unknown>,
+  onError?: (err: unknown) => void,
+): Promise<boolean> {
   try {
-    await setDoc(SCORES_DOC, { ...write, updatedAt: Date.now() }, { merge: true });
+    await setDoc(SCORES_DOC, { ...firestoreWrite, updatedAt: Date.now() }, { merge: true });
+    return true;
   } catch (err) {
     console.error('Failed to save score to Firestore:', err);
+    toast.error('บันทึกคะแนนไม่สำเร็จ — ตรวจสอบอินเทอร์เน็ตหรือสิทธิ์การแก้ไขแล้วลองใหม่');
+    onError?.(err);
+    return false;
   }
 }
 
-type ScorePatch = Partial<Omit<StudentSubjectScore, 'total' | 'grade'>> & { specialGrade?: string | null };
+export type ScorePatch = Partial<
+  Omit<StudentSubjectScore, 'total' | 'grade' | 'term2Coursework' | 'term2FinalExam' | 'remedial'>
+> & {
+  term2Coursework?: number | null;
+  term2FinalExam?: number | null;
+  remedial?: StudentSubjectScore['remedial'] | null;
+  specialGrade?: string | null;
+};
+
+interface BuiltScoreWrite {
+  localWrite: ScoreOverrides;
+  firestoreWrite: Record<string, unknown>;
+}
 
 export function useAcademicData() {
   const [overrides, setOverrides] = useState<ScoreOverrides>(readCache);
   // false until the score document is known; every save waits for it (see scoresSnapshotReady)
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const loadedRef = useRef(false);
+  const canSaveRef = useRef(false);
   const { classes: unifiedRosters } = useSchoolRoster();
   const signedIn = useSignedIn();
 
   // scores are staff data: a visitor's browser never asks for them.
   // Metadata changes too, so a cache miss followed by the server's answer still marks it loaded.
-  useEffect(() => (!signedIn ? undefined : onSnapshot(SCORES_DOC, { includeMetadataChanges: true }, snap => {
-    if (!scoresSnapshotReady(snap.exists(), snap.metadata.fromCache)) return;
-    const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
-    const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
-    writeCache(next);
-    setOverrides(next);
-    loadedRef.current = true;
-    setLoaded(true);
-  })), [signedIn]);
+  useEffect(() => (!signedIn ? undefined : onSnapshot(
+    SCORES_DOC,
+    { includeMetadataChanges: true },
+    snap => {
+      if (!scoresSnapshotReady(snap.exists(), snap.metadata.fromCache)) return;
+      const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
+      const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
+      writeCache(next);
+      setOverrides(next);
+      loadedRef.current = true;
+      canSaveRef.current = true;
+      setLoaded(true);
+      setLoadError(null);
+    },
+    err => {
+      console.error('Failed to subscribe to academic scores:', err);
+      const cached = readCache();
+      const hasCachedScores = !!cached.scores && Object.keys(cached.scores).length > 0;
+      loadedRef.current = true;
+      canSaveRef.current = hasCachedScores;
+      setLoaded(true);
+      setLoadError(err?.message || 'เชื่อมต่อฐานข้อมูลคะแนนไม่สำเร็จ');
+      toast.error('โหลดคะแนนจากเซิร์ฟเวอร์ไม่สำเร็จ — ตรวจสอบสัญญาณอินเทอร์เน็ตแล้วกดโหลดใหม่');
+    },
+  )), [signedIn]);
 
   // live roster order per academic class (classId 'm1' etc.), so new or moved students show up
   const rosterByClass = useMemo<RosterByClass>(() => {
@@ -88,40 +173,67 @@ export function useAcademicData() {
   const viewRef = useRef(classesData);
   useEffect(() => { viewRef.current = classesData; }, [classesData]);
 
-  const applyLocally = useCallback((write: ScoreOverrides) => {
+  const applyLocally = useCallback((
+    localWrite: ScoreOverrides,
+    firestoreWrite: Record<string, unknown> = localWrite as unknown as Record<string, unknown>,
+    onError?: (err: unknown) => void,
+  ) => {
     if (!loadedRef.current) {
       toast.warn('กำลังโหลดคะแนนจากระบบ — รอสักครู่แล้วค่อยกรอก');
       return;
     }
+    if (!canSaveRef.current) {
+      toast.error('ยังเชื่อมต่อฐานข้อมูลคะแนนไม่ได้ — กดโหลดคะแนนล่าสุดก่อนบันทึกเพื่อป้องกันข้อมูลทับ');
+      return;
+    }
     setOverrides(prev => {
-      const next = mergeWrite(prev, write);
+      const next = applyLocalOverrides(prev, localWrite);
       writeCache(next);
       return next;
     });
-    void saveCell(write);
+    void saveCell(firestoreWrite, onError);
   }, []);
 
   /**
    * Save one subject cell. Fields left out of `patch` keep their current value; total and grade
    * are always recomputed for the class level (ประถม: from both terms, มัธยม: this semester).
    * specialGrade: 'ร' / 'มส' to set one, null to clear it, undefined to keep the current one.
+   * Passing term2Coursework/term2FinalExam/remedial as undefined or null deletes that field cleanly.
    */
   const buildScoreWrite = useCallback((
     classId: string,
     studentCode: string,
     subjectCode: string,
     patch: ScorePatch,
-  ): ScoreOverrides => {
+  ): BuiltScoreWrite => {
     const cls = viewRef.current.find(c => c.classId === classId);
     const prev: Partial<StudentSubjectScore> = cls?.students.find(s => s.code === studentCode)?.scores[subjectCode] || {};
     const hours = cls?.subjects.find(s => s.code === subjectCode)?.hours ?? 40;
     const { specialGrade, ...fields } = patch;
     const keptSpecial = prev.grade === 'ร' || prev.grade === 'มส' ? prev.grade : undefined;
     const special = specialGrade === undefined ? keptSpecial : specialGrade ?? undefined;
-    const next = { ...prev, ...fields };
-    // indicator marks decide a term's coursework once that term has any; item levels decide the overall level
-    if (detailHasMarks(fields.detail?.[0])) next.coursework = courseworkFromDetail(fields.detail![0]);
-    if (detailHasMarks(fields.detail?.[1])) next.term2Coursework = courseworkFromDetail(fields.detail![1]);
+
+    const next: Partial<StudentSubjectScore> = { ...prev };
+    for (const [k, v] of Object.entries(fields)) {
+      if (k === 'term2Coursework' || k === 'term2FinalExam') {
+        next[k] = v === null || v === undefined ? undefined : (v as number);
+      } else if (k === 'remedial') {
+        next.remedial = v === null || v === undefined ? undefined : (v as StudentSubjectScore['remedial']);
+      } else if (v !== undefined) {
+        (next as Record<string, unknown>)[k] = v;
+      }
+    }
+
+    // indicator marks decide a term's coursework once that term has any; clearing all indicators resets it
+    if (fields.detail?.[0]) {
+      if (detailHasMarks(fields.detail[0])) next.coursework = courseworkFromDetail(fields.detail[0]);
+      else if (detailHasMarks(prev.detail?.[0])) next.coursework = 0;
+    }
+    if (fields.detail?.[1]) {
+      if (detailHasMarks(fields.detail[1])) next.term2Coursework = courseworkFromDetail(fields.detail[1]);
+      else if (detailHasMarks(prev.detail?.[1])) next.term2Coursework = undefined;
+    }
+
     const traitLevel = fields.traitItems ? itemsLevel(fields.traitItems) : null;
     if (traitLevel !== null) next.traitScore = traitLevel;
     const readLevel = fields.readItems ? itemsLevel(fields.readItems) : null;
@@ -145,23 +257,49 @@ export function useAcademicData() {
       traitItems: next.traitItems,
       readItems: next.readItems,
     };
+
+    const clearedKeys: ClearableScoreKey[] = [];
+    for (const ck of CLEARABLE_SCORE_KEYS) {
+      const explicitlyCleared = (ck in fields && (fields[ck] === undefined || fields[ck] === null))
+        || (ck === 'term2Coursework' && !!fields.detail?.[1] && !detailHasMarks(fields.detail[1]) && detailHasMarks(prev.detail?.[1]));
+      if (write[ck] === undefined && (prev[ck] !== undefined || explicitlyCleared)) {
+        clearedKeys.push(ck);
+      }
+    }
+
     // Firestore rejects undefined; optional fields that were never entered are simply left out
     for (const key of Object.keys(write) as (keyof StudentSubjectScore)[]) {
       if (write[key] === undefined) delete write[key];
     }
-    return scoreWrite(classId, studentCode, subjectCode, write);
+
+    const localWrite = scoreWrite(classId, studentCode, subjectCode, write);
+    const fsCell: Record<string, unknown> = { ...write };
+    for (const ck of clearedKeys) {
+      fsCell[ck] = deleteField();
+    }
+    const firestoreWrite: Record<string, unknown> = {
+      scores: { [classId]: { [studentCode]: { [subjectCode]: fsCell } } },
+    };
+
+    return { localWrite, firestoreWrite };
   }, []);
 
   const updateStudentScore = useCallback((classId: string, studentCode: string, subjectCode: string, patch: ScorePatch) => {
-    applyLocally(buildScoreWrite(classId, studentCode, subjectCode, patch));
+    const built = buildScoreWrite(classId, studentCode, subjectCode, patch);
+    applyLocally(built.localWrite, built.firestoreWrite);
   }, [applyLocally, buildScoreWrite]);
 
-  /** Many cells in one save (the automatic study-time fill): one Firestore write instead of one per cell */
+  /** Many cells in one save (bulk, paste, study-time sync): one Firestore write instead of one per cell */
   const updateStudentScores = useCallback((cells: Array<{ classId: string; studentCode: string; subjectCode: string; patch: ScorePatch }>) => {
     if (!cells.length) return;
-    const write = cells.reduce<ScoreOverrides>(
-      (acc, c) => mergeWrite(acc, buildScoreWrite(c.classId, c.studentCode, c.subjectCode, c.patch)), {});
-    applyLocally(write);
+    let localAcc: ScoreOverrides = {};
+    let fsAcc: Record<string, unknown> = {};
+    for (const c of cells) {
+      const built = buildScoreWrite(c.classId, c.studentCode, c.subjectCode, c.patch);
+      localAcc = applyLocalOverrides(localAcc, built.localWrite);
+      fsAcc = mergeFirestorePayload(fsAcc, built.firestoreWrite);
+    }
+    applyLocally(localAcc, fsAcc);
   }, [applyLocally, buildScoreWrite]);
 
   const updateStudentEvaluation = useCallback((
@@ -184,19 +322,30 @@ export function useAcademicData() {
 
   return {
     classesData,
-    /** true once the score document is known; edit nothing before that */
+    /** true once the score document is known (or failed with error); edit nothing before that */
     loaded,
+    /** non-null if Firestore subscription failed */
+    loadError,
     updateStudentScore,
     updateStudentScores,
     updateStudentEvaluation,
     updateStudentActivities,
     /** Re-read every entered score from the server. Never deletes or overwrites anyone's data. */
     resetToDefault: async () => {
-      const snap = await getDoc(SCORES_DOC);
-      const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
-      const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
-      writeCache(next);
-      setOverrides(next);
+      try {
+        const snap = await getDoc(SCORES_DOC);
+        const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
+        const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
+        writeCache(next);
+        setOverrides(next);
+        loadedRef.current = true;
+        canSaveRef.current = true;
+        setLoaded(true);
+        setLoadError(null);
+      } catch (err) {
+        console.error('Failed to reload academic scores:', err);
+        toast.error('โหลดคะแนนล่าสุดจากเซิร์ฟเวอร์ไม่สำเร็จ');
+      }
     },
   };
 }

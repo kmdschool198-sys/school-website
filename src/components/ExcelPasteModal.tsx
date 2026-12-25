@@ -42,6 +42,7 @@ export default function ExcelPasteModal({
   const [rawText, setRawText] = useState('');
   const [mappingMode, setMappingMode] = useState<string>('all');
   const [skipFirstRow, setSkipFirstRow] = useState(false);
+  const [confirmOutOfRange, setConfirmOutOfRange] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Parse clipboard text whenever rawText changes
@@ -58,6 +59,11 @@ export default function ExcelPasteModal({
   useEffect(() => {
     setSkipFirstRow(detectedHeader);
   }, [detectedHeader]);
+
+  // Reset out-of-range confirmation whenever pasted text or mapping changes
+  useEffect(() => {
+    setConfirmOutOfRange(false);
+  }, [rawText, mappingMode, skipFirstRow]);
 
   // Effective table data after header skipping
   const effectiveTable = useMemo(() => {
@@ -147,10 +153,23 @@ export default function ExcelPasteModal({
     });
   }, [students, effectiveTable, mappingMode, columns, smartMatches]);
 
+  // Detect if single-column mode was chosen while col 0 contains student codes
+  const looksLikeStudentCodesInCol0 = useMemo(() => {
+    if (mappingMode === 'all' || effectiveTable.length === 0) return false;
+    const codeSet = new Set(students.flatMap(s => [String(s.code || '').trim(), String(s.id || '').trim()]).filter(Boolean));
+    const nonEmpty = effectiveTable.filter(r => r.some(c => c.trim() !== ''));
+    if (!nonEmpty.length) return false;
+    const hits = nonEmpty.filter(r => r[0] && codeSet.has(r[0].trim())).length;
+    return hits >= Math.min(2, nonEmpty.length);
+  }, [mappingMode, effectiveTable, students]);
+
   const updatedCount = previewData.filter(p => p.hasData).length;
+  const outOfRangeRows = previewData.filter(p => p.warnings.length > 0);
+  const hasOutOfRange = outOfRangeRows.length > 0;
+  const confirmBlocked = hasOutOfRange && !confirmOutOfRange;
 
   const handleConfirm = async () => {
-    if (updatedCount === 0) return;
+    if (updatedCount === 0 || confirmBlocked) return;
     setIsSubmitting(true);
     try {
       const payload = previewData
@@ -161,6 +180,7 @@ export default function ExcelPasteModal({
         }));
       await onApply(payload);
       setRawText('');
+      setConfirmOutOfRange(false);
       onClose();
     } catch (err) {
       console.error('Batch paste save failed', err);
@@ -403,6 +423,50 @@ export default function ExcelPasteModal({
             </div>
           )}
 
+          {/* Out-of-range warning & accidental student-code paste guard */}
+          {(hasOutOfRange || looksLikeStudentCodesInCol0) && (
+            <div
+              role="alert"
+              style={{
+                background: '#FEF2F2',
+                border: '1.5px solid #EF4444',
+                borderRadius: 10,
+                padding: '10px 14px',
+                fontSize: '0.82rem',
+                color: '#991B1B',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 800 }}>
+                <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 1, color: '#DC2626' }} />
+                <div>
+                  {looksLikeStudentCodesInCol0 ? (
+                    <div>
+                      ตรวจพบว่าคอลัมน์แรกเป็น <b>รหัสนักเรียน</b> ขณะเลือกนำเข้าแบบ 1 คอลัมน์ — แนะนำให้เปลี่ยนรูปแบบเป็น <b>"นำเข้าทุกคอลัมน์พร้อมกัน"</b> หรือคัดลอกเฉพาะคอลัมน์คะแนนเพื่อไม่ให้นำรหัสนักเรียนมาเป็นคะแนน
+                    </div>
+                  ) : null}
+                  {hasOutOfRange ? (
+                    <div style={{ marginTop: looksLikeStudentCodesInCol0 ? 4 : 0 }}>
+                      พบค่าเกินเกณฑ์ที่กำหนดจำนวน <b>{outOfRangeRows.length} คน</b> (อาจวางผิดคอลัมน์ เช่น รหัสนักเรียน หรือลืมข้ามหัวตาราง) — ระบบระงับการบันทึกอัตโนมัติเพื่อป้องกันการตัดคะแนนเป็นค่าเต็มโดยไม่ตั้งใจ
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+              {hasOutOfRange && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontWeight: 700, color: '#7F1D1D', background: '#FFFFFF', padding: '6px 10px', borderRadius: 8, border: '1px solid #FCA5A5' }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmOutOfRange}
+                    onChange={e => setConfirmOutOfRange(e.target.checked)}
+                  />
+                  ฉันตรวจสอบตัวเลขด้านล่างแล้ว ยืนยันให้นำเข้า (ค่าที่เกินเกณฑ์จะถูกจำกัดให้อยู่ในช่วงคะแนนเต็ม)
+                </label>
+              )}
+            </div>
+          )}
+
           {/* Row count mismatch notice */}
           {effectiveTable.length > students.length && (
             <div
@@ -583,17 +647,17 @@ export default function ExcelPasteModal({
 
           <button
             onClick={handleConfirm}
-            disabled={updatedCount === 0 || isSubmitting}
+            disabled={updatedCount === 0 || isSubmitting || confirmBlocked}
             style={{
               padding: '8px 20px',
               borderRadius: 8,
               border: 'none',
-              background: themeColor,
+              background: confirmBlocked ? '#DC2626' : themeColor,
               color: '#FFFFFF',
               fontSize: '0.88rem',
               fontWeight: 800,
-              cursor: updatedCount === 0 || isSubmitting ? 'not-allowed' : 'pointer',
-              opacity: updatedCount === 0 || isSubmitting ? 0.5 : 1,
+              cursor: updatedCount === 0 || isSubmitting || confirmBlocked ? 'not-allowed' : 'pointer',
+              opacity: updatedCount === 0 || isSubmitting || confirmBlocked ? 0.5 : 1,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
@@ -602,6 +666,10 @@ export default function ExcelPasteModal({
           >
             {isSubmitting ? (
               <span>กำลังบันทึก...</span>
+            ) : confirmBlocked ? (
+              <>
+                <ShieldAlert size={16} /> ติ๊กยืนยันค่าเกินเกณฑ์ก่อนบันทึก ({outOfRangeRows.length} คน)
+              </>
             ) : (
               <>
                 <Check size={16} /> ยืนยันและบันทึก ({updatedCount} คน)

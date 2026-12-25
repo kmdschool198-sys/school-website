@@ -150,6 +150,29 @@ export function scoreToGrade(total: number, special?: string): string {
   return '0';
 }
 
+/** Default academic semester by local calendar month: May–Oct = 1, Nov–Apr = 2 */
+export function defaultSemesterForDate(date = new Date()): '1' | '2' {
+  const m = date.getMonth() + 1;
+  return m >= 5 && m <= 10 ? '1' : '2';
+}
+
+export function defaultSemesterLabel(year = '2569', date = new Date()): string {
+  return `ภาคเรียนที่ ${defaultSemesterForDate(date)} ปีการศึกษา ${year}`;
+}
+
+/**
+ * Filter subjects by semester:
+ * - ประถม: every subject runs all year, so all subjects are returned regardless of term.
+ * - มัธยม: returns subjects matching term ('1' or '2'), or all when term === 'all'.
+ */
+export function subjectsForSemester(
+  cls: Pick<ClassAcademicData, 'level' | 'semester' | 'subjects'>,
+  term: '1' | '2' | 'all'
+): AcademicSubject[] {
+  if (cls.level === 'ประถม' || term === 'all') return cls.subjects;
+  return cls.subjects.filter(s => (s.semester || cls.semester || '1') === term);
+}
+
 export function calculateStudentGPA(
   student: AcademicStudentRecord,
   subjects: AcademicSubject[],
@@ -163,15 +186,28 @@ export function calculateStudentGPA(
   let electiveCredits = 0;
   let earnedCredits = 0;
   let weightedPoints = 0;
+  let gradedCount = 0;
+  let pendingCount = 0;
 
   for (const subj of targetSubjects) {
     const sc = student.scores[subj.code];
-    const gStr = sc ? effectiveGrade(sc) : '0';
-    const gNum = parseFloat(gStr);
+    const gStr = sc ? effectiveGrade(sc).trim() : '';
+    if (!gStr) {
+      pendingCount += 1;
+      continue;
+    }
+    const gNum = Number(gStr);
+    if (Number.isNaN(gNum)) {
+      // ร / มส are undecided until remediated and must not drag down GPA as 0
+      pendingCount += 1;
+      continue;
+    }
+
     if (subj.type === 'พื้นฐาน') coreCredits += subj.credits;
     else electiveCredits += subj.credits;
+    gradedCount += 1;
 
-    if (!isNaN(gNum) && gNum > 0) {
+    if (gNum > 0) {
       earnedCredits += subj.credits;
       weightedPoints += subj.credits * gNum;
     }
@@ -186,29 +222,41 @@ export function calculateStudentGPA(
     totalCredits,
     earnedCredits,
     gpa: Number(gpa.toFixed(2)),
-    gpaFormatted: gpa.toFixed(2),
+    gpaFormatted: totalCredits > 0 ? gpa.toFixed(2) : '-',
+    gradedCount,
+    pendingCount,
   };
 }
 
 export function calculateClassRanks(
   students: AcademicStudentRecord[],
   subjects: AcademicSubject[]
-): Record<string, { rank: number; total: number; gpa: number }> {
-  const list = students.map(st => ({
-    code: st.code,
-    gpa: calculateStudentGPA(st, subjects, true).gpa,
-  }));
-  const sorted = [...list].sort((a, b) => b.gpa - a.gpa);
-  const result: Record<string, { rank: number; total: number; gpa: number }> = {};
+): Record<string, { rank: number; total: number; gpa: number; hasGrades?: boolean }> {
+  const list = students.map(st => {
+    const info = calculateStudentGPA(st, subjects, true);
+    return {
+      code: st.code,
+      gpa: info.gpa,
+      hasGrades: info.totalCredits > 0,
+    };
+  });
+  const sorted = [...list].sort(
+    (a, b) => (b.hasGrades ? 1 : 0) - (a.hasGrades ? 1 : 0) || b.gpa - a.gpa
+  );
+  const result: Record<string, { rank: number; total: number; gpa: number; hasGrades?: boolean }> = {};
   let currentRank = 1;
   for (let i = 0; i < sorted.length; i++) {
-    if (i > 0 && sorted[i].gpa < sorted[i - 1].gpa) {
+    if (
+      i > 0 &&
+      (sorted[i].hasGrades !== sorted[i - 1].hasGrades || sorted[i].gpa < sorted[i - 1].gpa)
+    ) {
       currentRank = i + 1;
     }
     result[sorted[i].code] = {
       rank: currentRank,
       total: students.length,
       gpa: sorted[i].gpa,
+      hasGrades: sorted[i].hasGrades,
     };
   }
   return result;
@@ -1086,6 +1134,126 @@ export const INITIAL_ACADEMIC_DATA: ClassAcademicData[] = [
         "credits": 0.5,
         "hours": 20,
         "teacher": "นายอนันตชัย เพ็ชรรี่"
+      },
+      {
+        "code": "ท21102",
+        "name": "ภาษาไทย 2",
+        "type": "พื้นฐาน",
+        "group": "ภาษาไทย (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นางสาวจิราภา พานชัย",
+        "semester": "2"
+      },
+      {
+        "code": "ค21102",
+        "name": "คณิตศาสตร์ 2",
+        "type": "พื้นฐาน",
+        "group": "คณิตศาสตร์ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ว21102",
+        "name": "วิทยาศาสตร์และเทคโนโลยี 2",
+        "type": "พื้นฐาน",
+        "group": "วิทยาศาสตร์ฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ส21103",
+        "name": "สังคมศึกษา ศาสนาและวัฒนธรรม 2",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "ส21104",
+        "name": "ประวัติศาสตร์ 2",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "พ21102",
+        "name": "สุขศึกษาและพลศึกษา 2",
+        "type": "พื้นฐาน",
+        "group": "สุขศึกษาฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวอาริษา ฉิมสุพร",
+        "semester": "2"
+      },
+      {
+        "code": "ศ21102",
+        "name": "ศิลปะ 2",
+        "type": "พื้นฐาน",
+        "group": "ศิลปะ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวไอยรดา อาจจีน",
+        "semester": "2"
+      },
+      {
+        "code": "ง21102",
+        "name": "การงานอาชีพ 2",
+        "type": "พื้นฐาน",
+        "group": "การงานอาชีพฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายพีระ เดชะผล",
+        "semester": "2"
+      },
+      {
+        "code": "อ21102",
+        "name": "ภาษาอังกฤษ 2",
+        "type": "พื้นฐาน",
+        "group": "ภาษาต่างประเทศ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ค21202",
+        "name": "คณิตศาสตร์เพิ่มเติม 2",
+        "type": "เพิ่มเติม",
+        "group": "คณิตศาสตร์ (เพิ่มเติม)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "อ21202",
+        "name": "ภาษาอังกฤษเพื่อการสื่อสาร 2",
+        "type": "เพิ่มเติม",
+        "group": "ภาษาต่างประเทศ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ง21202",
+        "name": "ทักษะอาชีพ (การตลาดออนไลน์) 2",
+        "type": "เพิ่มเติม",
+        "group": "การงานอาชีพฯ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายอนันตชัย เพ็ชรรี่",
+        "semester": "2"
       }
     ],
     "activities": [
@@ -1252,6 +1420,126 @@ export const INITIAL_ACADEMIC_DATA: ClassAcademicData[] = [
         "credits": 0.5,
         "hours": 20,
         "teacher": "นายอนันตชัย เพ็ชรรี่"
+      },
+      {
+        "code": "ท22102",
+        "name": "ภาษาไทย 4",
+        "type": "พื้นฐาน",
+        "group": "ภาษาไทย (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นางสาวจิราภา พานชัย",
+        "semester": "2"
+      },
+      {
+        "code": "ค22102",
+        "name": "คณิตศาสตร์ 4",
+        "type": "พื้นฐาน",
+        "group": "คณิตศาสตร์ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ว22102",
+        "name": "วิทยาศาสตร์และเทคโนโลยี 4",
+        "type": "พื้นฐาน",
+        "group": "วิทยาศาสตร์ฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ส22103",
+        "name": "สังคมศึกษา ศาสนาและวัฒนธรรม 4",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "ส22104",
+        "name": "ประวัติศาสตร์ 4",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "พ22102",
+        "name": "สุขศึกษาและพลศึกษา 4",
+        "type": "พื้นฐาน",
+        "group": "สุขศึกษาฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวอาริษา ฉิมสุพร",
+        "semester": "2"
+      },
+      {
+        "code": "ศ22102",
+        "name": "ศิลปะ 4",
+        "type": "พื้นฐาน",
+        "group": "ศิลปะ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวไอยรดา อาจจีน",
+        "semester": "2"
+      },
+      {
+        "code": "ง22102",
+        "name": "การงานอาชีพ 4",
+        "type": "พื้นฐาน",
+        "group": "การงานอาชีพฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวไอยรดา อาจจีน",
+        "semester": "2"
+      },
+      {
+        "code": "อ22102",
+        "name": "ภาษาอังกฤษ 4",
+        "type": "พื้นฐาน",
+        "group": "ภาษาต่างประเทศ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ค22202",
+        "name": "คณิตศาสตร์เพิ่มเติม 4",
+        "type": "เพิ่มเติม",
+        "group": "คณิตศาสตร์ (เพิ่มเติม)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "อ22202",
+        "name": "ภาษาอังกฤษเพื่อการสื่อสาร 4",
+        "type": "เพิ่มเติม",
+        "group": "ภาษาต่างประเทศ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ง22202",
+        "name": "ทักษะอาชีพ (งานเกษตรฯ) 2",
+        "type": "เพิ่มเติม",
+        "group": "การงานอาชีพฯ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายอนันตชัย เพ็ชรรี่",
+        "semester": "2"
       }
     ],
     "activities": [
@@ -1419,6 +1707,126 @@ export const INITIAL_ACADEMIC_DATA: ClassAcademicData[] = [
         "credits": 0.5,
         "hours": 20,
         "teacher": "นายอนันตชัย เพ็ชรรี่"
+      },
+      {
+        "code": "ท23102",
+        "name": "ภาษาไทย 6",
+        "type": "พื้นฐาน",
+        "group": "ภาษาไทย (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นางสาวจิราภา พานชัย",
+        "semester": "2"
+      },
+      {
+        "code": "ค23102",
+        "name": "คณิตศาสตร์ 6",
+        "type": "พื้นฐาน",
+        "group": "คณิตศาสตร์ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ว23102",
+        "name": "วิทยาศาสตร์และเทคโนโลยี 6",
+        "type": "พื้นฐาน",
+        "group": "วิทยาศาสตร์ฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "ส23103",
+        "name": "สังคมศึกษา ศาสนาและวัฒนธรรม 6",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "ส23104",
+        "name": "ประวัติศาสตร์ 6",
+        "type": "พื้นฐาน",
+        "group": "สังคมศึกษาฯ (พื้นฐาน)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายธิติวุฒิ เตยไธสง",
+        "semester": "2"
+      },
+      {
+        "code": "พ23102",
+        "name": "สุขศึกษาและพลศึกษา 6",
+        "type": "พื้นฐาน",
+        "group": "สุขศึกษาฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวอาริษา ฉิมสุพร",
+        "semester": "2"
+      },
+      {
+        "code": "ศ23102",
+        "name": "ศิลปะ 6",
+        "type": "พื้นฐาน",
+        "group": "ศิลปะ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวไอยรดา อาจจีน",
+        "semester": "2"
+      },
+      {
+        "code": "ง23102",
+        "name": "การงานอาชีพ 6",
+        "type": "พื้นฐาน",
+        "group": "การงานอาชีพฯ (พื้นฐาน)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวนริศรา ทำจิตรเหมาะ",
+        "semester": "2"
+      },
+      {
+        "code": "อ23102",
+        "name": "ภาษาอังกฤษ 6",
+        "type": "พื้นฐาน",
+        "group": "ภาษาต่างประเทศ (พื้นฐาน)",
+        "credits": 1.5,
+        "hours": 60,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ค23202",
+        "name": "คณิตศาสตร์เพิ่มเติม 6",
+        "type": "เพิ่มเติม",
+        "group": "คณิตศาสตร์ (เพิ่มเติม)",
+        "credits": 0.5,
+        "hours": 20,
+        "teacher": "นายพิศุทธิ์ เชาวลิตโรจน์",
+        "semester": "2"
+      },
+      {
+        "code": "อ23202",
+        "name": "ภาษาอังกฤษเพื่อการสื่อสาร 6",
+        "type": "เพิ่มเติม",
+        "group": "ภาษาต่างประเทศ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นายอรรถชัย แก้วเอี่ยม",
+        "semester": "2"
+      },
+      {
+        "code": "ง23202",
+        "name": "ทักษะอาชีพ (งานเกษตรฯ) 2",
+        "type": "เพิ่มเติม",
+        "group": "การงานอาชีพฯ (เพิ่มเติม)",
+        "credits": 1,
+        "hours": 40,
+        "teacher": "นางสาวอาริษา ฉิมสุพร",
+        "semester": "2"
       }
     ],
     "activities": [

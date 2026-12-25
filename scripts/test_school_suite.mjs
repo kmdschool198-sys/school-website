@@ -845,3 +845,188 @@ test('Suite 25: automatic study time keeps typed hours, sets มส only with en
   assert.deepEqual(attendanceRangeFor(DEFAULT_ACTIVITIES, false, 1), { from: '2026-05-05', to: '2026-10-10' });
   assert.deepEqual(attendanceRangeFor(DEFAULT_ACTIVITIES, true, 1), { from: '2026-05-05', to: '2027-03-31' });
 });
+
+// -------------------------------------------------------------
+// Test Suite 26: Academic GPA (ประถม Term 1, remedial, Term 2 subjects)
+// -------------------------------------------------------------
+test('Suite 26: calculateStudentGPA excludes undecided grades, honors remedial, and ม.1-ม.3 have Term 2 subjects', async () => {
+  const {
+    calculateStudentGPA,
+    calculateClassRanks,
+    defaultSemesterForDate,
+    INITIAL_ACADEMIC_DATA,
+    scoreFromParts,
+    subjectsForSemester,
+  } = await import('../src/data/academicData.ts');
+
+  const p1 = INITIAL_ACADEMIC_DATA.find(c => c.classId === 'p1');
+  assert.ok(p1, 'p1 class exists');
+  // ประถม Term 1 only: grade is blank (''), so totalCredits = 0 and gpaFormatted = '-' (never 0.00 fail)
+  const p1Term1Student = {
+    no: 1,
+    code: '3101',
+    name: 'เด็กประถม ภาค 1',
+    gender: 'male',
+    scores: Object.fromEntries(
+      p1.subjects.map(s => [
+        s.code,
+        {
+          coursework: 30,
+          finalExam: 12,
+          ...scoreFromParts('ประถม', { coursework: 30, finalExam: 12 }),
+          attendedHours: s.hours,
+          traitScore: 3,
+          readThinkScore: 3,
+        },
+      ]),
+    ),
+    traitResult: 'ดีเยี่ยม',
+    readThinkResult: 'ดีเยี่ยม',
+    activityResult: 'ผ่าน',
+  };
+  const t1Gpa = calculateStudentGPA(p1Term1Student, p1.subjects, true);
+  assert.equal(t1Gpa.totalCredits, 0, 'undecided primary Term 1 subjects excluded from denominator');
+  assert.equal(t1Gpa.gpaFormatted, '-');
+  assert.equal(t1Gpa.pendingCount, p1.subjects.length);
+
+  // One subject with grade '0' (actual fail) DOES count in totalCredits (GPA 0.00)
+  const m1 = INITIAL_ACADEMIC_DATA.find(c => c.classId === 'm1');
+  const m1Term1 = subjectsForSemester(m1, '1');
+  const m1Term2 = subjectsForSemester(m1, '2');
+  assert.ok(m1Term1.length >= 12, 'm1 keeps all Term 1 subjects');
+  assert.ok(m1Term2.length >= 10, 'm1 defines Term 2 subjects');
+  assert.ok(m1Term2.some(s => s.code === 'ท21102') && m1Term2.some(s => s.code === 'ค21102'));
+  assert.ok(subjectsForSemester(INITIAL_ACADEMIC_DATA.find(c => c.classId === 'm2'), '2').some(s => s.code === 'ท22102'));
+  assert.ok(subjectsForSemester(INITIAL_ACADEMIC_DATA.find(c => c.classId === 'm3'), '2').some(s => s.code === 'ท23102'));
+
+  const subjs = [
+    { code: 'A', name: 'A', type: 'พื้นฐาน', group: '', credits: 1.5, hours: 60, teacher: '' },
+    { code: 'B', name: 'B', type: 'พื้นฐาน', group: '', credits: 1.5, hours: 60, teacher: '' },
+    { code: 'C', name: 'C', type: 'พื้นฐาน', group: '', credits: 1.0, hours: 40, teacher: '' },
+  ];
+  // Failing student (all 0) has totalCredits > 0 and GPA 0.00 (must not be filtered out of at-risk alerts)
+  const failStudent = {
+    no: 1, code: '1', name: 'fail', gender: 'male',
+    scores: { A: { grade: '0' }, B: { grade: '0' } },
+    traitResult: 'ผ่าน', readThinkResult: 'ผ่าน', activityResult: 'ผ่าน',
+  };
+  const failGpa = calculateStudentGPA(failStudent, subjs);
+  assert.equal(failGpa.totalCredits, 3);
+  assert.equal(failGpa.gpa, 0);
+  assert.equal(failGpa.gpaFormatted, '0.00');
+  assert.equal(failGpa.pendingCount, 1);
+
+  // Student with remedial 0 -> 1, one 4, and one pending ร (excluded from denominator)
+  const mixedStudent = {
+    no: 2, code: '2', name: 'mixed', gender: 'female',
+    scores: {
+      A: { grade: '4' },
+      B: { grade: '0', remedial: { grade: '1', type: 'แก้ตัว', date: '2026-11-10', by: 'ครู' } },
+      C: { grade: 'ร' },
+    },
+    traitResult: 'ดี', readThinkResult: 'ดี', activityResult: 'ผ่าน',
+  };
+  const mixedGpa = calculateStudentGPA(mixedStudent, subjs);
+  assert.equal(mixedGpa.totalCredits, 3);
+  assert.equal(mixedGpa.earnedCredits, 3);
+  assert.equal(mixedGpa.gpa, 2.5);
+  assert.equal(mixedGpa.pendingCount, 1);
+
+  // Ranks put graded students ahead of ungraded ones
+  const ranks = calculateClassRanks([p1Term1Student, { ...p1Term1Student, code: '3102', scores: { [p1.subjects[0].code]: { grade: '0' } } }], p1.subjects);
+  assert.equal(ranks['3102'].hasGrades, true);
+  assert.equal(ranks['3102'].rank, 1);
+  assert.equal(ranks['3101'].hasGrades, false);
+
+  // Default semester by calendar month: May-Oct = '1', Nov-Apr = '2'
+  assert.equal(defaultSemesterForDate(new Date(2026, 4, 15)), '1');  // May
+  assert.equal(defaultSemesterForDate(new Date(2026, 9, 10)), '1');  // Oct
+  assert.equal(defaultSemesterForDate(new Date(2026, 10, 2)), '2');  // Nov
+  assert.equal(defaultSemesterForDate(new Date(2027, 2, 15)), '2');  // Mar
+});
+
+// -------------------------------------------------------------
+// Test Suite 27: ExcelPaste header detection & blank-row preservation
+// -------------------------------------------------------------
+test('Suite 27: ExcelPaste skips numeric headers like "(70)" and preserves blank student rows', async () => {
+  const { cleanNumeric, parseClipboardTable, isLikelyHeaderRow, matchPastedRowsToStudents } = await import('../src/utils/excelPaste.ts');
+
+  // Header labels with embedded max scores must NOT parse as numbers
+  assert.equal(cleanNumeric('ระหว่างภาค (70)'), null);
+  assert.equal(cleanNumeric('ปลายภาค (30)'), null);
+  assert.equal(cleanNumeric('เต็ม 100'), null);
+  assert.equal(cleanNumeric('ภาค 1 เก็บ (35)'), null);
+
+  // Valid numbers with Thai numerals and units still parse cleanly
+  assert.equal(cleanNumeric('๕๐ บาท'), 50);
+  assert.equal(cleanNumeric('42.5 กก.'), 42.5);
+  assert.equal(cleanNumeric('๑๔๕.๐ ซม.'), 145);
+  assert.equal(cleanNumeric('฿ 2,500'), 2500);
+  assert.equal(cleanNumeric('68.5 คะแนน'), 68.5);
+
+  // Header row with "(70)" / "(30)" is cleanly detected as a header
+  const withHeader = parseClipboardTable('ระหว่างภาค (70)\tปลายภาค (30)\n65\t25\n58\t22\n');
+  assert.equal(isLikelyHeaderRow(withHeader), true);
+
+  // Blank row between two students is preserved so student #3 does NOT shift into student #2
+  const withBlank = parseClipboardTable('60\t25\n\t\n50\t20\n');
+  assert.equal(withBlank.length, 3, 'blank middle row preserved, trailing newline stripped');
+  assert.deepEqual(withBlank[0], ['60', '25']);
+  assert.deepEqual(withBlank[1], ['', '']);
+  assert.deepEqual(withBlank[2], ['50', '20']);
+
+  const students = [
+    { id: '1', code: '3001', name: 'ก' },
+    { id: '2', code: '3002', name: 'ข' },
+    { id: '3', code: '3003', name: 'ค' },
+  ];
+  const cols = [
+    { key: 'coursework', label: 'ระหว่างภาค', min: 0, max: 70 },
+    { key: 'finalExam', label: 'ปลายภาค', min: 0, max: 30 },
+  ];
+  const matched = matchPastedRowsToStudents(withBlank, students, cols);
+  assert.equal(matched[0].values.coursework, 60);
+  assert.equal(matched[1].values.coursework, null, 'student 2 stays blank');
+  assert.equal(matched[2].values.coursework, 50, 'student 3 keeps their own score without shifting');
+});
+
+// -------------------------------------------------------------
+// Test Suite 28: Attendance hours exclude holidays, weekends, and October term break
+// -------------------------------------------------------------
+test('Suite 28: attendance hours filter closed holidays/weekends, exclude Oct break, and protect ร', async () => {
+  const { attendanceCount, attendanceRangesFor, autoHoursPatch, filterSchoolAttendanceDays, MIN_CHECKED_DAYS_FOR_MS } = await import('../src/utils/attendanceHours.ts');
+  const { DEFAULT_ACTIVITIES } = await import('../src/data/defaultActivities.ts');
+  const { resolveSchoolDay } = await import('../src/data/schoolCalendar.ts');
+  const { holidayDates } = await import('../src/utils/dates.ts');
+
+  const holidays = holidayDates(DEFAULT_ACTIVITIES);
+  const overrides = { '2026-06-06': { date: '2026-06-06', open: true, note: 'เรียนชดเชย', updatedAt: 1 } };
+  const isOpenDay = (d) => resolveSchoolDay(d, overrides, holidays).open;
+
+  const yearlyRanges = attendanceRangesFor(DEFAULT_ACTIVITIES, true, 1);
+  assert.equal(yearlyRanges.length, 2, 'yearly counts Term 1 and Term 2 separately');
+
+  const sid = 'p1_3001';
+  const days = [
+    { date: '2026-05-05', records: { [sid]: { status: 'present' } } },  // Term 1 open day
+    { date: '2026-06-03', records: { [sid]: { status: 'absent' } } },   // National holiday -> excluded
+    { date: '2026-06-06', records: { [sid]: { status: 'present' } } },  // Saturday make-up override -> included
+    { date: '2026-06-07', records: { [sid]: { status: 'absent' } } },   // Sunday -> excluded
+    { date: '2026-10-20', records: { [sid]: { status: 'absent' } } },   // October term break -> excluded
+    { date: '2026-11-02', records: { [sid]: { status: 'present' } } },  // Term 2 open day
+  ];
+
+  const valid = filterSchoolAttendanceDays(days, yearlyRanges, { isOpenDay });
+  assert.deepEqual(valid.map(d => d.date), ['2026-05-05', '2026-06-06', '2026-11-02']);
+
+  const count = attendanceCount(days, sid, yearlyRanges, { isOpenDay });
+  assert.deepEqual(count, { checked: 3, present: 3 });
+
+  // Forced manual sync still enforces MIN_CHECKED_DAYS_FOR_MS and NEVER overwrites ร with มส
+  const belowMin = autoHoursPatch({ attendedHours: 40, attendedHoursManual: true, grade: '2' }, { checked: MIN_CHECKED_DAYS_FOR_MS - 1, present: 5 }, 40, { force: true });
+  assert.equal(belowMin.attendedHoursManual, false);
+  assert.equal(belowMin.specialGrade, undefined, 'manual sync under 20 checked days does not assign มส');
+
+  const keepR = autoHoursPatch({ attendedHours: 40, attendedHoursManual: true, grade: 'ร' }, { checked: 30, present: 10 }, 40, { force: true });
+  assert.equal(keepR.specialGrade, undefined, 'manual sync never overwrites existing ร with มส');
+});

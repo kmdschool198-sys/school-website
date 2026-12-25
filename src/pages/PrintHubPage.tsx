@@ -2,25 +2,22 @@ import { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { collection, doc, onSnapshot, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
-import { calculateStudentGPA, calculateClassRanks } from '../data/academicData';
+import { calculateStudentGPA, calculateClassRanks, effectiveGrade } from '../data/academicData';
 import { useAcademicData } from '../utils/academicStorage';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
+import { useSchoolDays } from '../utils/useSchoolDays';
 import { Printer, Download, Calendar, Layers } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { toast } from '../components/GlobalToast';
 import type { BehaviorLogEntry } from './BehaviorPage';
-import {
-  SCHOOL_CALENDAR_COLLECTION,
-  resolveSchoolDay,
-  type SchoolDayOverride,
-} from '../data/schoolCalendar';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 import { FORM_INFO, type FormType } from './MonthlyFormPrint';
 
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
-const DIRECTOR_NAME = 'นายปรัชญา ปรางค์ชัยภูมิ';
 
 interface AttDoc {
   classId: string;
@@ -71,8 +68,7 @@ function OneStopPrintHub() {
   });
   const [instantDoc, setInstantDoc] = useState<InstantDocType>('milk');
   const [docs, setDocs] = useState<AttDoc[]>([]);
-  const [holidays, setHolidays] = useState<Record<string, string>>({});
-  const [schoolDays, setSchoolDays] = useState<Record<string, SchoolDayOverride>>({});
+  const { holidays, schoolDays } = useSchoolDays();
   useEffect(() => {
     if (availableRooms.length && !availableRooms.some(r => r.id === selectedRoomId)) {
       setSelectedRoomId(availableRooms[0].id);
@@ -93,25 +89,6 @@ function OneStopPrintHub() {
     })();
   }, [selectedRoomId]);
 
-  useEffect(() => {
-    return onSnapshot(collection(db, 'activities'), snap => {
-      const map: Record<string, string> = {};
-      snap.forEach(d => {
-        const a = d.data() as any;
-        if (a.isHoliday && a.date) map[a.date] = a.title || 'วันหยุด';
-      });
-      setHolidays(map);
-    });
-  }, []);
-
-  useEffect(() => {
-    return onSnapshot(collection(db, SCHOOL_CALENDAR_COLLECTION), snap => {
-      const map: Record<string, SchoolDayOverride> = {};
-      snap.forEach(d => { map[d.id] = { date: d.id, ...(d.data() as Omit<SchoolDayOverride, 'date'>) }; });
-      setSchoolDays(map);
-    });
-  }, []);
-
   const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLogEntry[]>(() => {
     try {
       const raw = localStorage.getItem('kmd_behavior_logs_v2_dmc');
@@ -126,6 +103,8 @@ function OneStopPrintHub() {
       if (snap.exists() && Array.isArray(snap.data()?.logs)) {
         setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
       }
+    }, err => {
+      console.error('Failed to load behavior_logs in PrintHub:', err);
     });
   }, []);
 
@@ -142,10 +121,14 @@ function OneStopPrintHub() {
   };
 
   const currentRoom = availableRooms.find(r => r.id === selectedRoomId) || availableRooms[0];
+  // Never silently fall back to ป.1/1 when kindergarten (อ.2/1, อ.3/1) is selected
   const currentAcadClass = useMemo(
-    () => classesData.find(c => c.classId === currentRoom?.acadId) || classesData[0],
+    () => (currentRoom?.acadId ? classesData.find(c => c.classId === currentRoom.acadId) ?? null : null),
     [classesData, currentRoom]
   );
+  const homeroomDisplay = currentAcadClass
+    ? currentAcadClass.homeroomTeachers.join(' / ')
+    : (currentRoom?.homeroomTeacher || '................................................');
 
   const [yearStr, monStr] = month.split('-');
   const year = Number(yearStr);
@@ -217,23 +200,35 @@ function OneStopPrintHub() {
           ];
         }),
       ];
-      downloadCsvReport(`${formInfo.title}_${currentRoom.label}_${month}.csv`, rows);
+      downloadCsvReport(`${formInfo.title}_${currentRoom.label}_${month}`, rows);
     } else if (instantDoc === 'academic_class') {
+      if (!currentAcadClass) {
+        toast.info(`ระดับชั้น ${currentRoom.label} (ปฐมวัย) ไม่มีผลการเรียนแบบ ปพ.5 / ปพ.6`);
+        return;
+      }
       const ranks = calculateClassRanks(currentAcadClass.students, currentAcadClass.subjects);
       const rows: Array<Array<string | number>> = [
         [`สรุปผลการเรียนและเกรดเฉลี่ยประจำชั้น ${currentAcadClass.className} ${SCHOOL_NAME}`],
         ['เลขที่', 'รหัส', 'ชื่อ-สกุล', ...currentAcadClass.subjects.map(s => s.code), 'GPA', 'ลำดับที่'],
-        ...currentAcadClass.students.map(st => [
-          st.no,
-          st.code,
-          st.name,
-          ...currentAcadClass.subjects.map(s => st.scores[s.code]?.grade ?? '-'),
-          calculateStudentGPA(st, currentAcadClass.subjects).gpaFormatted,
-          ranks[st.code]?.rank || 1,
-        ]),
+        ...currentAcadClass.students.map(st => {
+          const gpaInfo = calculateStudentGPA(st, currentAcadClass.subjects, true);
+          const rInfo = ranks[st.code];
+          return [
+            st.no,
+            st.code,
+            st.name,
+            ...currentAcadClass.subjects.map(s => effectiveGrade(st.scores[s.code]) || '-'),
+            gpaInfo.gpaFormatted,
+            rInfo?.hasGrades ? rInfo.rank : '-',
+          ];
+        }),
       ];
-      downloadCsvReport(`สรุปผลการเรียน_${currentAcadClass.shortName}.csv`, rows);
+      downloadCsvReport(`สรุปผลการเรียน_${currentAcadClass.shortName}`, rows);
     } else if (instantDoc === 'behavior_class') {
+      if (!currentAcadClass) {
+        toast.info(`ระดับชั้น ${currentRoom.label} (ปฐมวัย) ไม่มีแบบสรุปคะแนนความประพฤติ/คุณลักษณะแบบ ปพ.5 / ปพ.6`);
+        return;
+      }
       const rows: Array<Array<string | number>> = [
         [`สรุปคะแนนความประพฤติและคุณลักษณะอันพึงประสงค์ประจำชั้น ${currentAcadClass.className} ${SCHOOL_NAME}`],
         ['เลขที่', 'รหัสนักเรียน', 'ชื่อ-สกุล', 'ตั้งต้น', 'ความดี (+)', 'ถูกหัก (-)', 'คะแนนสุทธิ', 'คุณลักษณะฯ', 'อ่านคิดวิเคราะห์', 'สรุปความประพฤติ'],
@@ -245,7 +240,7 @@ function OneStopPrintHub() {
           ];
         }),
       ];
-      downloadCsvReport(`สรุปความประพฤติ_${currentAcadClass.shortName}_${month}.csv`, rows);
+      downloadCsvReport(`สรุปความประพฤติ_${currentAcadClass.shortName}_${month}`, rows);
     }
   };
 
@@ -516,7 +511,7 @@ function OneStopPrintHub() {
             <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '11pt' }}>
               <div>
                 <div>ลงชื่อ ....................................................... ครูประจำชั้น</div>
-                <div style={{ marginTop: 2 }}>({currentAcadClass.homeroomTeachers.join(' / ')})</div>
+                <div style={{ marginTop: 2 }}>({homeroomDisplay})</div>
               </div>
               <div>
                 <div>ลงชื่อ ....................................................... ผู้อำนวยการโรงเรียน</div>
@@ -528,6 +523,18 @@ function OneStopPrintHub() {
 
         {/* 2) ACADEMIC CLASS SUMMARY FORM */}
         {instantDoc === 'academic_class' && (() => {
+          if (!currentAcadClass) {
+            return (
+              <div style={{ padding: '40px 24px', textAlign: 'center', color: '#475569' }}>
+                <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#0F172A', marginBottom: 8 }}>
+                  ชั้น {currentRoom?.label} (ระดับปฐมวัย) ไม่มีแบบสรุปผลการเรียน ปพ.5 / ปพ.6
+                </div>
+                <div style={{ fontSize: '0.9rem' }}>
+                  ระดับปฐมวัยประเมินพัฒนาการตามหลักสูตรการศึกษาปฐมวัย (ไม่ตัดเกรดรายวิชา) กรุณาเลือกชั้น ป.1/1 – ม.3/1 หรือเลือกแบบฟอร์มรายเดือน (เช็คชื่อ / ดื่มนม / แปรงฟัน / อาหารกลางวัน)
+                </div>
+              </div>
+            );
+          }
           const ranks = calculateClassRanks(currentAcadClass.students, currentAcadClass.subjects);
           return (
             <div>
@@ -541,10 +548,11 @@ function OneStopPrintHub() {
                   แบบสรุปผลการเรียนรายวิชาและเกรดเฉลี่ยประจำชั้น (ปพ.5 / ปพ.6)
                 </div>
                 <div style={{ fontSize: '11pt', fontWeight: 700 }}>
-                  {SCHOOL_NAME} &nbsp;|&nbsp; ชั้น{currentAcadClass.className} ({currentAcadClass.shortName}/1) &nbsp;|&nbsp; ภาคเรียนที่ 1 ปีการศึกษา 2569
+                  {SCHOOL_NAME} &nbsp;|&nbsp; ชั้น{currentAcadClass.className} ({currentAcadClass.shortName}/1) &nbsp;|&nbsp; ปีการศึกษา {currentAcadClass.year}
                 </div>
               </div>
 
+              <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5pt' }}>
                 <thead>
                   <tr style={{ background: '#F1F5F9' }}>
@@ -563,7 +571,8 @@ function OneStopPrintHub() {
                 </thead>
                 <tbody>
                   {currentAcadClass.students.map(st => {
-                    const gpaInfo = calculateStudentGPA(st, currentAcadClass.subjects);
+                    const gpaInfo = calculateStudentGPA(st, currentAcadClass.subjects, true);
+                    const rInfo = ranks[st.code];
                     return (
                       <tr key={st.code}>
                         <td style={tdCell}>{st.no}</td>
@@ -571,16 +580,17 @@ function OneStopPrintHub() {
                         <td style={{ ...tdCell, textAlign: 'left', paddingLeft: 6 }}>{st.name}</td>
                         {currentAcadClass.subjects.map(sub => (
                           <td key={sub.code} style={{ ...tdCell, fontWeight: 700 }}>
-                            {st.scores[sub.code]?.grade ?? '3'}
+                            {effectiveGrade(st.scores[sub.code]) || '-'}
                           </td>
                         ))}
                         <td style={{ ...tdCell, fontWeight: 900, background: '#FFFBEB' }}>{gpaInfo.gpaFormatted}</td>
-                        <td style={{ ...tdCell, fontWeight: 800 }}>{ranks[st.code]?.rank || 1}</td>
+                        <td style={{ ...tdCell, fontWeight: 800 }}>{rInfo?.hasGrades ? rInfo.rank : '-'}</td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+              </div>
 
               <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '10.5pt' }}>
                 <div>
@@ -597,7 +607,16 @@ function OneStopPrintHub() {
         })()}
 
         {/* 3) BEHAVIOR CLASS SUMMARY FORM */}
-        {instantDoc === 'behavior_class' && (
+        {instantDoc === 'behavior_class' && (!currentAcadClass ? (
+          <div style={{ padding: '40px 24px', textAlign: 'center', color: '#475569' }}>
+            <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#0F172A', marginBottom: 8 }}>
+              ชั้น {currentRoom?.label} (ระดับปฐมวัย) ไม่มีแบบสรุปคะแนนความประพฤติและคุณลักษณะฯ (ปพ.5 / ปพ.6)
+            </div>
+            <div style={{ fontSize: '0.9rem' }}>
+              กรุณาเลือกชั้น ป.1/1 – ม.3/1 สำหรับแบบสรุปความประพฤติ หรือเลือกแบบฟอร์มรายเดือนสำหรับชั้นปฐมวัย
+            </div>
+          </div>
+        ) : (
           <div>
             <div style={{ textAlign: 'center', marginBottom: 10 }}>
               <img
@@ -613,6 +632,7 @@ function OneStopPrintHub() {
               </div>
             </div>
 
+            <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10pt' }}>
               <thead>
                 <tr style={{ background: '#F1F5F9' }}>
@@ -646,6 +666,7 @@ function OneStopPrintHub() {
                 })}
               </tbody>
             </table>
+            </div>
 
             <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '10.5pt' }}>
               <div>
@@ -658,7 +679,7 @@ function OneStopPrintHub() {
               </div>
             </div>
           </div>
-        )}
+        ))}
       </div>
 
       <style>{`

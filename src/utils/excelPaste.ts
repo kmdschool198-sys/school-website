@@ -27,7 +27,9 @@ export interface MatchedPasteRow {
 
 /**
  * Cleans and converts a raw cell string/number into a finite number or null.
- * Handles Thai digits (๐-๙), commas, units (กก., ซม., บาท), dashes (-), and empty cells.
+ * Handles Thai digits (๐-๙), commas, leading ฿, trailing units (กก., ซม., บาท, etc.),
+ * dashes (-), and empty cells. Rejects header text that embeds numbers such as
+ * "ระหว่างภาค (70)", "ปลายภาค (30)", or "เต็ม 100".
  */
 export function cleanNumeric(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null;
@@ -44,13 +46,17 @@ export function cleanNumeric(raw: string | number | null | undefined): number | 
   // Convert Thai numerals ๐-๙ to 0-9
   str = str.replace(/[๐-๙]/g, d => String(thaiDigits.indexOf(d)));
 
-  // Remove commas, currency symbols, and common unit words
-  str = str.replace(/,/g, '').replace(/฿|บาท|กก\.?|ซม\.?|ครั้ง|วัน|คะแนน|\s+/g, '');
+  // Strip only leading currency symbol (฿) and trailing unit words (e.g. "50 บาท", "42.5 กก.", "145 ซม.")
+  str = str
+    .replace(/^฿\s*/, '')
+    .replace(/\s*(?:฿|บาท|กก\.?|ซม\.?|ครั้ง|วัน|คะแนน|ชม\.?|ชั่วโมง|%)$/, '')
+    .trim();
 
-  const match = str.match(/-?\d+(\.\d+)?/);
-  if (!match) return null;
+  // Remove thousands commas only if the remaining token is strictly numeric
+  const noCommas = str.replace(/,/g, '');
+  if (!/^-?\d+(\.\d+)?$/.test(noCommas)) return null;
 
-  const num = parseFloat(match[0]);
+  const num = parseFloat(noCommas);
   return (Number.isFinite(num) && !Number.isNaN(num)) ? num : null;
 }
 
@@ -60,18 +66,19 @@ export function cleanNumeric(raw: string | number | null | undefined): number | 
  */
 export function isTabularPaste(text: string): boolean {
   if (!text) return false;
-  return text.includes('\t') || text.trim().includes('\n');
+  return text.includes('\t') || text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '').includes('\n');
 }
 
 /**
  * Parses raw clipboard text into a 2D string matrix.
  * Supports tab-delimited columns (\t), quoted multiline cells with embedded newlines,
  * escaped double-quotes (""), and normalizes line endings (\r\n -> \n).
+ * Preserves blank rows between data rows so empty student cells never shift following rows up.
  */
 export function parseClipboardTable(text: string): string[][] {
   if (!text || !text.trim()) return [];
 
-  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rows: string[][] = [];
   let currentRow: string[] = [];
   let currentCell = '';
@@ -91,7 +98,7 @@ export function parseClipboardTable(text: string): string[][] {
       currentCell = '';
     } else if (ch === '\n' && !inQuotes) {
       currentRow.push(currentCell.trim());
-      if (currentRow.some(c => c !== '')) rows.push(currentRow);
+      rows.push(currentRow);
       currentRow = [];
       currentCell = '';
     } else {
@@ -100,29 +107,34 @@ export function parseClipboardTable(text: string): string[][] {
   }
 
   currentRow.push(currentCell.trim());
-  if (currentRow.some(c => c !== '')) rows.push(currentRow);
+  rows.push(currentRow);
+
+  // Drop trailing blank lines (e.g. Excel's final trailing newline), keeping blank rows inside the range
+  while (rows.length > 0 && rows[rows.length - 1].every(c => c === '')) {
+    rows.pop();
+  }
 
   return rows;
 }
 
 /**
  * Detects whether the first row of a parsed table looks like a header row.
- * Returns true if row 0 has non-empty text cells that fail numeric conversion,
- * while row 1 contains valid numbers.
+ * Returns true if row 0 contains text and NO numeric values (including headers like
+ * "ระหว่างภาค (70)" / "เต็ม 100"), while the first non-empty data row has valid numbers.
  */
 export function isLikelyHeaderRow(table: string[][]): boolean {
   if (!table || table.length < 2) return false;
   const row0 = table[0];
-  const row1 = table[1];
+  const dataRow = table.slice(1).find(r => r.some(c => c.trim() !== ''));
+  if (!dataRow) return false;
 
-  const row0HasText = row0.some(cell => {
-    const trimmed = cell.trim();
-    return trimmed !== '' && cleanNumeric(trimmed) === null;
-  });
+  const nonEmptyRow0 = row0.filter(c => c.trim() !== '');
+  if (nonEmptyRow0.length === 0) return false;
 
-  const row1HasNumber = row1.some(cell => cleanNumeric(cell) !== null);
+  const row0NumericCount = nonEmptyRow0.filter(cell => cleanNumeric(cell) !== null).length;
+  const dataRowHasNumber = dataRow.some(cell => cleanNumeric(cell) !== null);
 
-  return row0HasText && row1HasNumber;
+  return row0NumericCount === 0 && dataRowHasNumber;
 }
 
 /**
@@ -154,9 +166,10 @@ export function matchPastedRowsToStudents(
     ]).filter(Boolean)
   );
 
-  // Check if first column matches student codes
-  const matchesInCol0 = rawRows.filter(r => r[0] && studentCodeSet.has(r[0].trim())).length;
-  const isCodeMatch = matchesInCol0 >= Math.min(2, rawRows.length);
+  // Check if first column matches student codes (ignoring blank rows)
+  const nonEmptyRows = rawRows.filter(r => r.some(c => c.trim() !== ''));
+  const matchesInCol0 = nonEmptyRows.filter(r => r[0] && studentCodeSet.has(r[0].trim())).length;
+  const isCodeMatch = nonEmptyRows.length > 0 && matchesInCol0 >= Math.min(2, nonEmptyRows.length);
 
   const results: MatchedPasteRow[] = [];
 
