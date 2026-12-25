@@ -118,8 +118,14 @@ export default function SmartSchoolLayout({
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 960 : false
   );
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 960 : true
+  );
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [now, setNow] = useState(() => new Date());
 
@@ -129,15 +135,37 @@ export default function SmartSchoolLayout({
   }, []);
 
   useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     const onResize = () => {
       const mobile = window.innerWidth < 960;
+      const narrow = window.innerWidth < 768;
       setIsMobile(mobile);
+      setIsNarrow(narrow);
       if (mobile) setSidebarOpen(false);
       else setSidebarOpen(true);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  useEffect(() => {
+    if (!isMobile || !sidebarOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isMobile, sidebarOpen]);
 
   const { datePart, timePart } = formatThaiLiveDateTime(now);
   const userInitial = (auth.name || 'ครู').trim().charAt(0);
@@ -162,6 +190,7 @@ export default function SmartSchoolLayout({
       {/* Left Dark Sidebar */}
       <aside
         className="no-print"
+        aria-hidden={!sidebarOpen}
         style={{
           position: isMobile ? 'fixed' : 'sticky',
           top: 0,
@@ -174,7 +203,9 @@ export default function SmartSchoolLayout({
           transition: 'width 0.22s ease, min-width 0.22s ease',
           overflowX: 'hidden',
           overflowY: 'auto',
-          display: 'flex',
+          display: isMobile && !sidebarOpen ? 'none' : 'flex',
+          visibility: sidebarOpen ? 'visible' : 'hidden',
+          pointerEvents: sidebarOpen ? 'auto' : 'none',
           flexDirection: 'column',
           boxShadow: sidebarOpen ? '4px 0 24px rgba(15,23,42,0.22)' : 'none',
           zIndex: 50,
@@ -215,16 +246,53 @@ export default function SmartSchoolLayout({
             <button
               type="button"
               onClick={() => setSidebarOpen(false)}
+              aria-label="ปิดแถบเมนู"
               style={{
                 background: 'rgba(255,255,255,0.1)', border: 'none', color: '#FFF',
-                borderRadius: 8, width: 30, height: 30, cursor: 'pointer',
+                borderRadius: 8, width: 36, height: 36, minWidth: 36, minHeight: 36, cursor: 'pointer',
                 display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
               }}
             >
-              <X size={16} />
+              <X size={18} />
             </button>
           )}
         </div>
+
+        {/* Compact Mobile Sidebar Info: User + Live Date/Time */}
+        {isNarrow && (
+          <div style={{
+            padding: '10px 14px',
+            borderBottom: '1px solid rgba(255,255,255,0.08)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            fontSize: '0.74rem',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#F8FAFC', fontWeight: 800 }}>
+              <span style={{
+                width: 24, height: 24, borderRadius: '50%',
+                background: '#2563EB', color: '#FFFFFF',
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                fontSize: '0.74rem', flexShrink: 0,
+              }}>
+                {userInitial}
+              </span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {auth.name || 'ครูผู้สอน'}
+              </span>
+            </div>
+            <div style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
+              padding: '5px 8px', borderRadius: 8, background: 'rgba(255,255,255,0.06)',
+              color: '#CBD5E1', fontWeight: 700,
+            }}>
+              <span>📅 {datePart}</span>
+              <span style={{ color: '#FCA5A5', display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
+                <Clock size={12} /> {timePart}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Navigation Groups */}
         <nav style={{ padding: '10px 10px 18px', flex: 1 }}>
@@ -325,15 +393,15 @@ export default function SmartSchoolLayout({
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         {/* Top Live Header Bar */}
         <header
-          className="no-print"
+          className="no-print smart-school-header"
           style={{
             background: '#FFFFFF',
             borderBottom: '1px solid #E2E8F0',
-            padding: '10px 20px',
+            padding: isNarrow ? '6px 10px' : '10px 20px',
             display: 'flex',
             alignItems: 'center',
-            gap: 12,
-            flexWrap: 'wrap',
+            gap: isNarrow ? 8 : 12,
+            flexWrap: isNarrow ? 'nowrap' : 'wrap',
             boxShadow: '0 1px 4px rgba(15,23,42,0.04)',
             position: 'sticky',
             top: 0,
@@ -343,9 +411,12 @@ export default function SmartSchoolLayout({
           <button
             type="button"
             onClick={() => setSidebarOpen(o => !o)}
+            aria-label="เปิด/ปิดแถบเมนู"
+            aria-expanded={sidebarOpen}
             style={{
               background: '#F8FAFC', border: '1px solid #CBD5E1', borderRadius: 8,
-              width: 36, height: 36, display: 'inline-flex', alignItems: 'center',
+              width: isNarrow ? 40 : 36, height: isNarrow ? 40 : 36,
+              flexShrink: 0, display: 'inline-flex', alignItems: 'center',
               justifyContent: 'center', cursor: 'pointer', color: '#1E293B',
             }}
             title="เปิด/ปิดแถบเมนู"
@@ -353,70 +424,107 @@ export default function SmartSchoolLayout({
             <Menu size={18} />
           </button>
 
-          <div style={{ fontWeight: 900, fontSize: '1.02rem', color: '#0F172A' }}>
+          <div
+            title={pageTitle}
+            style={{
+              fontWeight: 900,
+              fontSize: isNarrow ? '0.92rem' : '1.02rem',
+              color: '#0F172A',
+              flex: isNarrow ? '1 1 auto' : '0 1 auto',
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
             {pageTitle}
           </div>
 
-          {/* Live Date & Clock Pill */}
-          <div style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            padding: '5px 12px',
-            background: '#F8FAFC',
-            border: '1px solid #E2E8F0',
-            borderRadius: 8,
-            fontSize: '0.78rem',
-            fontWeight: 700,
-            color: '#475569',
-          }}>
-            <span style={{ color: '#0284C7' }}>📅 {datePart}</span>
-            <span style={{ color: '#CBD5E1' }}>|</span>
-            <span style={{ color: '#DC2626', display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 800 }}>
-              <Clock size={13} /> {timePart}
-            </span>
-          </div>
-
-          {/* Right User / Online Status */}
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{
-              display: 'inline-flex', alignItems: 'center', gap: 5,
-              fontSize: '0.75rem', fontWeight: 800, color: '#16A34A',
-              background: '#DCFCE7', padding: '4px 10px', borderRadius: 999,
-            }}>
-              <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#16A34A', display: 'inline-block' }} />
-              Online
-            </span>
-
-            <div style={{
-              display: 'inline-flex', alignItems: 'center', gap: 8,
-              padding: '4px 10px 4px 4px', borderRadius: 999,
-              background: '#EFF6FF', border: '1px solid #BFDBFE',
-            }}>
-              <div style={{
-                width: 26, height: 26, borderRadius: '50%',
-                background: '#2563EB', color: 'white',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                fontWeight: 900, fontSize: '0.78rem',
-              }}>
-                {userInitial}
-              </div>
-              <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#1E3A8A' }}>
-                {auth.name || 'ครูผู้สอน'}
+          {/* Live Date & Clock Pill (hidden on <768px; moved into sidebar) */}
+          {!isNarrow && (
+            <div
+              className="smart-school-header-clock"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '5px 12px',
+                background: '#F8FAFC',
+                border: '1px solid #E2E8F0',
+                borderRadius: 8,
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                color: '#475569',
+              }}
+            >
+              <span style={{ color: '#0284C7' }}>📅 {datePart}</span>
+              <span style={{ color: '#CBD5E1' }}>|</span>
+              <span style={{ color: '#DC2626', display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 800 }}>
+                <Clock size={13} /> {timePart}
               </span>
             </div>
+          )}
+
+          {/* Right User / Online Status */}
+          <div style={{ marginLeft: isNarrow ? 0 : 'auto', display: 'flex', alignItems: 'center', gap: isNarrow ? 6 : 10, flexShrink: 0 }}>
+            <span
+              role="status"
+              aria-live="polite"
+              title={isOnline ? 'เชื่อมต่ออินเทอร์เน็ตปกติ' : 'ออฟไลน์ — ข้อมูลจะรอซิงค์เมื่อกลับมาเชื่อมต่อ'}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: isNarrow ? '0.7rem' : '0.75rem',
+                fontWeight: 800,
+                color: isOnline ? '#15803D' : '#B91C1C',
+                background: isOnline ? '#DCFCE7' : '#FEE2E2',
+                border: `1px solid ${isOnline ? '#BBF7D0' : '#FECACA'}`,
+                padding: isNarrow ? '3px 7px' : '4px 10px',
+                borderRadius: 999,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {isOnline ? '🟢 ออนไลน์' : '🔴 ออฟไลน์ (รอซิงค์)'}
+            </span>
+
+            {!isNarrow && (
+              <div
+                className="smart-school-header-username"
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 8,
+                  padding: '4px 10px 4px 4px', borderRadius: 999,
+                  background: '#EFF6FF', border: '1px solid #BFDBFE',
+                }}
+              >
+                <div style={{
+                  width: 26, height: 26, borderRadius: '50%',
+                  background: '#2563EB', color: 'white',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  fontWeight: 900, fontSize: '0.78rem',
+                }}>
+                  {userInitial}
+                </div>
+                <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#1E3A8A' }}>
+                  {auth.name || 'ครูผู้สอน'}
+                </span>
+              </div>
+            )}
 
             {auth.authed && (
               <button
                 type="button"
                 onClick={auth.logout}
+                aria-label="ออกจากระบบ"
                 style={{
                   background: '#FEF2F2', color: '#DC2626', border: '1px solid #FECACA',
-                  borderRadius: 8, padding: '6px 10px', fontSize: '0.76rem', fontWeight: 800,
+                  borderRadius: 8, padding: isNarrow ? '6px 8px' : '6px 10px',
+                  fontSize: '0.76rem', fontWeight: 800,
                   cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                  whiteSpace: 'nowrap',
                 }}
               >
-                <LogOut size={13} /> ออก
+                <LogOut size={14} /> ออก
               </button>
             )}
           </div>

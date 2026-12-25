@@ -9,10 +9,9 @@ import { sameStudent } from '../utils/studentKey';
 import { ChevronLeft, Printer } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
 
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
-const DIRECTOR_NAME = 'นายปรัชญา ปรางค์ชัยภูมิ';
 
 
 export default function BodyMetricsPrintPage() {
@@ -92,10 +91,10 @@ function App() {
         </div>
       </header>
 
-      <div className="print-area" style={{
+      <div className="official-doc official-landscape print-area" style={{
         background: 'white', maxWidth: '297mm', margin: '14px auto',
         padding: '10mm 12mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)',
-        fontFamily: "'Sarabun', sans-serif", color: '#000',
+        color: '#000',
       }}>
         {/* Official Header */}
         <div style={{ textAlign: 'center', marginBottom: 10 }}>
@@ -176,16 +175,29 @@ function App() {
           </tbody>
         </table>
 
-        <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '10.5pt' }}>
+        <div
+          style={{
+            marginTop: 22,
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 30,
+            textAlign: 'center',
+            fontSize: '11.5pt',
+            pageBreakInside: 'avoid',
+            breakInside: 'avoid',
+          }}
+        >
           <div>
-            <div>ลงชื่อ ....................................................... ครูประจำชั้น/ผู้บันทึก</div>
-            <div style={{ marginTop: 4 }}>({current?.homeroomTeacher || '.......................................................'})</div>
-            <div style={{ marginTop: 2 }}>ครูประจำชั้น {current?.label}</div>
+            <div>ลงชื่อ ........................................ ครูประจำชั้น/ผู้บันทึก</div>
+            <div style={{ marginTop: 4 }}>({current?.homeroomTeacher || '........................................'})</div>
+            <div style={{ marginTop: 2 }}>ครูประจำชั้น{current?.label ? ` ${current.label}` : ''}</div>
+            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน .................... พ.ศ. .........</div>
           </div>
           <div>
-            <div>ลงชื่อ ....................................................... ผู้รับรองข้อมูล</div>
+            <div>ลงชื่อ ........................................ ผู้รับรองข้อมูล</div>
             <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
-            <div style={{ marginTop: 2 }}>ผู้อำนวยการ{SCHOOL_NAME}</div>
+            <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
+            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน .................... พ.ศ. .........</div>
           </div>
         </div>
       </div>

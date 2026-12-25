@@ -205,9 +205,9 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
       ? 'ผู้ดูแลระบบ (Admin)'
       : 'ครูผู้สอน (Teacher)';
 
-  const donutPct = stats.checkedRooms > 0
+  const donutPct = stats.totalRooms > 0 && stats.checkedRooms > 0
     ? Math.round((stats.checkedRooms / stats.totalRooms) * 100)
-    : 100;
+    : 0;
 
   return (
     <SmartSchoolLayout pageTitle="ระบบบริหารจัดการโรงเรียน">
@@ -387,7 +387,7 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
-                  padding: '14px 10px 12px',
+                  padding: '18px 10px 12px',
                   borderRadius: 16,
                   background: isPinned ? '#FFFBEB' : '#F8FAFC',
                   border: isPinned ? '1.5px solid #FDBA74' : '1px solid #E2E8F0',
@@ -408,12 +408,18 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
                   type="button"
                   onClick={e => togglePin(app.id, e)}
                   title={isPinned ? 'เลิกปักหมุด' : 'ปักหมุดไว้ด้านหน้า'}
+                  aria-label={isPinned ? `เลิกปักหมุด ${app.label}` : `ปักหมุด ${app.label}`}
+                  aria-pressed={isPinned}
                   style={{
                     position: 'absolute',
-                    top: 6,
-                    left: 6,
-                    width: 24,
-                    height: 24,
+                    top: 4,
+                    left: 4,
+                    width: 36,
+                    height: 36,
+                    minWidth: 36,
+                    minHeight: 36,
+                    padding: 0,
+                    zIndex: 2,
                     borderRadius: '50%',
                     border: 'none',
                     background: isPinned ? '#FFEDD5' : 'transparent',
@@ -424,7 +430,7 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
                     justifyContent: 'center',
                   }}
                 >
-                  {isPinned ? <Pin size={12} /> : <PinOff size={12} />}
+                  {isPinned ? <Pin size={14} /> : <PinOff size={14} />}
                 </button>
 
                 {app.badge && (
@@ -484,7 +490,7 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
       {/* Bottom 3 Statistical Cards */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 310px), 1fr))',
         gap: 18,
       }}>
         {/* Card 1: นักเรียนที่มาเรียน (ชาย/หญิง) */}
@@ -530,23 +536,31 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
             <CheckSquare size={16} color="#16A34A" /> ความคืบหน้าการเช็คชื่อวันนี้
           </div>
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '8px 0' }}>
-            <svg width="160" height="160" viewBox="0 0 42 42">
+            <svg
+              width="160"
+              height="160"
+              viewBox="0 0 42 42"
+              role="img"
+              aria-label={`ความคืบหน้าการเช็คชื่อวันนี้ ${donutPct}% (${stats.checkedRooms}/${stats.totalRooms} ห้อง)`}
+            >
               <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="#E2E8F0" strokeWidth="5" />
-              <circle
-                cx="21"
-                cy="21"
-                r="15.915"
-                fill="transparent"
-                stroke="#15803D"
-                strokeWidth="5"
-                strokeDasharray={`${donutPct} ${100 - donutPct}`}
-                strokeDashoffset="25"
-              />
-              <text x="21" y="20" textAnchor="middle" fontSize="6" fontWeight="900" fill="#0F172A">
-                {stats.checkedRooms > 0 ? `${stats.checkedRooms}/${stats.totalRooms}` : `${stats.totalRooms} ห้อง`}
+              {donutPct > 0 && (
+                <circle
+                  cx="21"
+                  cy="21"
+                  r="15.915"
+                  fill="transparent"
+                  stroke="#15803D"
+                  strokeWidth="5"
+                  strokeDasharray={`${donutPct} ${100 - donutPct}`}
+                  strokeDashoffset="25"
+                />
+              )}
+              <text x="21" y="20" textAnchor="middle" fontSize="6.5" fontWeight="900" fill={donutPct > 0 ? '#0F172A' : '#64748B'}>
+                {donutPct}%
               </text>
               <text x="21" y="25.5" textAnchor="middle" fontSize="3.1" fontWeight="700" fill="#64748B">
-                {stats.checkedRooms > 0 ? 'เช็คชื่อแล้ววันนี้' : 'พร้อมเช็คชื่อรายวัน'}
+                {stats.checkedRooms > 0 ? `${stats.checkedRooms}/${stats.totalRooms} ห้อง เช็คแล้ว` : `0/${stats.totalRooms} ห้อง ยังไม่เช็ค`}
               </text>
             </svg>
           </div>
@@ -570,13 +584,14 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
             display: 'flex',
             alignItems: 'flex-end',
             justifyContent: 'space-between',
-            gap: 6,
-            padding: '18px 4px 6px',
+            gap: 4,
+            padding: '18px 12px 14px 6px',
             borderBottom: '1px solid #E2E8F0',
             minHeight: 150,
+            overflow: 'hidden',
           }}>
             {stats.roomBars.map(b => (
-              <div key={b.label} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+              <div key={b.label} style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
                 <div style={{ fontSize: '0.62rem', fontWeight: 800, color: '#15803D' }}>{b.presentCount}</div>
                 <div style={{
                   width: '100%', maxWidth: 22, height: 95,
@@ -592,7 +607,15 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
                     borderRadius: '6px 6px 0 0',
                   }} />
                 </div>
-                <div style={{ fontSize: '0.64rem', fontWeight: 800, color: '#475569', transform: 'rotate(-28deg)', marginTop: 4 }}>
+                <div style={{
+                  fontSize: '0.62rem',
+                  fontWeight: 800,
+                  color: '#475569',
+                  transform: 'rotate(-28deg)',
+                  transformOrigin: 'center top',
+                  whiteSpace: 'nowrap',
+                  marginTop: 4,
+                }}>
                   {b.label}
                 </div>
               </div>
@@ -616,6 +639,8 @@ const cardBox: React.CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   justifyContent: 'space-between',
+  overflow: 'hidden',
+  minWidth: 0,
 };
 
 const cardHead: React.CSSProperties = {

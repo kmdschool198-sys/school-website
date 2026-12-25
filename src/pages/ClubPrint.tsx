@@ -7,7 +7,7 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { doc as fbDoc } from 'firebase/firestore';
 import type { Club, ClubAttendanceDoc, ClubEvaluation, EvalLevel } from '../data/clubs';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
 
 export default function ClubPrintPage() {
   const auth = useTeacherAuth();
@@ -97,7 +97,7 @@ function App() {
           <Link to="/teacher-hub" style={lnk}><ChevronLeft size={16} />Hub</Link>
           <div style={{ flex: 1, minWidth: 200 }}>
             <div style={{ fontSize: '1.2rem', fontWeight: 900 }}>🖨️ แบบบันทึกกิจกรรมชุมนุม</div>
-            <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>3 หน้า: ปก + ทะเบียนเวลา + ประเมินผล</div>
+            <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>4 หน้า: ปก + สรุปผล + ทะเบียนเวลา + ประเมินผล</div>
           </div>
           <select value={clubId} onChange={e => setClubId(e.target.value)} style={inp}>
             {clubs.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -111,24 +111,24 @@ function App() {
         </div>
       </header>
 
-      <div className="print-area" style={{ maxWidth: '210mm', margin: '14px auto' }}>
+      <div className="official-doc print-area" style={{ maxWidth: '210mm', margin: '14px auto' }}>
         {/* COVER */}
         <div style={page}>
-          <div style={{ textAlign: 'center', marginTop: '4cm' }}>
+          <div style={{ textAlign: 'center', marginTop: '3cm' }}>
             <h2 style={{ fontWeight: 900, fontSize: '2rem', margin: '0 0 1rem' }}>แบบบันทึกกิจกรรมชุมนุม</h2>
-            <div style={{ fontSize: '1.5rem', fontWeight: 800, margin: '2rem 0', color: '#1E40AF' }}>
+            <div style={{ fontSize: '1.5rem', fontWeight: 800, margin: '1.8rem 0', color: '#1E40AF' }}>
               กิจกรรม <u>{current.name}</u>
             </div>
             <div style={{ fontSize: '1.05rem', margin: '0.5rem 0' }}>
-              ครูที่ปรึกษาชุมนุม: <b>{current.advisor}</b>
+              ครูที่ปรึกษาชุมนุม: <b>{current.advisor || '........................................'}</b>
             </div>
-            <div style={{ fontSize: '1.05rem', marginTop: '4rem' }}>
+            <div style={{ fontSize: '1.05rem', marginTop: '3rem' }}>
               <div>{SCHOOL_NAME}</div>
               <div>{SCHOOL_AFFILIATION}</div>
               <div>สำนักงานคณะกรรมการการศึกษาขั้นพื้นฐาน</div>
               <div>กระทรวงศึกษาธิการ</div>
             </div>
-            <div style={{ marginTop: '3rem', fontSize: '1.1rem', fontWeight: 700 }}>
+            <div style={{ marginTop: '2.5rem', fontSize: '1.1rem', fontWeight: 700 }}>
               ภาคเรียนที่ {term} ปีการศึกษา {year}
             </div>
           </div>
@@ -167,17 +167,30 @@ function App() {
               </tr>
             </tbody>
           </table>
-          <div style={{ marginTop: 40, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '12px' }}>
-            <div><div style={{ marginTop: 50, paddingTop: 4 }}>
-              ลงชื่อ ........................................ <br/>
-              (.....................................................) <br/>
-              ครูประจำชุมนุม
-            </div></div>
-            <div><div style={{ marginTop: 50, paddingTop: 4 }}>
-              ลงชื่อ ........................................ <br/>
-              (.....................................................) <br/>
-              ผู้อำนวยการสถานศึกษา
-            </div></div>
+          <div
+            style={{
+              marginTop: 40,
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 28,
+              textAlign: 'center',
+              fontSize: '13pt',
+              pageBreakInside: 'avoid',
+              breakInside: 'avoid',
+            }}
+          >
+            <div>
+              <div style={{ marginTop: 32 }}>ลงชื่อ ........................................</div>
+              <div style={{ marginTop: 4 }}>({current.advisor || '........................................'})</div>
+              <div style={{ marginTop: 2 }}>ครูประจำชุมนุม</div>
+              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
+            </div>
+            <div>
+              <div style={{ marginTop: 32 }}>ลงชื่อ ........................................</div>
+              <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
+              <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
+              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
+            </div>
           </div>
         </div>
 
@@ -278,13 +291,30 @@ function App() {
               })}
             </tbody>
           </table>
-          <div style={{ marginTop: 30, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '11px' }}>
-            <div><div style={{ marginTop: 30, paddingTop: 4 }}>
-              ลงชื่อ ........................................ ครูประจำชุมนุม
-            </div></div>
-            <div><div style={{ marginTop: 30, paddingTop: 4 }}>
-              ลงชื่อ ........................................ ผู้อำนวยการสถานศึกษา
-            </div></div>
+          <div
+            style={{
+              marginTop: 28,
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 28,
+              textAlign: 'center',
+              fontSize: '12.5pt',
+              pageBreakInside: 'avoid',
+              breakInside: 'avoid',
+            }}
+          >
+            <div>
+              <div style={{ marginTop: 24 }}>ลงชื่อ ........................................</div>
+              <div style={{ marginTop: 4 }}>({current.advisor || '........................................'})</div>
+              <div style={{ marginTop: 2 }}>ครูประจำชุมนุม</div>
+              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
+            </div>
+            <div>
+              <div style={{ marginTop: 24 }}>ลงชื่อ ........................................</div>
+              <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
+              <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
+              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
+            </div>
           </div>
         </div>
       </div>
@@ -293,13 +323,23 @@ function App() {
         @page { size: A4 portrait; margin: 10mm; }
         body { background: white !important; }
         .no-print { display: none !important; }
-        .print-area > div { box-shadow: none !important; page-break-after: always; }
+        .print-area > div {
+          box-shadow: none !important;
+          margin: 0 !important;
+          padding: 6mm 8mm !important;
+          min-height: 0 !important;
+          box-sizing: border-box !important;
+        }
+        .print-area > div:not(:last-child) {
+          page-break-after: always;
+          break-after: page;
+        }
       }`}</style>
     </div>
   );
 }
 
-const page: React.CSSProperties = { background: 'white', padding: '15mm', minHeight: '270mm', marginBottom: 14, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
+const page: React.CSSProperties = { background: 'white', padding: '12mm 14mm', minHeight: '250mm', marginBottom: 14, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
 const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none', fontSize: '0.85rem', opacity: 0.9 };
 const inp: React.CSSProperties = { padding: '6px 10px', borderRadius: 8, border: 'none', fontSize: '0.85rem', fontWeight: 700 };
 const btnPrint: React.CSSProperties = { background: 'white', color: '#1E40AF', border: 'none', borderRadius: 8, padding: '8px 16px', fontWeight: 800, fontSize: '0.9rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };

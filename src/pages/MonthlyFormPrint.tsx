@@ -2,9 +2,10 @@
 // Supports types: attendance / milk / brush — all derived from attendance collection
 import { useState, useEffect } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { collection, onSnapshot, getDocs, query, where } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
+import { useSchoolDays } from '../utils/useSchoolDays';
 import { ChevronLeft, Printer, Download } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
@@ -12,11 +13,7 @@ import { downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } fro
 import { SCHOOL_NAME } from '../config/siteLinks';
 import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
-import {
-  SCHOOL_CALENDAR_COLLECTION,
-  resolveSchoolDay,
-  type SchoolDayOverride,
-} from '../data/schoolCalendar';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 
 interface AttDoc {
   classId: string;
@@ -57,8 +54,7 @@ function App() {
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [docs, setDocs] = useState<AttDoc[]>([]);
-  const [holidays, setHolidays] = useState<Record<string, string>>({});
-  const [schoolDays, setSchoolDays] = useState<Record<string, SchoolDayOverride>>({}); // date → name
+  const { holidays, schoolDays } = useSchoolDays();
 
   useEffect(() => {
     if (!classId && availableClasses.length) setClassId(availableClasses[0].id);
@@ -73,27 +69,6 @@ function App() {
       setDocs(arr);
     })();
   }, [classId]);
-
-  // Load holidays from activities collection (where isHoliday=true)
-  useEffect(() => {
-    return onSnapshot(collection(db, 'activities'), snap => {
-      const map: Record<string, string> = {};
-      snap.forEach(d => {
-        const a = d.data() as any;
-        if (a.isHoliday && a.date) map[a.date] = a.title || 'วันหยุด';
-      });
-      setHolidays(map);
-    });
-  }, []);
-
-  // ปฏิทินเปิด-ปิดโรงเรียน (วันเรียนชดเชย / ปิดกรณีพิเศษ)
-  useEffect(() => {
-    return onSnapshot(collection(db, SCHOOL_CALENDAR_COLLECTION), snap => {
-      const map: Record<string, SchoolDayOverride> = {};
-      snap.forEach(d => { map[d.id] = { date: d.id, ...(d.data() as Omit<SchoolDayOverride, 'date'>) }; });
-      setSchoolDays(map);
-    });
-  }, []);
 
   const current = availableClasses.find(c => c.id === classId);
   const students = current?.students || [];
@@ -294,7 +269,7 @@ function App() {
                 const dayInfo = resolveSchoolDay(dateStr, schoolDays, holidays);
                 const dayName = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'][dt.getDay()];
                 return (
-                  <th key={d} title={dayInfo.open ? '' : dayInfo.label} className={dayInfo.open ? undefined : 'shade'}
+                  <th key={d} title={dayInfo.open ? (dayInfo.reason === 'override' ? dayInfo.label : '') : dayInfo.label} className={dayInfo.open ? undefined : 'shade'}
                     style={{ ...officialTh, width: `${66 / daysInMonth}%`, padding: '1px 0', background: dayInfo.open ? undefined : SHADE }}>
                     <div>{d}</div>
                     <div style={{ fontSize: '9pt', fontWeight: 400 }}>{dayName}</div>
@@ -316,7 +291,7 @@ function App() {
                     const dateStr = `${yearStr}-${monStr}-${String(d).padStart(2, '0')}`;
                     const dayInfo = resolveSchoolDay(dateStr, schoolDays, holidays);
                     return (
-                      <td key={d} title={holidays[dateStr] || ''} className={dayInfo.open ? undefined : 'shade'}
+                      <td key={d} title={dayInfo.open ? (dayInfo.reason === 'override' ? dayInfo.label : '') : dayInfo.label} className={dayInfo.open ? undefined : 'shade'}
                         style={{ ...officialTd, padding: '1px 0', background: dayInfo.open ? undefined : SHADE }}>{status}</td>
                     );
                   })}
@@ -337,14 +312,41 @@ function App() {
         <div style={{ marginTop: 6, fontSize: '13pt' }}>
           <div><b>คำอธิบาย</b> {info.legendDesc} &nbsp; ช่องแรเงา = วันหยุด (เสาร์-อาทิตย์ / วันหยุดราชการ / ปิดเรียน)</div>
           {(() => {
-            const monthHolidays = Object.entries(holidays).filter(([d]) => d.startsWith(month));
-            if (monthHolidays.length === 0) return null;
+            const groupRanges = (entries: Array<{ day: number; label: string }>) => {
+              const out: string[] = [];
+              let i = 0;
+              while (i < entries.length) {
+                const start = entries[i];
+                let end = start;
+                while (i + 1 < entries.length && entries[i + 1].label === start.label && entries[i + 1].day === end.day + 1) {
+                  i++;
+                  end = entries[i];
+                }
+                out.push(start.day === end.day ? `${start.day} ${start.label}` : `${start.day}–${end.day} ${start.label}`);
+                i++;
+              }
+              return out;
+            };
+            const closedSpecial: Array<{ day: number; label: string }> = [];
+            const openOverrides: Array<{ day: number; label: string }> = [];
+            days.forEach(d => {
+              const dateStr = `${yearStr}-${monStr}-${String(d).padStart(2, '0')}`;
+              const dayInfo = resolveSchoolDay(dateStr, schoolDays, holidays);
+              if (!dayInfo.open && dayInfo.reason !== 'weekend') {
+                closedSpecial.push({ day: d, label: dayInfo.label });
+              } else if (dayInfo.open && dayInfo.reason === 'override') {
+                openOverrides.push({ day: d, label: dayInfo.label });
+              }
+            });
             return (
-              <div><b>วันหยุดในเดือนนี้</b> {monthHolidays
-                .sort(([a], [b]) => a.localeCompare(b))
-                .map(([d, name]) => `${Number(d.split('-')[2])} ${name}`)
-                .join(', ')}
-              </div>
+              <>
+                {closedSpecial.length > 0 && (
+                  <div><b>วันหยุด/ปิดเรียนในเดือนนี้</b> {groupRanges(closedSpecial).join(', ')}</div>
+                )}
+                {openOverrides.length > 0 && (
+                  <div><b>เปิดเรียนชดเชย/กรณีพิเศษ</b> {groupRanges(openOverrides).join(', ')}</div>
+                )}
+              </>
             );
           })()}
         </div>

@@ -19,7 +19,7 @@ export function PageLoading({
       title={title}
       message={message}
       compact={compact}
-      icon={<Loader2 size={compact ? 22 : 34} />}
+      icon={<Loader2 size={compact ? 22 : 34} className="kmd-spin" aria-hidden="true" />}
       tone="loading"
     />
   );

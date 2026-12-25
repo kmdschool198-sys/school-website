@@ -28,6 +28,8 @@
 }
 
 body {
+  --bs-font-sans-serif: var(--font-main);
+  --bs-body-font-family: var(--font-main);
   font-family: var(--font-main);
   background-color: var(--off-white);
   color: var(--dark-text);
@@ -135,8 +137,13 @@ body::before {
    shade allowed and only on cells marked .shade (holidays, totals).
    Components: src/components/print/Official.tsx
    ═══════════════════════════════════════════════════════ */
-.official-doc {
+.official-doc,
+.official-doc *,
+.print-area,
+.print-area * {
   font-family: 'TH Sarabun New', 'TH SarabunPSK', 'Sarabun', 'Noto Sans Thai', sans-serif;
+}
+.official-doc {
   color: #000;
   background: #fff;
   font-size: 16pt;
@@ -159,8 +166,12 @@ body::before {
     margin: 0 !important;
     max-width: 100% !important;
     border-radius: 0 !important;
+    overflow: visible !important;
   }
   /* Colour-coded screen styling becomes plain black and white on paper */
+  .official-doc, .official-doc *, .print-area, .print-area * {
+    font-family: 'TH Sarabun New', 'TH SarabunPSK', 'Sarabun', 'Noto Sans Thai', sans-serif !important;
+  }
   .official-doc *, .print-area * {
     color: #000 !important;
     background: transparent !important;

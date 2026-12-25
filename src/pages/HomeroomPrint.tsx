@@ -8,7 +8,7 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import type { HomeroomDoc } from '../data/homeroom';
 import { termOfDate, academicYearOfDate } from '../data/homeroom';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
 
 export default function HomeroomPrintPage() {
   const auth = useTeacherAuth();
@@ -112,9 +112,9 @@ function App() {
       </div>
 
       {/* ── Printable A4 ── */}
-      <div className="print-area" style={{
+      <div className="official-doc print-area" style={{
         background: 'white', maxWidth: '210mm', margin: '14px auto',
-        padding: '18mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', minHeight: '297mm',
+        padding: '15mm 15mm 15mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', minHeight: '297mm',
       }}>
         <div style={{ textAlign: 'center', marginBottom: 18 }}>
           <img
@@ -149,16 +149,29 @@ function App() {
         </div>
 
         {/* signature — ครูประจำชั้น & ผู้อำนวยการโรงเรียน */}
-        <div style={{ marginTop: 56, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 36, textAlign: 'center', fontSize: '0.95rem' }}>
+        <div
+          style={{
+            marginTop: 44,
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 28,
+            textAlign: 'center',
+            fontSize: '0.95rem',
+            pageBreakInside: 'avoid',
+            breakInside: 'avoid',
+          }}
+        >
           <div>
-            <div>ลงชื่อ ....................................................... ครูที่ปรึกษา/ครูประจำชั้น</div>
-            <div style={{ marginTop: 6 }}>({current?.homeroomTeacher || '.......................................................'})</div>
-            <div style={{ marginTop: 2 }}>ครูประจำชั้น {current?.label}</div>
+            <div>ลงชื่อ ........................................ ครูประจำชั้น</div>
+            <div style={{ marginTop: 6 }}>({current?.homeroomTeacher || '........................................'})</div>
+            <div style={{ marginTop: 2 }}>ครูประจำชั้น{current?.label ? ` ${current.label}` : ''}</div>
+            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
           </div>
           <div>
-            <div>ลงชื่อ ....................................................... ผู้รับรองข้อมูล</div>
-            <div style={{ marginTop: 6 }}>(นายปรัชญา ปรางค์ชัยภูมิ)</div>
-            <div style={{ marginTop: 2 }}>ผู้อำนวยการ{SCHOOL_NAME}</div>
+            <div>ลงชื่อ ........................................ ผู้รับรองข้อมูล</div>
+            <div style={{ marginTop: 6 }}>({DIRECTOR_NAME})</div>
+            <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
+            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
           </div>
         </div>
 
@@ -175,10 +188,10 @@ function App() {
       </div>
 
       <style>{`@media print {
-        @page { size: A4 portrait; margin: 0; }
+        @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; }
         body { background: white !important; }
         .no-print { display: none !important; }
-        .print-area { box-shadow: none !important; margin: 0 !important; }
+        .print-area { box-shadow: none !important; margin: 0 !important; padding: 0 !important; min-height: 0 !important; max-width: 100% !important; }
       }`}</style>
     </div>
   );

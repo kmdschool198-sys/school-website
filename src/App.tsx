@@ -8,6 +8,7 @@ import GlobalToast from './components/GlobalToast';
 import ScrollReveal from './components/ScrollReveal';
 import ScrollProgress from './components/ScrollProgress';
 import RouteTitle from './components/RouteTitle';
+import { PageLoading } from './components/PageState';
 import { SchoolDataProvider } from './context/SchoolDataContext';
 
 // Only the home page ships in the first bundle; every other page loads when visited
@@ -55,7 +56,24 @@ function App() {
       <SchoolDataProvider>
         <Router>
           <RouteTitle />
-          <Suspense fallback={<div style={{ minHeight: '60vh' }} aria-busy="true" />}>
+          <Suspense
+            fallback={
+              <div
+                style={{
+                  minHeight: '60vh',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '1.5rem',
+                }}
+                aria-busy="true"
+              >
+                <div style={{ width: '100%', maxWidth: 420 }}>
+                  <PageLoading />
+                </div>
+              </div>
+            }
+          >
           <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/admin" element={<Admin />} />
