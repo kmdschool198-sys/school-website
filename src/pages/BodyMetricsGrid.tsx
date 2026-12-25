@@ -47,11 +47,18 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const [showPasteModal, setShowPasteModal] = useState(false);
 
   useEffect(() => {
-    return onSnapshot(collection(db, 'log_body_metrics'), snap => {
-      const arr: LogEntry[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setLogs(arr);
-    });
+    return onSnapshot(
+      collection(db, 'log_body_metrics'),
+      snap => {
+        const arr: LogEntry[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        setLogs(arr);
+      },
+      err => {
+        console.error('[BodyMetricsGrid] onSnapshot error:', err);
+        toast.error('โหลดข้อมูลน้ำหนัก-ส่วนสูงไม่สำเร็จ: ' + (err?.message || err));
+      }
+    );
   }, []);
 
   useEffect(() => {
@@ -61,42 +68,32 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const current = availableClasses.find(c => c.id === classId);
   const students = current?.students || [];
 
-  // Find existing log entry for a student in this month (or fallback to DMC 1/2569 baseline weight/height)
+  // Find existing cloud log entry for a student in a given month (never returns a DMC fallback)
   const matchesInClass = (l: LogEntry, s: Student, classLabel?: string) =>
     (l.classLabel === classLabel || !l.classLabel) &&
     sameStudent(l, s);
 
-  const dmcFallbackEntry = (s: Student, classLabel?: string): LogEntry | undefined => {
+  const monthDocId = (s: Student) => `bm_${classId}_${month}_${s.id}`;
+
+  const findCloudEntryForMonth = (s: Student, targetMonth: string, classLabel?: string): LogEntry | undefined => {
+    const matched = logs.filter(l =>
+      l.date?.startsWith(targetMonth) &&
+      matchesInClass(l, s, classLabel)
+    );
+    return matched.find(l => !l.id.startsWith('dmc_')) || matched[0];
+  };
+
+  const findCloudEntry = (s: Student): LogEntry | undefined =>
+    findCloudEntryForMonth(s, month, current?.label);
+
+  // Read-only DMC 1/2569 baseline hint (NEVER used as a Firestore doc ID or copied to CSV)
+  const dmcFallbackHint = (s: Student): { weight?: number; height?: number; bmi?: number } | undefined => {
     const dmc = findStudentDetails(studentDetails, s.code || s.id, s.name);
     const w = s.weight ?? dmc?.weight;
     const h = s.height ?? dmc?.height;
     if (!w && !h) return undefined;
     const bmi = (w && h && h > 0) ? Math.round((w / Math.pow(h / 100, 2)) * 10) / 10 : undefined;
-    return {
-      id: `dmc_${s.id}`,
-      classLabel,
-      studentId: s.id,
-      studentName: s.name,
-      weight: w,
-      height: h,
-      bmi,
-    };
-  };
-
-  const findEntry = (s: Student): LogEntry | undefined => {
-    const cloud = logs.find(l =>
-      l.date?.startsWith(month) &&
-      matchesInClass(l, s, current?.label)
-    );
-    return cloud || dmcFallbackEntry(s, current?.label);
-  };
-
-  const findEntryForMonth = (s: Student, targetMonth: string, classLabel?: string): LogEntry | undefined => {
-    const cloud = logs.find(l =>
-      l.date?.startsWith(targetMonth) &&
-      matchesInClass(l, s, classLabel)
-    );
-    return cloud || dmcFallbackEntry(s, classLabel);
+    return { weight: w, height: h, bmi };
   };
 
   const updateMetric = async (s: Student, patch: { weight?: number; height?: number }) => {
@@ -105,10 +102,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       return;
     }
     if (!current) return;
-    const existing = findEntry(s);
-    const id = existing?.id || `bm_${classId}_${month}_${s.id}`;
-    const weight = patch.weight !== undefined ? patch.weight : existing?.weight;
-    const height = patch.height !== undefined ? patch.height : existing?.height;
+    const existing = findCloudEntry(s);
+    const id = monthDocId(s);
+    const weight = 'weight' in patch ? patch.weight : existing?.weight;
+    const height = 'height' in patch ? patch.height : existing?.height;
     const bmi = (weight && height && height > 0) ? Math.round((weight / Math.pow(height / 100, 2)) * 10) / 10 : undefined;
     const docData: any = {
       id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
@@ -121,8 +118,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     try {
       // Remove undefined values
       if (weight == null && height == null) {
-        // delete the entry
-        if (existing) await deleteDoc(doc(db, 'log_body_metrics', existing.id));
+        // delete only a real month-scoped cloud entry (never dmc_*)
+        if (existing && !existing.id.startsWith('dmc_')) {
+          await deleteDoc(doc(db, 'log_body_metrics', existing.id));
+        }
       } else {
         await setDoc(doc(db, 'log_body_metrics', id), docData);
         setSavedAt(new Date());
@@ -151,8 +150,8 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const sIdx = startIdx + r;
       if (sIdx >= students.length) break;
       const s = students[sIdx];
-      const existing = findEntry(s);
-      const id = existing?.id || `bm_${classId}_${month}_${s.id}`;
+      const existing = findCloudEntry(s);
+      const id = monthDocId(s);
 
       let weight = existing?.weight;
       let height = existing?.height;
@@ -184,7 +183,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       if (bmi !== undefined) docData.bmi = bmi;
 
       if (weight == null && height == null) {
-        if (existing) batch.delete(doc(db, 'log_body_metrics', existing.id));
+        if (existing && !existing.id.startsWith('dmc_')) batch.delete(doc(db, 'log_body_metrics', existing.id));
       } else {
         batch.set(doc(db, 'log_body_metrics', id), docData);
       }
@@ -213,8 +212,8 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     for (const rec of records) {
       const s = students.find(st => st.id === rec.studentId);
       if (!s) continue;
-      const existing = findEntry(s);
-      const id = existing?.id || `bm_${classId}_${month}_${s.id}`;
+      const existing = findCloudEntry(s);
+      const id = monthDocId(s);
 
       let weight = rec.values.weight !== undefined ? (rec.values.weight ?? undefined) : existing?.weight;
       let height = rec.values.height !== undefined ? (rec.values.height ?? undefined) : existing?.height;
@@ -230,7 +229,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       if (bmi !== undefined) docData.bmi = bmi;
 
       if (weight == null && height == null) {
-        if (existing) batch.delete(doc(db, 'log_body_metrics', existing.id));
+        if (existing && !existing.id.startsWith('dmc_')) batch.delete(doc(db, 'log_body_metrics', existing.id));
       } else {
         batch.set(doc(db, 'log_body_metrics', id), docData);
       }
@@ -248,7 +247,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
   const pasteStudentRows = useMemo(() => {
     return students.map(s => {
-      const e = findEntry(s);
+      const e = findCloudEntry(s);
       return {
         id: s.id,
         code: s.code,
@@ -261,7 +260,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     });
   }, [students, logs, month, current]);
 
-  const filledCount = students.filter(s => findEntry(s)).length;
+  const filledCount = students.filter(s => !!findCloudEntry(s)).length;
   const [yr, mn] = month.split('-').map(Number);
 
   const exportCsv = () => {
@@ -275,7 +274,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     const sections = targetClasses.map(classItem => {
       const rows = csvPeriod === 'month'
         ? classItem.students.map((s, i) => {
-        const e = findEntryForMonth(s, month, classItem.label);
+        const e = findCloudEntryForMonth(s, month, classItem.label);
         return [
           String(i + 1),
           s.code || '',
@@ -295,9 +294,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         let filled = 0;
         Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(m => {
           const targetMonth = `${year}-${String(m).padStart(2, '0')}`;
-          const e = findEntryForMonth(s, targetMonth, classItem.label);
-          if (e?.weight || e?.height || e?.bmi) filled++;
-          row.push(e ? `${e.weight ?? '-'}/${e.height ?? '-'}/${e.bmi ?? '-'}` : '-');
+          const e = findCloudEntryForMonth(s, targetMonth, classItem.label);
+          const hasData = e !== undefined && (e.weight !== undefined || e.height !== undefined || e.bmi !== undefined);
+          if (hasData) filled++;
+          row.push(hasData ? `${e.weight ?? '-'}/${e.height ?? '-'}/${e.bmi ?? '-'}` : '');
         });
         row.push(String(filled));
         return row;
@@ -343,7 +343,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.84rem', fontWeight: 800, color: '#9D174D' }}>
-            <Sparkles size={16} /> ⚡ ระบบดึงข้อมูลน้ำหนัก-ส่วนสูงตั้งต้นจากทะเบียน DMC 1/2569 ให้อัตโนมัติ (แก้ไขหรือวางจาก Excel ทับได้ทันที)
+            <Sparkles size={16} /> ⚡ ค่าตั้งต้นจากทะเบียน DMC 1/2569 แสดงเป็นตัวเลขจางเพื่อช่วยเทียบ (กรอกหรือวางจาก Excel เพื่อบันทึกของเดือนนี้)
           </div>
           <Link
             to="/print-body-metrics"
@@ -454,7 +454,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                   <tr style={{ background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white' }}>
                     <th style={th}>#</th>
                     <th style={th}>รหัส</th>
-                    <th style={{ ...th, textAlign: 'left', minWidth: 200 }}>ชื่อ-สกุล</th>
+                    <th style={{ ...th, textAlign: 'left', minWidth: 200, position: 'sticky', left: 0, background: '#0F172A', zIndex: 3, boxShadow: '2px 0 4px rgba(0,0,0,0.12)' }}>ชื่อ-สกุล</th>
                     <th style={th}>น้ำหนัก (กก.)</th>
                     <th style={th}>ส่วนสูง (ซม.)</th>
                     <th style={th}>BMI</th>
@@ -463,44 +463,59 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                 </thead>
                 <tbody>
                   {students.map((s, i) => {
-                    const e = findEntry(s);
-                    const bmi = e?.bmi;
+                    const cloud = findCloudEntry(s);
+                    const hint = cloud ? undefined : dmcFallbackHint(s);
+                    const bmi = cloud?.bmi;
+                    const hintBmi = !cloud ? hint?.bmi : undefined;
+                    const rowBg = i % 2 ? '#FFFFFF' : '#FFFBF5';
                     return (
-                      <tr key={s.id} style={{ borderBottom: '1px solid #FFF7ED', background: i % 2 ? 'white' : '#FFFBF5' }}>
+                      <tr key={s.id} style={{ borderBottom: '1px solid #FFF7ED', background: rowBg }}>
                         <td style={td}>{i + 1}</td>
                         <td style={{ ...td, fontSize: '0.78rem' }}>{s.code}</td>
-                        <td style={{ ...td, textAlign: 'left', fontWeight: 700 }}>{s.emoji} {s.name}</td>
+                        <td style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: rowBg, zIndex: 1, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{s.emoji} {s.name}</td>
                         <td style={td}>
                           <input type="number" min={0} max={200} step="0.1"
-                            key={`w_${s.id}_${e?.weight ?? ''}`}
-                            defaultValue={e?.weight ?? ''}
+                            key={`w_${classId}_${month}_${s.id}_${cloud?.weight ?? ''}`}
+                            defaultValue={cloud?.weight ?? ''}
+                            placeholder={hint?.weight !== undefined ? String(hint.weight) : ''}
                             disabled={!healthConsentOk}
                             onPaste={ev => handleDirectPaste(ev, i, 'weight')}
                             onBlur={ev => {
-                              const v = ev.target.value;
-                              updateMetric(s, { weight: v === '' ? undefined : Number(v) });
+                              const raw = ev.target.value.trim();
+                              const nextVal = raw === '' ? undefined : Number(raw);
+                              if (nextVal !== undefined && !Number.isFinite(nextVal)) return;
+                              if (nextVal === cloud?.weight) return;
+                              updateMetric(s, { weight: nextVal });
                             }}
-                            title="สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้"
+                            title={hint?.weight !== undefined ? `DMC 1/2569: ${hint.weight} กก. (แสดงเป็นค่าอ้างอิง · กด Ctrl+V วางจาก Excel ได้)` : 'สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้'}
                             style={{ ...inpNum, opacity: healthConsentOk ? 1 : 0.55 }} />
                         </td>
                         <td style={td}>
                           <input type="number" min={0} max={250} step="0.1"
-                            key={`h_${s.id}_${e?.height ?? ''}`}
-                            defaultValue={e?.height ?? ''}
+                            key={`h_${classId}_${month}_${s.id}_${cloud?.height ?? ''}`}
+                            defaultValue={cloud?.height ?? ''}
+                            placeholder={hint?.height !== undefined ? String(hint.height) : ''}
                             disabled={!healthConsentOk}
                             onPaste={ev => handleDirectPaste(ev, i, 'height')}
                             onBlur={ev => {
-                              const v = ev.target.value;
-                              updateMetric(s, { height: v === '' ? undefined : Number(v) });
+                              const raw = ev.target.value.trim();
+                              const nextVal = raw === '' ? undefined : Number(raw);
+                              if (nextVal !== undefined && !Number.isFinite(nextVal)) return;
+                              if (nextVal === cloud?.height) return;
+                              updateMetric(s, { height: nextVal });
                             }}
-                            title="สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้"
+                            title={hint?.height !== undefined ? `DMC 1/2569: ${hint.height} ซม. (แสดงเป็นค่าอ้างอิง · กด Ctrl+V วางจาก Excel ได้)` : 'สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้'}
                             style={{ ...inpNum, opacity: healthConsentOk ? 1 : 0.55 }} />
                         </td>
                         <td style={{ ...td, fontWeight: 800, color: bmi ? bmiColor(bmi) : '#94A3B8' }}>
-                          {bmi || '-'}
+                          {bmi ? bmi : hintBmi ? <span title="ค่าอ้างอิงจาก DMC 1/2569 (ยังไม่ได้บันทึกเดือนนี้)" style={{ fontWeight: 600, opacity: 0.7 }}>{hintBmi} <small>(DMC)</small></span> : '-'}
                         </td>
                         <td style={td}>
-                          {bmi && <span style={{ background: bmiColor(bmi) + '22', color: bmiColor(bmi), padding: '2px 8px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 700 }}>{bmiInterpretation(bmi)}</span>}
+                          {bmi ? (
+                            <span style={{ background: bmiColor(bmi) + '22', color: bmiColor(bmi), padding: '2px 8px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 700 }}>{bmiInterpretation(bmi)}</span>
+                          ) : hintBmi ? (
+                            <span style={{ background: '#F1F5F9', color: '#64748B', padding: '2px 8px', borderRadius: 999, fontSize: '0.7rem', fontWeight: 600 }}>{bmiInterpretation(hintBmi)} (DMC)</span>
+                          ) : null}
                         </td>
                       </tr>
                     );

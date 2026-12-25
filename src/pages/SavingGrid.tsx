@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { collection, doc, onSnapshot, setDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -9,7 +9,8 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import QuickDate from '../components/QuickDate';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { todayIso } from '../utils/dates';
 import { toast } from '../components/GlobalToast';
 import ExcelPasteModal from '../components/ExcelPasteModal';
 import { parseClipboardTable, cleanNumeric, isTabularPaste } from '../utils/excelPaste';
@@ -18,7 +19,6 @@ import { depositAmount, isWithdrawal, signedAmount, withdrawalAmount } from '../
 import type { Role } from '../utils/teacherAuth';
 
 const COLOR = '#10B981';
-const DIRECTOR_NAME = 'นายปรัชญา ปรางค์ชัยภูมิ';
 
 interface Student { id: string; code?: string; name: string; emoji?: string; }
 interface LogEntry { id: string; classLabel?: string; studentName?: string; studentId?: string; studentCode?: string; amount?: number; date?: string; type?: 'deposit' | 'withdraw'; createdAt?: number; }
@@ -37,19 +37,39 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const availableClasses = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
   const [classId, setClassId] = useState('');
-  const [date, setDate] = useState(todayStr());
+  const [date, setDate] = useState(todayIso());
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [showPasteModal, setShowPasteModal] = useState(false);
+  const busyRef = useRef<Set<string>>(new Set());
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+
+  const setStudentBusy = (sid: string, busy: boolean) => {
+    if (busy) busyRef.current.add(sid);
+    else busyRef.current.delete(sid);
+    setBusyIds(prev => {
+      if (busy) return { ...prev, [sid]: true };
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  };
 
   useEffect(() => {
-    return onSnapshot(collection(db, 'log_saving'), snap => {
-      const arr: LogEntry[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setLogs(arr);
-    });
+    return onSnapshot(
+      collection(db, 'log_saving'),
+      snap => {
+        const arr: LogEntry[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        setLogs(arr);
+      },
+      err => {
+        console.error('[SavingGrid] onSnapshot error:', err);
+        toast.error('โหลดข้อมูลออมเงินไม่สำเร็จ: ' + (err?.message || err));
+      }
+    );
   }, []);
 
   useEffect(() => {
@@ -117,22 +137,33 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
   const updateAmount = async (s: Student, amount: number | undefined) => {
     if (!current) return;
-    const existing = findEntry(s);
-    const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
-    if (!amount || amount <= 0) {
-      if (existing) {
-        try { await deleteDoc(doc(db, 'log_saving', existing.id)); } catch (e: any) { alert('❌ ' + (e?.message || e)); }
-      }
+    if (busyRef.current.has(s.id)) return;
+    if (amount !== undefined && (!Number.isFinite(amount) || Number.isNaN(amount) || amount < 0)) {
+      toast.warn('จำนวนเงินต้องมากกว่า 0');
       return;
     }
+    const existing = findEntry(s);
+    const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
+    setStudentBusy(s.id, true);
     try {
+      if (amount === undefined || amount === 0) {
+        if (existing) {
+          await deleteDoc(doc(db, 'log_saving', existing.id));
+          setSavedAt(new Date());
+        }
+        return;
+      }
       await setDoc(doc(db, 'log_saving', id), {
         id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
         studentName: s.name, amount, date, teacherName: userName,
         createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
       });
       setSavedAt(new Date());
-    } catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    } catch (e: any) {
+      alert('❌ ' + (e?.message || e));
+    } finally {
+      setStudentBusy(s.id, false);
+    }
   };
 
   // Bulk fill all students in current class for today
@@ -176,6 +207,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
     const batch = writeBatch(db);
     let updatedCount = 0;
+    let rejectedCount = 0;
 
     for (let r = 0; r < rows.length; r++) {
       const sIdx = startIdx + r;
@@ -184,26 +216,35 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const existing = findEntry(s);
       const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
 
-      const amount = cleanNumeric(rows[r][0]);
+      const rawCell = String(rows[r][0] ?? '').trim();
+      const amount = cleanNumeric(rawCell);
 
-      if (!amount || amount === 0) {
-        if (existing) {
-          batch.delete(doc(db, 'log_saving', existing.id));
-        }
-      } else {
-        batch.set(doc(db, 'log_saving', id), {
-          id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
-          studentName: s.name, amount, date, teacherName: userName,
-          createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
-        });
+      if (amount === null || !Number.isFinite(amount) || Number.isNaN(amount) || amount <= 0) {
+        if (rawCell !== '') rejectedCount++;
+        continue;
       }
+
+      batch.set(doc(db, 'log_saving', id), {
+        id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
+        studentName: s.name, amount, date, teacherName: userName,
+        createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
+      });
       updatedCount++;
+    }
+
+    if (updatedCount === 0) {
+      toast.warn('ไม่พบยอดเงินที่ถูกต้อง (จำนวนเงินต้องมากกว่า 0)');
+      return;
     }
 
     try {
       await batch.commit();
       setSavedAt(new Date());
-      toast.success(`วางข้อมูลเงินออมจาก Excel สำเร็จ ${updatedCount} คน`);
+      if (rejectedCount > 0) {
+        toast.warn(`วางข้อมูลเงินออมสำเร็จ ${updatedCount} คน (ข้าม ${rejectedCount} รายการที่ยอด ≤ 0 หรือไม่ใช่ตัวเลข)`);
+      } else {
+        toast.success(`วางข้อมูลเงินออมจาก Excel สำเร็จ ${updatedCount} คน`);
+      }
     } catch (err: any) {
       toast.error('วางข้อมูลไม่สำเร็จ: ' + (err?.message || err));
     }
@@ -213,6 +254,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     if (!current) return;
     const batch = writeBatch(db);
     let count = 0;
+    let rejectedCount = 0;
 
     for (const rec of records) {
       const s = students.find(st => st.id === rec.studentId);
@@ -221,24 +263,32 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
       const amount = rec.values.amount;
 
-      if (!amount || amount === 0) {
-        if (existing) {
-          batch.delete(doc(db, 'log_saving', existing.id));
-        }
-      } else {
-        batch.set(doc(db, 'log_saving', id), {
-          id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
-          studentName: s.name, amount, date, teacherName: userName,
-          createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
-        });
+      if (amount === null || amount === undefined || !Number.isFinite(amount) || Number.isNaN(amount) || amount <= 0) {
+        rejectedCount++;
+        continue;
       }
+
+      batch.set(doc(db, 'log_saving', id), {
+        id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
+        studentName: s.name, amount, date, teacherName: userName,
+        createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
+      });
       count++;
+    }
+
+    if (count === 0) {
+      toast.warn('ไม่พบยอดเงินที่ถูกต้อง (จำนวนเงินต้องมากกว่า 0)');
+      return;
     }
 
     try {
       await batch.commit();
       setSavedAt(new Date());
-      toast.success(`บันทึกยอดเงินออม ${count} คน เรียบร้อย`);
+      if (rejectedCount > 0) {
+        toast.warn(`บันทึกยอดเงินออม ${count} คน (ข้าม ${rejectedCount} รายการที่ยอด ≤ 0 หรือไม่ใช่ตัวเลข)`);
+      } else {
+        toast.success(`บันทึกยอดเงินออม ${count} คน เรียบร้อย`);
+      }
     } catch (err: any) {
       toast.error('บันทึกไม่สำเร็จ: ' + (err?.message || err));
     }
@@ -442,7 +492,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                   <tr style={{ background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white' }}>
                     <th style={th}>เลขที่</th>
                     <th style={th}>รหัส</th>
-                    <th style={{ ...th, textAlign: 'left', minWidth: 200 }}>ชื่อ-สกุล</th>
+                    <th style={{ ...th, textAlign: 'left', minWidth: 200, position: 'sticky', left: 0, background: '#0F172A', zIndex: 3, boxShadow: '2px 0 4px rgba(0,0,0,0.12)' }}>ชื่อ-สกุล</th>
                     <th style={th}>💰 ออมวันนี้ (฿)</th>
                     <th style={th}>⚡ กดเพิ่มด่วน (1 คลิก)</th>
                     <th style={th}>📅 ฝากเดือนนี้ (฿)</th>
@@ -456,11 +506,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                     const curAmt = e?.amount || 0;
                     const mBal = monthBalanceOf(s);
                     const bal = balanceOf(s);
+                    const isBusy = !!busyIds[s.id];
+                    const rowBg = i % 2 ? '#FFFFFF' : '#F8FAFC';
                     return (
-                      <tr key={s.id} style={{ borderBottom: '1px solid #F1F5F9', background: i % 2 ? 'white' : '#F8FAFC' }}>
+                      <tr key={s.id} style={{ borderBottom: '1px solid #F1F5F9', background: rowBg }}>
                         <td style={td}>{i + 1}</td>
                         <td style={{ ...td, fontSize: '0.78rem', color: '#64748B', fontWeight: 700 }}>{s.code}</td>
-                        <td style={{ ...td, textAlign: 'left', fontWeight: 700 }}>{s.emoji} {s.name}</td>
+                        <td style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: rowBg, zIndex: 1, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{s.emoji} {s.name}</td>
                         <td style={td}>
                           <input
                             type="number"
@@ -468,11 +520,22 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                             step={1}
                             key={`amt_${s.id}_${e?.amount ?? ''}`}
                             defaultValue={e?.amount ?? ''}
+                            disabled={isBusy}
                             onPaste={ev => handleDirectPaste(ev, i)}
-                            onBlur={ev => updateAmount(s, ev.target.value === '' ? undefined : Number(ev.target.value))}
+                            onBlur={ev => {
+                              const raw = ev.target.value.trim();
+                              const nextVal = raw === '' ? undefined : Number(raw);
+                              if (nextVal !== undefined && (!Number.isFinite(nextVal) || Number.isNaN(nextVal) || nextVal < 0)) {
+                                toast.warn('จำนวนเงินต้องมากกว่า 0');
+                                ev.target.value = e?.amount !== undefined ? String(e.amount) : '';
+                                return;
+                              }
+                              if (nextVal === (e?.amount ?? undefined)) return;
+                              updateAmount(s, nextVal);
+                            }}
                             placeholder="0"
                             title="สามารถกด Ctrl+V เพื่อวางยอดเงินจาก Excel ได้"
-                            style={{ ...inpNum, width: 90, fontWeight: 800, color: e?.amount ? COLOR : '#94A3B8', borderColor: e?.amount ? '#10B981' : '#CBD5E1' }}
+                            style={{ ...inpNum, width: 90, fontWeight: 800, color: e?.amount ? COLOR : '#94A3B8', borderColor: e?.amount ? '#10B981' : '#CBD5E1', opacity: isBusy ? 0.6 : 1 }}
                           />
                         </td>
                         <td style={td}>
@@ -481,10 +544,12 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                               <button
                                 key={add}
                                 type="button"
+                                disabled={isBusy}
                                 onClick={() => updateAmount(s, curAmt + add)}
                                 style={{
                                   padding: '3px 8px', borderRadius: 6, border: '1px solid #A7F3D0',
-                                  background: '#ECFDF5', color: '#047857', fontWeight: 800, fontSize: '0.74rem', cursor: 'pointer',
+                                  background: '#ECFDF5', color: '#047857', fontWeight: 800, fontSize: '0.74rem',
+                                  cursor: isBusy ? 'wait' : 'pointer', opacity: isBusy ? 0.5 : 1,
                                 }}
                               >
                                 +{add}
@@ -493,10 +558,12 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                             {curAmt > 0 && (
                               <button
                                 type="button"
+                                disabled={isBusy}
                                 onClick={() => updateAmount(s, undefined)}
                                 style={{
                                   padding: '3px 7px', borderRadius: 6, border: '1px solid #FECACA',
-                                  background: '#FEF2F2', color: '#DC2626', fontWeight: 700, fontSize: '0.72rem', cursor: 'pointer',
+                                  background: '#FEF2F2', color: '#DC2626', fontWeight: 700, fontSize: '0.72rem',
+                                  cursor: isBusy ? 'wait' : 'pointer', opacity: isBusy ? 0.5 : 1,
                                 }}
                               >
                                 ล้าง
@@ -554,7 +621,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           themeColor={COLOR}
           students={pasteStudentRows}
           columns={[
-            { key: 'amount', label: 'ยอดออมวันนี้', unit: '฿', placeholder: '0' },
+            { key: 'amount', label: 'ยอดออมวันนี้', unit: '฿', min: 1, placeholder: '0' },
           ]}
           onApply={handleModalApply}
         />
@@ -645,8 +712,6 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     </div>
   );
 }
-
-const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
 function Stat({ label, value, color, sub }: { label: string; value: string; color: string; sub?: string }) {
   return <div style={{ background: 'white', padding: 12, borderRadius: 10, textAlign: 'center', borderTop: `3px solid ${color}` }}>

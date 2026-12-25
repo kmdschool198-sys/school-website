@@ -5,6 +5,12 @@ export interface RosterStudent {
   code?: string;
   name: string;
   emoji?: string;
+  status?: 'active' | 'transferred';
+  exitDate?: string;
+}
+
+export function isActiveRosterStudent(student: RosterStudent): boolean {
+  return student.status !== 'transferred';
 }
 
 export interface RosterClass {
@@ -55,7 +61,7 @@ export function mergeSavedRoster<T extends RosterClass>(builtIn: T[], saved: Ros
 export function buildRosterIndex(classes: RosterClass[]) {
   const index = new Map<string, RosterStudentLocation>();
   classes.forEach(rosterClass => {
-    rosterClass.students.forEach(student => {
+    rosterClass.students.filter(isActiveRosterStudent).forEach(student => {
       index.set(student.id, {
         student,
         classId: rosterClass.classId,
@@ -123,8 +129,9 @@ export function buildStudentCountRows(
 ) {
   return classes.map(rosterClass => {
     const existing = existingRows.find(row => normalize(row.class) === normalize(rosterClass.label));
-    const male = rosterClass.students.filter(student => studentGender(student) === 'male').length;
-    const female = rosterClass.students.filter(student => studentGender(student) === 'female').length;
+    const active = rosterClass.students.filter(isActiveRosterStudent);
+    const male = active.filter(student => studentGender(student) === 'male').length;
+    const female = active.filter(student => studentGender(student) === 'female').length;
     return {
       ...(existing || {}),
       class: rosterClass.label,
@@ -171,7 +178,7 @@ export function syncDraftResultRows(
   rows: ResultRow[],
   students: RosterStudent[],
 ) {
-  return students.map(student => {
+  return students.filter(isActiveRosterStudent).map(student => {
     const code = student.code || student.id;
     const existing = rows.find(row => row.studentId === student.id)
       || rows.find(row => normalize(row.code) === normalize(code))
@@ -189,7 +196,7 @@ export function findExistingStudent(
 ) {
   const normalizedCode = normalize(code);
   const normalizedName = normalize(name);
-  const allStudents = classes.flatMap(rosterClass => rosterClass.students);
+  const allStudents = classes.flatMap(rosterClass => rosterClass.students.filter(isActiveRosterStudent));
   return (normalizedCode
     ? allStudents.find(student => normalize(student.code) === normalizedCode)
     : undefined)

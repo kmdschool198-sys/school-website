@@ -92,7 +92,7 @@ export function buildSeedRosters(details: StudentDetailsMap = {}): UnifiedClassR
 }
 
 export function mergeWithFirestoreClasses(
-  cloudClasses?: Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string }> }>,
+  cloudClasses?: Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string; status?: string; exitDate?: string }> }>,
   details: StudentDetailsMap = {}
 ): UnifiedClassRoster[] {
   const seed = buildSeedRosters(details);
@@ -106,7 +106,8 @@ export function mergeWithFirestoreClasses(
       return base;
     }
 
-    const mergedStudents: UnifiedStudent[] = cloud.students.map((st, idx) => {
+    const activeCloudStudents = cloud.students.filter(st => st.status !== 'transferred');
+    const mergedStudents: UnifiedStudent[] = activeCloudStudents.map((st, idx) => {
       const dmc = findDmcStudent(st.code || st.id, st.name);
       const gender = inferGender(st.name, st.emoji, dmc);
       return {
@@ -137,7 +138,7 @@ export function mergeWithFirestoreClasses(
 }
 
 export function useSchoolRoster() {
-  const [cloudClasses, setCloudClasses] = useState<Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string }> }>>([]);
+  const [cloudClasses, setCloudClasses] = useState<Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string; status?: string; exitDate?: string }> }>>([]);
   const [loaded, setLoaded] = useState(false);
   const signedIn = useSignedIn();
 
@@ -151,7 +152,7 @@ export function useSchoolRoster() {
       doc(db, 'config', 'attendance_classes'),
       snap => {
         if (snap.exists()) {
-          const d = snap.data() as { classes?: Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string }> }> };
+          const d = snap.data() as { classes?: Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string; status?: string; exitDate?: string }> }> };
           if (Array.isArray(d.classes)) {
             setCloudClasses(d.classes);
           }

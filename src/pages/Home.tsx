@@ -27,10 +27,23 @@ const THAI_HEADING_LH = 1.35;
 
 const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 
-/** "2026-10-31" -> "31 ต.ค. 2569"; anything unparseable is shown as it was entered */
-function thaiDateShort(value: string): string {
-  const d = new Date(value);
-  if (!value || Number.isNaN(d.getTime())) return value;
+/** Parse YYYY-MM-DD in local time; returns null for empty or invalid values */
+function parseLocalDate(value: unknown): Date | null {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return dt;
+}
+
+/** "2026-10-31" -> "31 ต.ค. 2569"; returns '' for empty or malformed dates */
+function thaiDateShort(value?: string): string {
+  const d = parseLocalDate(value);
+  if (!d) return '';
   return `${d.getDate()} ${THAI_MONTHS_SHORT[d.getMonth()]} ${d.getFullYear() + 543}`;
 }
 
@@ -117,7 +130,12 @@ function Home() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const allItems: HomePost[] = [];
       snapshot.forEach(d => allItems.push({ id: d.id, ...(d.data() as any) }));
-      allItems.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      allItems.sort((a, b) => {
+        const ta = parseLocalDate(a.date)?.getTime() ?? -Infinity;
+        const tb = parseLocalDate(b.date)?.getTime() ?? -Infinity;
+        if (ta === tb) return 0;
+        return tb - ta;
+      });
 
       const fetchedPosts: HomePost[] = [];
       const fetchedSlides: string[] = [];
@@ -192,7 +210,7 @@ function Home() {
   // วันพระมีทุกสัปดาห์ ถ้าใส่ไว้ด้วยจะดันกิจกรรมจริงของโรงเรียนตกจากรายการ
   const upcoming = useMemo(() =>
     activities
-      .filter(a => a.date >= todayStr && a.color !== COLOR_BUDDHIST)
+      .filter(a => parseLocalDate(a.date) !== null && a.date >= todayStr && a.color !== COLOR_BUDDHIST)
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(0, 5),
     [activities, todayStr]
@@ -378,13 +396,13 @@ function Home() {
                   </div>
                 )}
                 {upcoming.map(a => {
-                  const d = new Date(a.date);
+                  const d = parseLocalDate(a.date);
                   const dotColor = a.isHoliday ? '#DC2626' : (a.color || ACCENT);
                   return (
                     <Link key={a.id} to="/calendar" className="event-row" style={{ display: 'flex', gap: 14, padding: '12px 14px', background: '#F8FAFC', borderRadius: '16px', textDecoration: 'none', color: 'inherit', border: '1px solid #F1F5F9' }}>
                       <div style={{ width: 54, textAlign: 'center', flexShrink: 0, background: 'white', borderRadius: 12, padding: '6px 0', border: '1px solid #E2E8F0' }}>
-                        <div style={{ fontSize: '1.4rem', fontWeight: 900, color: ACCENT, lineHeight: 1.1 }}>{d.getDate()}</div>
-                        <div style={{ fontSize: '0.75rem', fontWeight: 700, color: MUTED }}>{THAI_MONTHS_SHORT[d.getMonth()]}</div>
+                        <div style={{ fontSize: '1.4rem', fontWeight: 900, color: ACCENT, lineHeight: 1.1 }}>{d ? d.getDate() : '-'}</div>
+                        <div style={{ fontSize: '0.75rem', fontWeight: 700, color: MUTED }}>{d ? THAI_MONTHS_SHORT[d.getMonth()] : ''}</div>
                       </div>
                       <div style={{ flex: 1, minWidth: 0, alignSelf: 'center' }}>
                         <div style={{ fontWeight: 800, color: '#0F172A', fontSize: '0.95rem', lineHeight: 1.45, display: 'flex', gap: 8, alignItems: 'baseline' }}>

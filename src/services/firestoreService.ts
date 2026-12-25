@@ -82,7 +82,12 @@ export async function getCachedRoster(forceRefresh = false): Promise<UnifiedClas
     if (snap.exists()) {
       const data = snap.data();
       if (Array.isArray(data.classes)) {
-        cachedRosters = data.classes as UnifiedClassRoster[];
+        cachedRosters = (data.classes as UnifiedClassRoster[]).map(c => ({
+          ...c,
+          students: Array.isArray(c.students)
+            ? c.students.filter((s: any) => s.status !== 'transferred')
+            : [],
+        }));
         lastRosterFetch = now;
         return cachedRosters;
       }

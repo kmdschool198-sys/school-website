@@ -1,7 +1,7 @@
 // ตารางเวรนักการภารโรง + รายงานการปฏิบัติงานประจำเดือน
 // Roster lives in config/janitor_roster; daily work records come from janitor_tasks
 // (written by /janitor-tasks). Both printouts use the shared official layout.
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { collection, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -47,6 +47,8 @@ function JanitorDuty({ userName }: { userName: string }) {
   const staffList = useMemo(() => people.map(p => p.name), [people]);
   const [roster, setRoster] = useState<JanitorRoster>(EMPTY_ROSTER);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
   const [records, setRecords] = useState<JanitorDailyRecord[]>([]);
   const [reportStaff, setReportStaff] = useState('');
@@ -58,10 +60,20 @@ function JanitorDuty({ userName }: { userName: string }) {
 
   useEffect(() => {
     return onSnapshot(doc(db, 'config', 'janitor_roster'), snap => {
-      if (dirty) return; // keep unsaved edits on screen
+      if (dirtyRef.current) return; // keep unsaved edits on screen
       const data = snap.exists() ? (snap.data() as Partial<JanitorRoster>) : {};
       setRoster({ weekly: data.weekly || {}, overrides: data.overrides || {}, updatedAt: data.updatedAt, updatedBy: data.updatedBy });
     });
+  }, []);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [dirty]);
 
   useEffect(() => {
@@ -72,15 +84,18 @@ function JanitorDuty({ userName }: { userName: string }) {
     });
   }, []);
 
-  const edit = (next: JanitorRoster) => { setRoster(next); setDirty(true); };
+  const edit = (next: JanitorRoster) => { dirtyRef.current = true; setRoster(next); setDirty(true); };
 
   const saveRoster = async () => {
     setSaving(true);
     try {
+      const updatedAt = Date.now();
       await setDoc(doc(db, 'config', 'janitor_roster'), {
-        weekly: roster.weekly, overrides: roster.overrides, updatedAt: Date.now(), updatedBy: userName,
+        weekly: roster.weekly, overrides: roster.overrides, updatedAt, updatedBy: userName,
       });
+      dirtyRef.current = false;
       setDirty(false);
+      setRoster(prev => ({ ...prev, updatedAt, updatedBy: userName }));
     } catch (e) {
       alert('บันทึกตารางเวรไม่สำเร็จ: ' + (e instanceof Error ? e.message : String(e)));
     } finally {

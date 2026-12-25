@@ -7,11 +7,12 @@ import { db } from '../firebase';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
-import { OfficialDocument, OfficialHeader } from '../components/print/Official';
-import { officialTd, officialTdLeft, officialTh } from '../components/print/officialStyles';
+import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTd, officialTdLeft, officialTh } from '../components/print/officialStyles';
 import { OFFICIAL_PERSONNEL, normalizePersonName } from '../data/personnelRoster';
 import { usePersonnel, type PersonnelRef } from '../utils/usePersonnel';
 import { STAFF_USERS_COLLECTION, canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
+import { todayIso } from '../utils/dates';
 import {
   SUPERVISION_ASPECTS, SUPERVISION_COLLECTION, SUPERVISION_LEVELS, SUPERVISION_ROUNDS,
   aspectForRound, cleanPhotoLinks, formatPercent, getAspect, normalizeEmail, scoreSupervision,
@@ -28,11 +29,30 @@ const thaiDate = (iso: string) => {
   if (!m) return '-';
   return `${Number(m[3])} ${THAI_MONTHS[Number(m[2]) - 1]} ${Number(m[1]) + 543}`;
 };
-const todayIso = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
 const levelColor = (percent: number) => supervisionLevel(percent).color;
+
+/** ตัดคำนำหน้า (นาย/นาง/นางสาว/ครู/น.ส./ดร./ว่าที่ร้อยตรี) และย่อช่องว่าง เพื่อจับคู่ชื่อครูแม้ยังไม่มี Gmail */
+function normalizeSupervisionName(raw?: string): string {
+  let s = (raw || '').trim().replace(/\s+/g, ' ');
+  const prefix = /^(?:ว่าที่\s*(?:ร\.?ต\.?|ร้อยตรี)\s*(?:หญิง)?|นางสาว|น\.ส\.|นาง|นาย|ดร\.|ครู)\s*/;
+  while (prefix.test(s)) s = s.replace(prefix, '').trim();
+  return s.replace(/\s+/g, ' ');
+}
+
+function sameNormalizedName(a?: string, b?: string): boolean {
+  const na = normalizeSupervisionName(a);
+  const nb = normalizeSupervisionName(b);
+  if (!na || !nb) return false;
+  return na === nb || na.replace(/\s+/g, '') === nb.replace(/\s+/g, '');
+}
+
+/** จับคู่ผลนิเทศกับครู: อีเมลตรงกัน หรือชื่อหลังตัดคำนำหน้าตรงกัน (กรณีครูเพิ่งได้ Gmail ทีหลัง) */
+function isRecordForTeacher(r: SupervisionRecord, email: string, name: string): boolean {
+  const normEmail = normalizeEmail(email);
+  const recEmail = normalizeEmail(r.teacherEmail || '');
+  if (normEmail && recEmail && normEmail === recEmail) return true;
+  return sameNormalizedName(r.teacherName, name);
+}
 
 /** ครูผู้รับการนิเทศ: จากทะเบียนบุคลากรจริงใน Firestore (fallback เป็นรายชื่อทางการเมื่อยังไม่มีข้อมูล) */
 interface TeacherOption { key: string; name: string; email: string }
@@ -74,9 +94,7 @@ function isSamePerson(
   const normSelfEmail = normalizeEmail(selfEmail);
   const normTargetEmail = normalizeEmail(target.email || '');
   if (normSelfEmail && normTargetEmail && normSelfEmail === normTargetEmail) return true;
-  const normSelfName = normalizePersonName(selfName);
-  const normTargetName = normalizePersonName(target.name || '');
-  if (normSelfName && normTargetName && normSelfName === normTargetName) return true;
+  if (sameNormalizedName(selfName, target.name)) return true;
   return false;
 }
 
@@ -96,8 +114,16 @@ export default function SupervisionPage() {
   }
   const isAdmin = canManageStaffUsers(auth.role);
   return (
-    <SmartSchoolLayout>
-      <style>{`.sup-print{display:none}@media print{.sup-screen{display:none!important}.sup-print{display:block}}`}</style>
+    <SmartSchoolLayout pageTitle="การนิเทศภายใน">
+      <style>{`
+        .sup-print { display: none; }
+        @media print {
+          @page { size: A4; margin: 15mm 15mm 15mm 20mm; }
+          .sup-screen, .no-print, nav, aside, header, .sup-print button { display: none !important; }
+          .sup-print { display: block !important; }
+          main { padding: 0 !important; max-width: 100% !important; margin: 0 !important; }
+        }
+      `}</style>
       {isAdmin
         ? <AdminView adminName={auth.name} adminEmail={auth.email} />
         : <TeacherView email={auth.email} name={auth.name} />}
@@ -368,23 +394,169 @@ function PrintRecord({ record }: { record: SupervisionRecord }) {
   );
 }
 
+/** สรุปผลการนิเทศรายบุคคล (ใช้เมื่อพิมพ์จากหน้าครูโดยยังไม่ได้เลือกครั้งที่ หรือไม่มีข้อมูล) */
+function PrintTeacherSummary({ name, year, records }: { name: string; year: number; records: SupervisionRecord[] }) {
+  const s = summarizeSupervision(records, year);
+  return (
+    <OfficialDocument>
+      <OfficialHeader
+        title="สรุปผลการนิเทศภายในรายบุคคล"
+        lines={[`ผู้รับการนิเทศ: ${name || '-'} · ปีการศึกษา ${year}`]}
+      />
+      <table>
+        <thead>
+          <tr>
+            <th style={officialTh}>ครั้งที่</th>
+            <th style={officialTh}>ด้านที่นิเทศ</th>
+            <th style={officialTh}>วันที่นิเทศ</th>
+            <th style={officialTh}>คะแนน</th>
+            <th style={officialTh}>ร้อยละ</th>
+            <th style={officialTh}>ระดับคุณภาพ</th>
+          </tr>
+        </thead>
+        <tbody>
+          {s.rounds.map(({ round, aspect, record }) => (
+            <tr key={round}>
+              <td style={officialTd}>{round}</td>
+              <td style={officialTdLeft}>{record ? getAspect(record.aspect)?.title : aspect.title}</td>
+              <td style={officialTd}>{record ? thaiDate(record.date) : '-'}</td>
+              <td style={officialTd}>{record ? `${record.total}/${record.max}` : '-'}</td>
+              <td style={officialTd}>{record ? formatPercent(record.percent) : 'ยังไม่นิเทศ'}</td>
+              <td style={officialTd}>{record ? record.level : '-'}</td>
+            </tr>
+          ))}
+          <tr>
+            <td style={officialTd} colSpan={4}><b>รวม ({s.done}/3 ด้าน)</b></td>
+            <td style={officialTd}><b>{s.done ? formatPercent(s.sumPercent) : '-'}</b></td>
+            <td style={officialTd} />
+          </tr>
+          <tr>
+            <td style={officialTd} colSpan={4}><b>เฉลี่ยร้อยละ</b></td>
+            <td style={officialTd}><b>{s.averagePercent === null ? '-' : formatPercent(s.averagePercent)}</b></td>
+            <td style={officialTd}><b>{s.averagePercent === null ? '-' : supervisionLevel(s.averagePercent).label}</b></td>
+          </tr>
+        </tbody>
+      </table>
+      <SignatureBlock signers={[
+        { role: 'ผู้รับการนิเทศ', name: name || '' },
+        DIRECTOR_SIGNER,
+      ]} />
+    </OfficialDocument>
+  );
+}
+
+/** สรุปภาพรวมผลการนิเทศทั้งโรงเรียน (ใช้เมื่อพิมพ์หน้าภาพรวมผู้ดูแลระบบ เพื่อไม่ให้ Ctrl+P พิมพ์หน้าว่าง) */
+function PrintOverviewSummary({ teachers, records, year, adminName }: {
+  teachers: TeacherOption[];
+  records: SupervisionRecord[];
+  year: number;
+  adminName: string;
+}) {
+  const keyOf = (r: SupervisionRecord) => r.teacherKey || r.teacherEmail;
+  const done = records.length;
+  const avgAll = done ? records.reduce((sum, r) => sum + r.percent, 0) / done : null;
+  return (
+    <OfficialDocument>
+      <OfficialHeader
+        title="แบบสรุปผลการนิเทศภายในรายบุคคล"
+        lines={[
+          `ปีการศึกษา ${year} · บันทึกแล้ว ${done} / ${teachers.length * 3} ครั้ง${avgAll === null ? '' : ` · เฉลี่ยทั้งโรงเรียน ร้อยละ ${formatPercent(avgAll)}`}`,
+        ]}
+      />
+      <table>
+        <thead>
+          <tr>
+            <th style={officialTh}>ที่</th>
+            <th style={officialTh}>ผู้รับการนิเทศ</th>
+            {SUPERVISION_ROUNDS.map(r => (
+              <th key={r} style={officialTh}>ครั้งที่ {r}<br />{aspectForRound(r).title}</th>
+            ))}
+            <th style={officialTh}>เฉลี่ยร้อยละ</th>
+            <th style={officialTh}>ระดับคุณภาพ</th>
+          </tr>
+        </thead>
+        <tbody>
+          {teachers.length === 0 ? (
+            <tr><td style={officialTd} colSpan={7}>ยังไม่มีรายชื่อครูผู้รับการนิเทศ</td></tr>
+          ) : teachers.map((t, idx) => {
+            const s = summarizeSupervision(records.filter(r => keyOf(r) === t.key || isRecordForTeacher(r, t.email, t.name)), year);
+            return (
+              <tr key={t.key}>
+                <td style={officialTd}>{idx + 1}</td>
+                <td style={officialTdLeft}>{t.name}</td>
+                {s.rounds.map(({ round, record }) => (
+                  <td key={round} style={officialTd}>{record ? formatPercent(record.percent) : '-'}</td>
+                ))}
+                <td style={officialTd}>{s.averagePercent === null ? '-' : formatPercent(s.averagePercent)}</td>
+                <td style={officialTd}>{s.averagePercent === null ? '-' : supervisionLevel(s.averagePercent).label}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <SignatureBlock signers={[
+        { role: 'ผู้สรุปรายงาน', name: adminName || '' },
+        DIRECTOR_SIGNER,
+      ]} />
+    </OfficialDocument>
+  );
+}
+
 // ─────────────────────────────── teacher view ───────────────────────────────
 
 function TeacherView({ email, name }: { email: string; name: string }) {
   const [year, setYear] = useState(CURRENT_YEAR);
-  const [records, setRecords] = useState<SupervisionRecord[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  const [emailRecords, setEmailRecords] = useState<SupervisionRecord[]>([]);
+  const [nameRecords, setNameRecords] = useState<SupervisionRecord[]>([]);
+  const [emailLoaded, setEmailLoaded] = useState(false);
+  const [nameLoaded, setNameLoaded] = useState(false);
   const [round, setRound] = useState<SupervisionRound | null>(null);
   const myEmail = normalizeEmail(email);
+  const myNormName = normalizeSupervisionName(name);
 
   useEffect(() => {
-    if (!myEmail) { setLoaded(true); return; }
+    if (!myEmail) {
+      setEmailRecords([]);
+      setEmailLoaded(true);
+      return;
+    }
+    setEmailLoaded(false);
     const q = query(collection(db, SUPERVISION_COLLECTION), where('teacherEmail', '==', myEmail));
     return onSnapshot(q, snap => {
-      setRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id })));
-      setLoaded(true);
-    }, err => { console.error('supervision load failed', err); setLoaded(true); });
+      setEmailRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id })));
+      setEmailLoaded(true);
+    }, err => { console.error('supervision load failed', err); setEmailLoaded(true); });
   }, [myEmail]);
+
+  // Fallback: จับคู่ด้วยชื่อที่ตัดคำนำหน้าแล้ว เพื่อรองรับครูที่ถูกบันทึกผลก่อนมี Gmail
+  // หาก Firestore rules ยังจำกัดให้อ่านเฉพาะเอกสารที่ teacherEmail ตรงกัน จะไม่กระทบผลจากอีเมลข้างต้น
+  useEffect(() => {
+    if (!myNormName) {
+      setNameRecords([]);
+      setNameLoaded(true);
+      return;
+    }
+    setNameLoaded(false);
+    return onSnapshot(collection(db, SUPERVISION_COLLECTION), snap => {
+      const matched = snap.docs
+        .map(d => ({ ...(d.data() as SupervisionRecord), id: d.id }))
+        .filter(r => isRecordForTeacher(r, myEmail, name));
+      setNameRecords(matched);
+      setNameLoaded(true);
+    }, () => {
+      setNameRecords([]);
+      setNameLoaded(true);
+    });
+  }, [myEmail, myNormName, name]);
+
+  const records = useMemo(() => {
+    const byId = new Map<string, SupervisionRecord>();
+    for (const r of emailRecords) byId.set(r.id, r);
+    for (const r of nameRecords) byId.set(r.id, r);
+    return [...byId.values()].filter(r => isRecordForTeacher(r, myEmail, name));
+  }, [emailRecords, nameRecords, myEmail, name]);
+
+  const loaded = emailLoaded && nameLoaded;
 
   const yearRecords = records.filter(r => r.year === year);
   const selected = round ? yearRecords.find(r => r.round === round) : undefined;
@@ -403,12 +575,17 @@ function TeacherView({ email, name }: { email: string; name: string }) {
       <div className="sup-screen">
         {!loaded ? (
           <div style={card}>กำลังโหลด...</div>
-        ) : !myEmail ? (
-          <div style={card}>บัญชีนี้ไม่มีอีเมล จึงจับคู่ผลการนิเทศไม่ได้ กรุณาแจ้งผู้ดูแลระบบ</div>
+        ) : !myEmail && !myNormName ? (
+          <div style={card}>บัญชีนี้ไม่มีอีเมลหรือชื่อผู้ใช้งาน จึงจับคู่ผลการนิเทศไม่ได้ กรุณาแจ้งผู้ดูแลระบบ</div>
         ) : (
           <>
             <div style={card}>
-              <div style={{ fontWeight: 800, fontSize: 17, marginBottom: 12 }}>สรุปผลการนิเทศ ปีการศึกษา {year}</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                <div style={{ fontWeight: 800, fontSize: 17 }}>สรุปผลการนิเทศ ปีการศึกษา {year}</div>
+                {!selected && (
+                  <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์สรุปผลการนิเทศ</button>
+                )}
+              </div>
               <SummaryTable records={yearRecords} year={year} onOpen={setRound} selectedRound={round} />
               {yearsWithData.length > 0 && (
                 <div style={{ marginTop: 12, fontSize: 14, color: '#64748B' }}>
@@ -447,7 +624,11 @@ function TeacherView({ email, name }: { email: string; name: string }) {
           </>
         )}
       </div>
-      {selected && <div className="sup-print"><PrintRecord record={selected} /></div>}
+      <div className="sup-print">
+        {selected
+          ? <PrintRecord record={selected} />
+          : <PrintTeacherSummary name={name} year={year} records={yearRecords} />}
+      </div>
     </div>
   );
 }
@@ -587,7 +768,19 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
         <div style={card}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
             <div style={{ fontWeight: 800, fontSize: 17 }}>ภาพรวมผลการนิเทศรายบุคคล ปีการศึกษา {year}</div>
-            <button onClick={() => { setDraft(emptyDraft(1)); setViewing(null); setMsg(null); }} style={btn('#7C3AED')}><Pencil size={16} /> บันทึกผลการนิเทศ</button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                onClick={() => {
+                  setViewing(null);
+                  setDraft(null);
+                  setTimeout(() => window.print(), 60);
+                }}
+                style={btn('#0F172A')}
+              >
+                <Printer size={16} /> พิมพ์สรุปภาพรวม
+              </button>
+              <button onClick={() => { setDraft(emptyDraft(1)); setViewing(null); setMsg(null); }} style={btn('#7C3AED')}><Pencil size={16} /> บันทึกผลการนิเทศ</button>
+            </div>
           </div>
           <div style={{ fontSize: 13, color: '#64748B', marginBottom: 10 }}>กดช่องที่มีคะแนนเพื่อดูรายละเอียด/แก้ไข · กดช่อง "+ บันทึก" เพื่อบันทึกผลครั้งนั้น</div>
           <div style={{ overflowX: 'auto' }}>
@@ -748,7 +941,11 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
           )}
         </div>
       </div>
-      {viewing && !draft && <div className="sup-print"><PrintRecord record={viewing} /></div>}
+      <div className="sup-print">
+        {viewing && !draft
+          ? <PrintRecord record={viewing} />
+          : <PrintOverviewSummary teachers={teachers} records={records} year={year} adminName={adminName} />}
+      </div>
     </div>
   );
 }
@@ -767,9 +964,48 @@ function EntryForm({ initial, year, staff, records, saving, onCancel, onSave, on
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD(prev => ({ ...prev, [k]: v }));
   const aspect = getAspect(d.aspect)!;
   const result = scoreSupervision(d.aspect, d.scores);
-  const existing = records.find(r => (r.teacherKey || r.teacherEmail) === d.teacherKey && r.round === d.round);
+  const findExisting = (teacherKey: string, teacherEmail: string, round: SupervisionRound) =>
+    records.find(r =>
+      r.round === round && (
+        (teacherKey && (r.teacherKey || r.teacherEmail) === teacherKey) ||
+        (teacherEmail && r.teacherEmail && normalizeEmail(r.teacherEmail) === normalizeEmail(teacherEmail))
+      )
+    );
+  const existing = findExisting(d.teacherKey, d.teacherEmail, d.round);
   const chosen = staff.find(s => s.key === d.teacherKey);
   const links = cleanPhotoLinks(d.photoText);
+
+  const loadForSelection = (nextTeacher: TeacherOption | undefined, nextRound: SupervisionRound, prev: Draft): Draft => {
+    const tKey = nextTeacher?.key || '';
+    const tEmail = nextTeacher?.email || '';
+    const found = tKey ? findExisting(tKey, tEmail, nextRound) : undefined;
+    if (found) {
+      return {
+        ...draftFromRecord(found),
+        teacherKey: tKey || found.teacherKey || found.teacherEmail,
+        teacherName: nextTeacher?.name || found.teacherName,
+        teacherEmail: tEmail || found.teacherEmail,
+      };
+    }
+    const prevWasExisting = Boolean(findExisting(prev.teacherKey, prev.teacherEmail, prev.round));
+    const sameTeacher = Boolean(tKey && tKey === prev.teacherKey);
+    if (sameTeacher) {
+      // เปลี่ยนเฉพาะครั้งที่ของครูคนเดิม (ยังไม่มีผลครั้งใหม่): คงข้อมูลงานสอน/ประจำชั้น/คณะกรรมการ แต่ล้างคะแนนและข้อเสนอแนะของครั้งก่อน
+      return {
+        ...emptyDraft(nextRound, nextTeacher),
+        teaching: prev.teaching,
+        homeroom: prev.homeroom,
+        chair: prev.chair,
+        member: prev.member,
+        secretary: prev.secretary,
+      };
+    }
+    if (!prev.teacherKey && !prevWasExisting && prev.round === nextRound) {
+      // เพิ่งเลือกครูจากฟอร์มว่างที่เริ่มกรอกไว้แล้ว: คงค่าที่กรอกไว้
+      return { ...prev, teacherKey: tKey, teacherName: nextTeacher?.name || '', teacherEmail: tEmail };
+    }
+    return emptyDraft(nextRound, nextTeacher);
+  };
 
   return (
     <div style={{ ...card, borderColor: '#C4B5FD' }}>
@@ -787,7 +1023,7 @@ function EntryForm({ initial, year, staff, records, saving, onCancel, onSave, on
             value={d.teacherKey}
             onChange={e => {
               const t = staff.find(x => x.key === e.target.value);
-              setD(prev => ({ ...prev, teacherKey: t?.key || '', teacherName: t?.name || '', teacherEmail: t?.email || '' }));
+              setD(prev => loadForSelection(t, prev.round, prev));
             }}
           >
             <option value="">— เลือกครู —</option>
@@ -807,7 +1043,7 @@ function EntryForm({ initial, year, staff, records, saving, onCancel, onSave, on
             value={d.round}
             onChange={e => {
               const r = Number(e.target.value) as SupervisionRound;
-              setD(prev => ({ ...prev, round: r, aspect: aspectForRound(r).id, scores: {}, itemNotes: {} }));
+              setD(prev => loadForSelection(staff.find(x => x.key === prev.teacherKey), r, prev));
             }}
           >
             {SUPERVISION_ROUNDS.map(r => <option key={r} value={r}>ครั้งที่ {r} — {aspectForRound(r).title}</option>)}
@@ -840,7 +1076,7 @@ function EntryForm({ initial, year, staff, records, saving, onCancel, onSave, on
 
       {existing && (
         <div style={{ marginTop: 12, padding: '8px 12px', borderRadius: 10, background: '#FFFBEB', color: '#92400E', fontSize: 14 }}>
-          ครูคนนี้มีผลการนิเทศครั้งที่ {d.round} แล้ว — บันทึกจะแทนที่ผลเดิม
+          โหลดข้อมูลผลการนิเทศครั้งที่ {d.round} เดิมของครูท่านนี้มาให้แล้ว — กดบันทึกเพื่ออัปเดตผลเดิม
         </div>
       )}
 

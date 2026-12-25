@@ -9,6 +9,9 @@ import TeacherLoginGate from './TeacherLoginGate';
 import QuickDate from './QuickDate';
 import { daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel, THAI_MONTHS_FULL } from '../utils/csvReport';
 import { SCHOOL_NAME } from '../config/siteLinks';
+import { todayIso } from '../utils/dates';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 
 // A daily count that comes straight from attendance, with nothing extra for teachers to fill in:
 // a student marked "มาเรียน" counts (drank milk, ate lunch, did duty) unless the record was
@@ -50,7 +53,8 @@ export default function AttendanceTallyReport({ config }: { config: TallyConfig 
 function Report({ config, userName, onLogout }: { config: TallyConfig; userName: string; onLogout: () => void }) {
   const { title, icon, color, colorLight, flag, countedLabel, unit, ratePerHead } = config;
   const { classes: availableClasses } = useSchoolRoster();
-  const [date, setDate] = useState(todayStr());
+  const { holidays, schoolDays } = useSchoolDays();
+  const [date, setDate] = useState(todayIso);
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<string>('all');
   const [allDocs, setAllDocs] = useState<AttDoc[]>([]);
@@ -66,13 +70,23 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
     })();
   }, []);
 
+  const validDocs = useMemo(
+    () => allDocs.filter(d =>
+      !!d.date
+      && Object.keys(d.records || {}).length > 0
+      && resolveSchoolDay(d.date, schoolDays, holidays).open
+    ),
+    [allDocs, schoolDays, holidays],
+  );
+  const selectedDay = useMemo(() => resolveSchoolDay(date, schoolDays, holidays), [date, schoolDays, holidays]);
+
   const countDoc = (d: AttDoc) => Object.values(d.records || {}).filter(r => counts(r, flag)).length;
 
   const totalStudents = availableClasses.reduce((s, c) => s + c.students.length, 0);
   const month = date.slice(0, 7);
   const year = date.slice(0, 4);
 
-  const dayDocs = useMemo(() => allDocs.filter(d => d.date === date), [allDocs, date]);
+  const dayDocs = useMemo(() => validDocs.filter(d => d.date === date), [validDocs, date]);
   const dayPerClass = availableClasses.map(c => {
     const d = dayDocs.find(x => x.classId === c.id);
     return { c, count: d ? countDoc(d) : 0, checked: !!d };
@@ -80,17 +94,17 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
   const dayTotal = dayPerClass.reduce((s, x) => s + x.count, 0);
 
   const monthPerClass = availableClasses.map(c => {
-    const docs = allDocs.filter(d => d.classId === c.id && d.date.startsWith(month));
+    const docs = validDocs.filter(d => d.classId === c.id && d.date.startsWith(month));
     return { c, total: docs.reduce((s, d) => s + countDoc(d), 0), days: new Set(docs.map(d => d.date)).size };
   });
   const monthTotal = monthPerClass.reduce((s, x) => s + x.total, 0);
 
-  const historyDates = useMemo(() => Array.from(new Set(allDocs.map(d => d.date))).sort().reverse().slice(0, 30), [allDocs]);
+  const historyDates = useMemo(() => Array.from(new Set(validDocs.map(d => d.date))).sort().reverse().slice(0, 30), [validDocs]);
 
   const exportCsv = () => {
     const targetClasses = csvScope === 'all' ? availableClasses : availableClasses.filter(c => c.id === csvScope);
     const sections = targetClasses.map(classItem => {
-      const classDocs = allDocs.filter(d => d.classId === classItem.id);
+      const classDocs = validDocs.filter(d => d.classId === classItem.id);
       const rows = csvPeriod === 'month'
         ? classItem.students.map((student, index) => {
           let yes = 0;
@@ -189,7 +203,9 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
         </div>
 
         <div style={{ background: `linear-gradient(135deg,${color},${colorLight})`, color: 'white', borderRadius: 14, padding: '1.25rem', marginBottom: 14 }}>
-          <div style={{ fontSize: '0.85rem', opacity: 0.9, fontWeight: 700, letterSpacing: 1 }}>📊 สรุปวันที่ {fmtThai(date)}</div>
+          <div style={{ fontSize: '0.85rem', opacity: 0.9, fontWeight: 700, letterSpacing: 1 }}>
+            📊 สรุปวันที่ {fmtThai(date)}{!selectedDay.open ? ` · ${selectedDay.label} (ไม่นับยอด)` : ''}
+          </div>
           <div style={{ display: 'grid', gridTemplateColumns: `repeat(${ratePerHead ? 4 : 3},minmax(0,1fr))`, gap: 10, marginTop: 12 }}>
             <BigStat label="นักเรียนทั้งหมด" value={totalStudents} color="#FCD34D" />
             <BigStat label={`${icon} ${countedLabel}`} value={dayTotal} color="#A7F3D0" />
@@ -267,7 +283,7 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
           ) : (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {historyDates.map(d => {
-                const total = allDocs.filter(x => x.date === d).reduce((s, x) => s + countDoc(x), 0);
+                const total = validDocs.filter(x => x.date === d).reduce((s, x) => s + countDoc(x), 0);
                 return (
                   <button key={d} onClick={() => setDate(d)} style={{
                     padding: '8px 12px', borderRadius: 8, border: d === date ? `2px solid ${color}` : '1px solid #E2E8F0',
@@ -293,7 +309,6 @@ function BigStat({ label, value, color }: { label: string; value: React.ReactNod
   </div>;
 }
 
-const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const fmtThai = (iso: string) => { const [y, m, d] = iso.split('-').map(Number); const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.']; return `${d} ${months[m - 1]} ${y + 543}`; };
 
 const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none', fontSize: '0.85rem', opacity: 0.9 };

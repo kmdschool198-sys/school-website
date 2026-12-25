@@ -110,8 +110,15 @@ export default function ResultsManager() {
     return onSnapshot(doc(db, 'config', 'attendance_classes'), snap => {
       if (snap.exists()) {
         const d = snap.data() as { classes: ClassRoster[] };
-        if (d.classes?.length) setClasses(d.classes);
+        if (d.classes?.length) {
+          setClasses(d.classes.map(c => ({
+            ...c,
+            students: (c.students || []).filter((s: any) => s.status !== 'transferred'),
+          })));
+        }
       }
+    }, err => {
+      console.error('ResultsManager: failed to load attendance_classes', err);
     });
   }, []);
 

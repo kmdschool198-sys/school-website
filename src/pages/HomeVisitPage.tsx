@@ -1,4 +1,5 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import type { InputHTMLAttributes } from 'react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
@@ -8,11 +9,55 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
 import { useStaffScope } from '../utils/staffScope';
 import type { Role } from '../utils/teacherAuth';
+import { todayIso } from '../utils/dates';
 
-const DIRECTOR_NAME = 'นายปรัชญา ปรางค์ชัยภูมิ';
+/**
+ * A text input that keeps what the teacher types locally and saves it 600 ms after typing stops,
+ * on blur, or when it unmounts, instead of writing Firestore on every keystroke.
+ */
+function DebouncedInput({ value, onCommit, delay = 600, ...rest }: {
+  value: string;
+  onCommit: (v: string) => void;
+  delay?: number;
+} & Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange'>) {
+  const [local, setLocal] = useState(value);
+  const pending = useRef<string | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const commitRef = useRef(onCommit);
+  const valueRef = useRef(value);
+  commitRef.current = onCommit;
+  valueRef.current = value;
+
+  // a change from elsewhere (another device) shows up unless the teacher is mid-typing here
+  useEffect(() => { if (pending.current === null) setLocal(value); }, [value]);
+
+  const flush = () => {
+    if (timer.current !== undefined) { window.clearTimeout(timer.current); timer.current = undefined; }
+    const v = pending.current;
+    pending.current = null;
+    if (v !== null && v !== valueRef.current) commitRef.current(v);
+  };
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
+  useEffect(() => () => flushRef.current(), []);
+
+  return (
+    <input
+      {...rest}
+      value={local}
+      onChange={e => {
+        setLocal(e.target.value);
+        pending.current = e.target.value;
+        if (timer.current !== undefined) window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => flushRef.current(), delay);
+      }}
+      onBlur={e => { flush(); rest.onBlur?.(e); }}
+    />
+  );
+}
 const STORAGE_HOME_VISIT_KEY = 'kmd_home_visits_v1';
 
 export interface HomeVisitRecord {
@@ -37,7 +82,7 @@ export default function HomeVisitPage() {
 }
 
 function HomeVisitContent({ role, userName }: { role: Role; userName: string }) {
-  const { classes: allRosterClasses } = useSchoolRoster();
+  const { classes: allRosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   // a teacher sees and changes only the classes they are homeroom teacher of; admins see every class
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const rosters = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
@@ -50,6 +95,14 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
     return {};
   });
   const [savedToast, setSavedToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  // latest records for writes that fire later (debounced inputs flushing on unmount)
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
+  }, []);
 
   useEffect(() => {
     return onSnapshot(doc(db, 'config', 'home_visits'), snap => {
@@ -61,6 +114,11 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
           return merged;
         });
       }
+    }, err => {
+      console.error('HomeVisitPage: failed to load home_visits', err);
+      setSavedToast('⚠️ โหลดข้อมูลเยี่ยมบ้านไม่สำเร็จ (ใช้ข้อมูลล่าสุดในเครื่อง)');
+      if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setSavedToast(null), 4000);
     });
   }, []);
 
@@ -72,7 +130,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
   // A student nobody has visited yet starts as not visited with an empty note, so the
   // printed report and the executive dashboard never count visits that did not happen
   const updateVisit = async (studentCode: string, patch: Partial<HomeVisitRecord>, studentId?: string) => {
-    const existing: HomeVisitRecord = records[studentCode] || {
+    const existing: HomeVisitRecord = recordsRef.current[studentCode] || {
       studentCode,
       visited: false,
       visitDate: '',
@@ -84,8 +142,9 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
       updatedAt: Date.now(),
     };
     const nextRec: HomeVisitRecord = { ...existing, ...patch, ...(studentId ? { studentId } : {}), updatedAt: Date.now() };
-    const nextMap = { ...records, [studentCode]: nextRec };
-    setRecords(nextMap);
+    const nextMap = { ...recordsRef.current, [studentCode]: nextRec };
+    recordsRef.current = nextMap;
+    setRecords(prev => ({ ...prev, [studentCode]: nextRec }));
     try { localStorage.setItem(STORAGE_HOME_VISIT_KEY, JSON.stringify(nextMap)); } catch { /* ignore */ }
     try {
       // only this student's record: a stale copy of other students on this device never overwrites theirs
@@ -94,7 +153,8 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
     } catch {
       setSavedToast('บันทึกในเครื่องแล้ว');
     }
-    setTimeout(() => setSavedToast(null), 2000);
+    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setSavedToast(null), 2000);
   };
 
   const exportVisitCsv = () => {
@@ -106,15 +166,15 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
         const rec = records[st.code];
         return [
           st.no, st.code, st.name, st.guardianName || '-', st.address || '-',
-          rec?.visited ? 'เยี่ยมแล้ว' : 'รอเยี่ยม',
-          rec?.economicStatus || 'ปกติ',
-          rec?.livingWith || 'บิดา-มารดา',
+          rec?.visited ? 'เยี่ยมแล้ว' : 'ยังไม่เยี่ยม',
+          rec?.economicStatus || '-',
+          rec?.livingWith || '-',
           rec?.scholarshipNeed ? 'ต้องการทุน' : '-',
-          rec?.note || 'ปกติ',
+          rec?.visited ? (rec.note || '-') : 'ยังไม่เยี่ยม',
         ];
       }),
     ];
-    downloadCsvReport(`เยี่ยมบ้าน_${currentClass.shortClass}.csv`, rows);
+    downloadCsvReport(`เยี่ยมบ้าน_${currentClass.shortClass}`, rows);
   };
 
   const stats = useMemo(() => {
@@ -129,7 +189,23 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
     return { total: currentClass.students.length, visited, poor, needScholarship };
   }, [currentClass, records]);
 
-  if (!currentClass) return null;
+  if (!currentClass) {
+    return (
+      <SmartSchoolLayout pageTitle="ระบบเยี่ยมบ้านนักเรียน & คัดกรองทุน">
+        <div style={{ maxWidth: 520, margin: '40px auto', background: 'white', border: '1px solid #E2E8F0', borderRadius: 16, padding: '32px 24px', textAlign: 'center' }}>
+          <Home size={40} color="#94A3B8" />
+          <div style={{ fontSize: '1.1rem', fontWeight: 900, color: '#0F172A', marginTop: 10 }}>
+            {!rosterLoaded ? 'กำลังโหลดรายชื่อชั้นเรียน…' : 'ยังไม่มีห้องเรียนที่คุณดูแล'}
+          </div>
+          <div style={{ fontSize: '0.86rem', color: '#64748B', marginTop: 6, lineHeight: 1.6 }}>
+            {!rosterLoaded
+              ? 'กรุณารอสักครู่ ระบบกำลังดึงข้อมูลห้องเรียนจากฐานข้อมูล'
+              : 'ระบบเยี่ยมบ้านแสดงเฉพาะห้องที่คุณเป็นครูประจำชั้น หากข้อมูลไม่ถูกต้อง โปรดแจ้งแอดมินให้ตรวจสอบชื่อครูประจำชั้นในทะเบียนห้องเรียน'}
+          </div>
+        </div>
+      </SmartSchoolLayout>
+    );
+  }
 
   return (
     <SmartSchoolLayout pageTitle="ระบบเยี่ยมบ้านนักเรียน & คัดกรองทุน">
@@ -200,7 +276,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
               <thead>
                 <tr style={{ background: '#0F172A', color: 'white' }}>
                   <th style={{ padding: 10, width: 45 }}>ที่</th>
-                  <th style={{ padding: 10, textAlign: 'left', width: 220 }}>ชื่อ-สกุล / ผู้ปกครอง & ที่อยู่ (DMC)</th>
+                  <th style={{ padding: 10, textAlign: 'left', width: 220, position: 'sticky', left: 0, background: '#0F172A', zIndex: 2 }}>ชื่อ-สกุล / ผู้ปกครอง & ที่อยู่ (DMC)</th>
                   <th style={{ padding: 10, width: 120 }}>การเยี่ยมบ้าน</th>
                   <th style={{ padding: 10, width: 135 }}>สถานะเศรษฐกิจ</th>
                   <th style={{ padding: 10, width: 150 }}>อาศัยอยู่กับ</th>
@@ -224,7 +300,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                   return (
                     <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                       <td style={{ padding: 10, textAlign: 'center', fontWeight: 800 }}>{st.no}</td>
-                      <td style={{ padding: 10 }}>
+                      <td style={{ padding: 10, position: 'sticky', left: 0, background: 'white', zIndex: 1, minWidth: 180, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>
                         <div style={{ fontWeight: 900, color: '#0F172A' }}>{st.name} <span style={{ color: '#64748B', fontSize: '0.75rem' }}>({st.code})</span></div>
                         <div style={{ fontSize: '0.74rem', color: '#0369A1', fontWeight: 700 }}>ผู้ปกครอง: {st.guardianName || '-'}</div>
                         <div style={{ fontSize: '0.72rem', color: '#64748B' }}>📍 {st.address || '-'}</div>
@@ -233,7 +309,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                         <button
                           onClick={() => updateVisit(st.code, rec.visited
                             ? { visited: false, visitDate: '' }
-                            : { visited: true, visitDate: rec.visitDate || new Date().toISOString().slice(0, 10) }, st.id)}
+                            : { visited: true, visitDate: rec.visitDate || todayIso() }, st.id)}
                           style={{ border: '1px solid #CBD5E1', borderRadius: 999, padding: '4px 10px', fontWeight: 800, cursor: 'pointer',
                             background: rec.visited ? '#DCFCE7' : '#FFF', color: rec.visited ? '#166534' : '#64748B' }}
                         >
@@ -288,17 +364,17 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                             </div>
                           )}
                           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <input
+                            <DebouncedInput
                               type="url"
-                              value={rec.photoUrl}
-                              onChange={e => updateVisit(st.code, { photoUrl: e.target.value }, st.id)}
+                              value={rec.photoUrl || ''}
+                              onCommit={v => updateVisit(st.code, { photoUrl: v }, st.id)}
                               placeholder="วางลิงก์รูปถ่ายเยี่ยมบ้าน (Google Drive)..."
                               style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #CBD5E1', fontSize: '0.76rem' }}
                             />
-                            <input
+                            <DebouncedInput
                               type="text"
-                              value={rec.note}
-                              onChange={e => updateVisit(st.code, { note: e.target.value }, st.id)}
+                              value={rec.note || ''}
+                              onCommit={v => updateVisit(st.code, { note: v }, st.id)}
                               placeholder="บันทึกสภาพครอบครัว..."
                               style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #CBD5E1', fontSize: '0.76rem' }}
                             />
@@ -349,10 +425,11 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                   <td style={{ textAlign: 'center' }}>{st.no}</td>
                   <td>{st.name}</td>
                   <td>{st.guardianName || '-'}</td>
-                  <td style={{ textAlign: 'center' }}>{r?.economicStatus || 'ปกติ'}</td>
-                  <td style={{ textAlign: 'center' }}>{r?.livingWith || 'บิดา-มารดา'}</td>
+                  <td style={{ textAlign: 'center' }}>{r?.economicStatus || '-'}</td>
+                  <td style={{ textAlign: 'center' }}>{r?.livingWith || '-'}</td>
                   <td style={{ textAlign: 'center', fontWeight: 700 }}>{r?.scholarshipNeed ? '✓' : '-'}</td>
-                  <td>{r?.note || 'เรียบร้อยดี'}</td>
+                  {/* a student nobody visited yet must not print as visited with a fine result */}
+                  <td>{r?.visited ? (r.note || '-') : 'ยังไม่เยี่ยม'}</td>
                 </tr>
               );
             })}

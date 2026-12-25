@@ -22,7 +22,7 @@ export function downloadCsvReport(fileName: string, rows: CsvRow[]) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${safeFileName(fileName)}.csv`;
+  a.download = `${safeFileName(fileName.replace(/(\.csv)+$/i, ''))}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -98,6 +98,11 @@ export function safeFileName(value: string) {
 }
 
 function escapeCsvCell(value: CsvCell) {
-  const text = value == null ? '' : String(value);
+  let text = value == null ? '' : String(value);
+  // กัน CSV/Formula injection: ข้อความที่ขึ้นต้นด้วย = + - @ tab CR ให้ Excel อ่านเป็นข้อความ
+  // (ตัวเลขติดลบจริงเช่น -50 ยังคงเป็นตัวเลข)
+  if (typeof value !== 'number' && /^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?$/.test(text)) {
+    text = `'${text}`;
+  }
   return `"${text.replace(/"/g, '""')}"`;
 }

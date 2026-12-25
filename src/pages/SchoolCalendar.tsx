@@ -1,9 +1,9 @@
 // หน้ากำหนดวันเปิด-ปิดโรงเรียน
-// ครูกดที่วันไหนก็สลับสถานะวันนั้นได้ ใช้แทนการเดาจาก "ไม่มีเช็คชื่อ = วันหยุด"
-import { useEffect, useMemo, useState } from 'react';
+// ครูกดที่วันไหนก็ดูสถานะจริงและกำหนดเปิด/ปิดพร้อมหมายเหตุได้ ใช้ชุดข้อมูลเดียวกับทุกหน้าผ่าน useSchoolDays()
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { collection, deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { ChevronLeft, ChevronRight, LogOut, RotateCcw, CalendarDays } from 'lucide-react';
+import { deleteDoc, doc, setDoc } from 'firebase/firestore';
+import { ChevronLeft, ChevronRight, LogOut, RotateCcw, CalendarDays, Save, CheckCircle2, Ban, X } from 'lucide-react';
 import { db } from '../firebase';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
@@ -14,6 +14,8 @@ import {
   resolveSchoolDay,
   type SchoolDayOverride,
 } from '../data/schoolCalendar';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { todayIso } from '../utils/dates';
 
 const COLOR = '#0EA5E9';
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
@@ -28,30 +30,12 @@ export default function SchoolCalendarPage() {
 }
 
 function App({ userName, onLogout }: { userName: string; onLogout: () => void }) {
-  const now = new Date();
-  const [month, setMonth] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`);
-  const [overrides, setOverrides] = useState<Record<string, SchoolDayOverride>>({});
-  const [holidays, setHolidays] = useState<Record<string, string>>({});
+  const today = todayIso();
+  const [month, setMonth] = useState(today.slice(0, 7));
+  const { holidays, schoolDays: overrides } = useSchoolDays();
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
   const [busy, setBusy] = useState('');
-
-  useEffect(() => {
-    return onSnapshot(collection(db, SCHOOL_CALENDAR_COLLECTION), snap => {
-      const map: Record<string, SchoolDayOverride> = {};
-      snap.forEach(d => { map[d.id] = { date: d.id, ...(d.data() as Omit<SchoolDayOverride, 'date'>) }; });
-      setOverrides(map);
-    });
-  }, []);
-
-  useEffect(() => {
-    return onSnapshot(collection(db, 'activities'), snap => {
-      const map: Record<string, string> = {};
-      snap.forEach(d => {
-        const a = d.data() as { isHoliday?: boolean; date?: string; title?: string };
-        if (a.isHoliday && a.date) map[a.date] = a.title || 'วันหยุด';
-      });
-      setHolidays(map);
-    });
-  }, []);
 
   const [year, mon] = month.split('-').map(Number);
   const daysInMonth = new Date(year, mon, 0).getDate();
@@ -68,26 +52,53 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
     return { open, closed, special };
   }, [month, overrides, holidays, daysInMonth]);
 
-  const toggle = async (date: string) => {
-    const current = resolveSchoolDay(date, overrides, holidays);
+  const selectDate = (date: string) => {
+    setSelectedDate(date);
+    const existing = overrides[date];
+    if (existing) {
+      setNoteDraft(existing.note || '');
+    } else {
+      const base = resolveSchoolDay(date, {}, holidays);
+      setNoteDraft(base.open ? 'ปิดเรียนกรณีพิเศษ' : 'เปิดเรียนชดเชย / กรณีพิเศษ');
+    }
+  };
+
+  const saveOverride = async (date: string, open: boolean, rawNote?: string) => {
+    const base = resolveSchoolDay(date, {}, holidays);
     setBusy(date);
     try {
-      if (overrides[date]) {
-        // มีการกำหนดไว้แล้ว → กดซ้ำเพื่อคืนค่าเป็นปกติ
-        await deleteDoc(doc(db, SCHOOL_CALENDAR_COLLECTION, date));
-        toast.info(`คืนค่า ${thaiDate(date)} เป็นค่าปกติแล้ว`);
-      } else {
-        const payload: Omit<SchoolDayOverride, 'date'> = {
-          open: !current.open,
-          note: !current.open ? 'เปิดเรียนกรณีพิเศษ' : 'ปิดเรียนกรณีพิเศษ',
-          teacherName: userName,
-          updatedAt: Date.now(),
-        };
-        await setDoc(doc(db, SCHOOL_CALENDAR_COLLECTION, date), payload);
-        toast.success(`${thaiDate(date)} → ${payload.open ? 'เปิดเรียน' : 'ปิดเรียน'}`);
+      // ถ้าสถานะตรงกับค่าปกติ และไม่ได้ตั้งหมายเหตุพิเศษ ให้ลบ override ออกเพื่อคืนค่าปกติ
+      const trimmedNote = (rawNote ?? noteDraft).trim();
+      if (open === base.open && !overrides[date]) {
+        toast.info(`${thaiDate(date)} มีสถานะ${open ? 'เปิดเรียน' : 'ปิดเรียน'}ตามปกติอยู่แล้ว`);
+        return;
       }
+      const payload: Omit<SchoolDayOverride, 'date'> = {
+        open,
+        note: trimmedNote || (open ? 'เปิดเรียนชดเชย / กรณีพิเศษ' : 'ปิดเรียนกรณีพิเศษ'),
+        teacherName: userName,
+        updatedAt: Date.now(),
+      };
+      await setDoc(doc(db, SCHOOL_CALENDAR_COLLECTION, date), payload);
+      setNoteDraft(payload.note || '');
+      toast.success(`${thaiDate(date)} → ${open ? 'เปิดเรียน (ชดเชย/พิเศษ)' : 'ปิดเรียน (วันหยุด)'}`);
     } catch (error: any) {
       toast.error('บันทึกไม่สำเร็จ: ' + (error?.message || error));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const resetToDefault = async (date: string) => {
+    if (!overrides[date]) return;
+    setBusy(date);
+    try {
+      await deleteDoc(doc(db, SCHOOL_CALENDAR_COLLECTION, date));
+      const base = resolveSchoolDay(date, {}, holidays);
+      setNoteDraft(base.open ? 'ปิดเรียนกรณีพิเศษ' : 'เปิดเรียนชดเชย / กรณีพิเศษ');
+      toast.info(`คืนค่า ${thaiDate(date)} เป็นค่าปกติ (${base.open ? 'เปิดเรียน' : `ปิดเรียน: ${base.label}`}) แล้ว`);
+    } catch (error: any) {
+      toast.error('คืนค่าไม่สำเร็จ: ' + (error?.message || error));
     } finally {
       setBusy('');
     }
@@ -96,7 +107,12 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
   const shiftMonth = (delta: number) => {
     const d = new Date(year, mon - 1 + delta, 1);
     setMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+    setSelectedDate(null);
   };
+
+  const selectedResolved = selectedDate ? resolveSchoolDay(selectedDate, overrides, holidays) : null;
+  const selectedDefault = selectedDate ? resolveSchoolDay(selectedDate, {}, holidays) : null;
+  const selectedOverride = selectedDate ? overrides[selectedDate] : undefined;
 
   return (
     <div style={{ minHeight: '100vh', background: '#F0F9FF' }}>
@@ -105,7 +121,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           <Link to="/teacher-hub" style={lnk}><ChevronLeft size={16} />Hub</Link>
           <div style={{ flex: 1, minWidth: 200 }}>
             <div style={{ fontSize: '1.3rem', fontWeight: 900 }}>🗓️ ปฏิทินเปิด-ปิดโรงเรียน</div>
-            <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>ระบบเช็คชื่อและแบบฟอร์มทุกใบใช้ปฏิทินนี้ · {userName}</div>
+            <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>ระบบเช็คชื่อ โฮมรูม ปฏิทิน และแบบฟอร์มทุกใบใช้ปฏิทินนี้ร่วมกัน · {userName}</div>
           </div>
           <button onClick={onLogout} style={btnGhost}><LogOut size={12} />ออก</button>
         </div>
@@ -116,10 +132,153 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: 12,
           padding: '12px 16px', marginBottom: 16, color: '#1E40AF', fontSize: '0.86rem', lineHeight: 1.7,
         }}>
-          <b>กดที่วันไหนเพื่อสลับเปิด/ปิดวันนั้น</b> — กดซ้ำอีกครั้งเพื่อคืนค่าเป็นปกติ<br />
-          ใช้เมื่อ <b>เปิดเรียนชดเชยวันเสาร์</b> หรือ <b>ปิดเรียนกะทันหัน</b> ระบบจะได้ไม่แจ้งว่าลืมเช็คชื่อ
-          และแบบฟอร์มรายเดือนจะระบายช่องให้ถูกต้อง
+          <b>คลิกเลือกวันที่บนปฏิทิน</b> เพื่อดูสถานะเปิด/ปิดเรียน ตั้งเป็นวันหยุดหรือวันเปิดเรียนชดเชย และใส่หมายเหตุได้<br />
+          ปฏิทินนี้รวม<b>วันหยุดนักขัตฤกษ์ ปิดภาคเรียน (หลายวัน)</b> จากปฏิทินกิจกรรม และ<b>วันที่กำหนดเอง</b>ครบถ้วน — เมื่อตั้งเป็นวันหยุด ระบบเช็คชื่อและโฮมรูมจะปิดไม่ให้เช็คชื่อทันที
         </div>
+
+        {/* Selected day editor panel */}
+        {selectedDate && selectedResolved && selectedDefault && (
+          <div style={{
+            background: 'white',
+            borderRadius: 14,
+            padding: '1.1rem',
+            marginBottom: 14,
+            border: selectedResolved.open ? '2px solid #10B981' : '2px solid #EF4444',
+            boxShadow: '0 6px 20px rgba(15,23,42,0.08)',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+              <div style={{ fontWeight: 900, fontSize: '1.05rem', color: '#0F172A' }}>
+                📅 {thaiDate(selectedDate)}
+              </div>
+              <span style={{
+                display: 'inline-flex', alignItems: 'center', gap: 5,
+                padding: '4px 12px', borderRadius: 999, fontWeight: 800, fontSize: '0.8rem',
+                background: selectedResolved.open ? '#DCFCE7' : '#FEE2E2',
+                color: selectedResolved.open ? '#166534' : '#991B1B',
+                border: `1px solid ${selectedResolved.open ? '#86EFAC' : '#FCA5A5'}`,
+              }}>
+                {selectedResolved.open ? <CheckCircle2 size={14} /> : <Ban size={14} />}
+                {selectedResolved.open ? 'เปิดเรียน' : 'ปิดเรียน (วันหยุด)'}
+              </span>
+              {selectedOverride && (
+                <span style={{
+                  padding: '3px 10px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 800,
+                  background: '#DBEAFE', color: '#1E40AF',
+                }}>
+                  กำหนดเอง
+                </span>
+              )}
+              <button
+                onClick={() => setSelectedDate(null)}
+                aria-label="ปิดแผงแก้ไข"
+                style={{
+                  marginLeft: 'auto', border: '1px solid #E2E8F0', background: '#F8FAFC',
+                  borderRadius: 8, width: 32, height: 32, cursor: 'pointer',
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: '#64748B',
+                }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ fontSize: '0.82rem', color: '#475569', marginBottom: 12, lineHeight: 1.6 }}>
+              <div><b>สถานะปัจจุบัน:</b> {selectedResolved.open ? 'เปิดเรียน' : 'ปิดเรียน'} ({selectedResolved.label})</div>
+              <div>
+                <b>ค่าปกติตามปฏิทิน:</b>{' '}
+                {selectedDefault.open
+                  ? 'เปิดเรียน (วันเรียนปกติ จันทร์-ศุกร์)'
+                  : `ปิดเรียน (${selectedDefault.label})`}
+              </div>
+            </div>
+
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: '#475569', marginBottom: 4 }}>
+                หมายเหตุ (แสดงบนหน้าเช็คชื่อและปฏิทิน)
+              </label>
+              <input
+                value={noteDraft}
+                onChange={e => setNoteDraft(e.target.value)}
+                placeholder={selectedResolved.open ? 'เช่น ปิดเรียนกรณีพิเศษ / สลับวันหยุด' : 'เช่น เปิดเรียนชดเชยวันหยุด'}
+                style={{
+                  width: '100%', padding: '9px 12px', borderRadius: 9,
+                  border: '1px solid #CBD5E1', fontSize: '0.88rem',
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {/* Primary action switches open <-> closed cleanly */}
+              {selectedResolved.open ? (
+                selectedOverride && !selectedDefault.open ? (
+                  <>
+                    <button
+                      onClick={() => resetToDefault(selectedDate)}
+                      disabled={busy === selectedDate}
+                      style={{ ...actionBtn, background: '#EF4444', color: 'white' }}
+                    >
+                      <RotateCcw size={14} /> คืนค่าปกติเป็นปิดเรียน ({selectedDefault.label})
+                    </button>
+                    <button
+                      onClick={() => saveOverride(selectedDate, true, noteDraft)}
+                      disabled={busy === selectedDate}
+                      style={{ ...actionBtn, background: '#2563EB', color: 'white' }}
+                    >
+                      <Save size={14} /> บันทึกหมายเหตุวันเปิดชดเชย
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => saveOverride(selectedDate, false, noteDraft)}
+                    disabled={busy === selectedDate}
+                    style={{ ...actionBtn, background: '#DC2626', color: 'white' }}
+                  >
+                    <Ban size={14} /> ตั้งเป็นปิดเรียน (วันหยุด)
+                  </button>
+                )
+              ) : (
+                <>
+                  {selectedOverride && selectedDefault.open ? (
+                    <>
+                      <button
+                        onClick={() => resetToDefault(selectedDate)}
+                        disabled={busy === selectedDate}
+                        style={{ ...actionBtn, background: '#059669', color: 'white' }}
+                      >
+                        <RotateCcw size={14} /> คืนค่าปกติ (เปิดเรียน)
+                      </button>
+                      <button
+                        onClick={() => saveOverride(selectedDate, false, noteDraft)}
+                        disabled={busy === selectedDate}
+                        style={{ ...actionBtn, background: '#0F172A', color: 'white' }}
+                      >
+                        <Save size={14} /> บันทึกหมายเหตุวันหยุด
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => saveOverride(selectedDate, true, noteDraft)}
+                        disabled={busy === selectedDate}
+                        style={{ ...actionBtn, background: '#2563EB', color: 'white' }}
+                      >
+                        <CheckCircle2 size={14} /> เปิดเรียนชดเชย / กรณีพิเศษ (เปลี่ยนจากวันหยุดเป็นเปิดเรียน)
+                      </button>
+                      {selectedOverride && (
+                        <button
+                          onClick={() => resetToDefault(selectedDate)}
+                          disabled={busy === selectedDate}
+                          style={{ ...actionBtn, background: '#F1F5F9', color: '#334155', border: '1px solid #CBD5E1' }}
+                        >
+                          <RotateCcw size={14} /> คืนค่าปกติ ({selectedDefault.label})
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
         <div style={{ background: 'white', borderRadius: 14, padding: '1.1rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14, flexWrap: 'wrap' }}>
@@ -149,34 +308,46 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
               const date = `${month}-${String(day).padStart(2, '0')}`;
               const r = resolveSchoolDay(date, overrides, holidays);
               const isOverride = r.reason === 'override';
+              const isSelected = selectedDate === date;
+              const isToday = date === today;
 
               let bg = 'white', fg = '#0F172A', border = '1px solid #E2E8F0';
               if (isOverride && r.open) { bg = '#DBEAFE'; fg = '#1E40AF'; border = '2px solid #3B82F6'; }
               else if (isOverride && !r.open) { bg = '#FEE2E2'; fg = '#991B1B'; border = '2px solid #EF4444'; }
-              else if (r.reason === 'holiday') { bg = '#FED7AA'; fg = '#7C2D12'; }
+              else if (r.reason === 'holiday') { bg = '#FED7AA'; fg = '#7C2D12'; border = '1px solid #FDBA74'; }
               else if (r.reason === 'weekend') { bg = '#FEF2F2'; fg = '#FCA5A5'; }
+
+              if (isSelected) border = `3px solid ${COLOR}`;
 
               return (
                 <button
                   key={date}
-                  onClick={() => toggle(date)}
+                  onClick={() => selectDate(date)}
                   disabled={busy === date}
-                  title={r.label}
+                  title={`${thaiDate(date)} — ${r.open ? 'เปิดเรียน' : 'ปิดเรียน (วันหยุด)'}: ${r.label}`}
                   style={{
                     aspectRatio: '1', borderRadius: 10, border, background: bg, color: fg,
                     cursor: 'pointer', fontWeight: 800, fontSize: '0.9rem',
                     display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
                     gap: 2, padding: 2, opacity: busy === date ? 0.5 : 1,
+                    boxShadow: isToday ? 'inset 0 0 0 2px #0284C7' : undefined,
                   }}
                 >
                   <span>{day}</span>
                   {isOverride && (
-                    <span style={{ fontSize: '0.55rem', fontWeight: 700, lineHeight: 1 }}>
-                      {r.open ? 'เปิด' : 'ปิด'}
+                    <span style={{
+                      fontSize: '0.56rem', fontWeight: 800, lineHeight: 1.1,
+                      padding: '1px 4px', borderRadius: 4,
+                      background: r.open ? '#2563EB' : '#DC2626', color: 'white',
+                    }}>
+                      {r.open ? 'เปิดชดเชย' : 'ปิดเรียน'}
                     </span>
                   )}
                   {r.reason === 'holiday' && (
-                    <span style={{ fontSize: '0.5rem', lineHeight: 1, opacity: 0.85 }}>หยุด</span>
+                    <span style={{ fontSize: '0.55rem', fontWeight: 800, lineHeight: 1.1, opacity: 0.9 }}>วันหยุด</span>
+                  )}
+                  {r.reason === 'normal' && (
+                    <span style={{ fontSize: '0.52rem', fontWeight: 700, lineHeight: 1, color: '#059669' }}>เปิดเรียน</span>
                   )}
                 </button>
               );
@@ -184,11 +355,11 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, marginTop: 16, fontSize: '0.78rem', color: '#475569' }}>
-            <Legend bg="white" border="1px solid #E2E8F0" text="วันเรียนปกติ" />
-            <Legend bg="#FEF2F2" text="เสาร์-อาทิตย์" />
-            <Legend bg="#FED7AA" text="วันหยุด (จากปฏิทินกิจกรรม)" />
-            <Legend bg="#DBEAFE" border="2px solid #3B82F6" text="เปิดเรียนกรณีพิเศษ" />
-            <Legend bg="#FEE2E2" border="2px solid #EF4444" text="ปิดเรียนกรณีพิเศษ" />
+            <Legend bg="white" border="1px solid #E2E8F0" text="เปิดเรียน (ปกติ)" />
+            <Legend bg="#FEF2F2" text="ปิดเรียน (เสาร์-อาทิตย์)" />
+            <Legend bg="#FED7AA" border="1px solid #FDBA74" text="ปิดเรียน (วันหยุด/ปิดภาคเรียน)" />
+            <Legend bg="#DBEAFE" border="2px solid #3B82F6" text="เปิดเรียนกรณีพิเศษ/ชดเชย" />
+            <Legend bg="#FEE2E2" border="2px solid #EF4444" text="ปิดเรียนกรณีพิเศษ (วันหยุด)" />
           </div>
         </div>
 
@@ -202,18 +373,24 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
               .sort((a, b) => a.date.localeCompare(b.date))
               .map(o => (
                 <div key={o.date} style={{
-                  display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px',
+                  display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', flexWrap: 'wrap',
                   borderRadius: 9, background: o.open ? '#EFF6FF' : '#FEF2F2', marginBottom: 6,
                 }}>
                   <span style={{ fontWeight: 800, minWidth: 120 }}>{thaiDate(o.date)}</span>
                   <span style={{
                     padding: '2px 10px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 800,
-                    background: o.open ? '#3B82F6' : '#EF4444', color: 'white',
+                    background: o.open ? '#2563EB' : '#DC2626', color: 'white',
                   }}>
-                    {o.open ? 'เปิดเรียน' : 'ปิดเรียน'}
+                    {o.open ? 'เปิดเรียน' : 'ปิดเรียน (วันหยุด)'}
                   </span>
-                  <span style={{ flex: 1, fontSize: '0.82rem', color: '#475569' }}>{o.note}</span>
-                  <button onClick={() => toggle(o.date)} style={{
+                  <span style={{ flex: 1, fontSize: '0.82rem', color: '#475569', minWidth: 140 }}>{o.note}</span>
+                  <button onClick={() => selectDate(o.date)} style={{
+                    border: '1px solid #CBD5E1', background: 'white', borderRadius: 7, padding: '4px 9px',
+                    cursor: 'pointer', color: '#334155', fontSize: '0.76rem', fontWeight: 700,
+                  }}>
+                    แก้ไข
+                  </button>
+                  <button onClick={() => resetToDefault(o.date)} disabled={busy === o.date} style={{
                     border: 'none', background: 'transparent', cursor: 'pointer',
                     color: '#64748B', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.78rem',
                   }}>
@@ -246,3 +423,4 @@ function thaiDate(iso: string) {
 const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none', fontSize: '0.85rem', opacity: 0.9 };
 const btnGhost: React.CSSProperties = { background: 'rgba(255,255,255,0.2)', color: 'white', border: '1px solid rgba(255,255,255,0.4)', padding: '6px 12px', borderRadius: 8, fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 };
 const navBtn: React.CSSProperties = { width: 34, height: 34, borderRadius: 9, border: '1px solid #E2E8F0', background: 'white', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' };
+const actionBtn: React.CSSProperties = { border: 'none', borderRadius: 9, padding: '8px 14px', fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { collection, doc, onSnapshot, setDoc, query, orderBy } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
@@ -16,7 +16,7 @@ import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLi
 import { janitorDocId } from '../data/janitor';
 import { usePersonnel, personnelIdByName, isJanitor } from '../utils/usePersonnel';
 import { normalizeThaiName } from '../utils/studentKey';
-import { thaiWeekLabel, weekDates } from '../utils/dates';
+import { thaiWeekLabel, todayIso, weekDates } from '../utils/dates';
 const STORAGE_JANITOR_KEY = 'kmd_janitor_tasks_v1';
 
 export type ComplianceStatus = 'ตามคำสั่งครบถ้วน' | 'ทำได้บางส่วน' | 'ไม่ตรงตามคำสั่ง' | 'รอตรวจประเมิน';
@@ -73,7 +73,7 @@ export default function JanitorTaskPage() {
 }
 
 function JanitorTaskContent({ userName }: { userName: string }) {
-  const [date, setDate] = useState<string>(todayStr());
+  const [date, setDate] = useState<string>(todayIso());
   const [activeTab, setActiveTab] = useState<'daily' | 'history'>('daily');
   const [staffList, setStaffList] = useState<string[]>(['นักการภารโรงประจำโรงเรียน']);
   const [selectedStaff, setSelectedStaff] = useState<string>('นักการภารโรงประจำโรงเรียน');
@@ -88,6 +88,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     } catch { /* ignore */ }
     return {};
   });
+  const recordsMapRef = useRef(recordsMap);
+  recordsMapRef.current = recordsMap;
 
   // ดึงรายชื่อนักการภารโรงจากคอลเลกชัน personnel อัตโนมัติ (ไม่รวมธุรการ)
   useEffect(() => {
@@ -117,6 +119,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
       if (Object.keys(nextMap).length > 0) {
         setRecordsMap(prev => {
           const merged = { ...prev, ...nextMap };
+          recordsMapRef.current = merged;
           try {
             localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(merged));
           } catch { /* ignore */ }
@@ -160,30 +163,126 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     };
   }, [recordsMap, docId, date, selectedStaff]);
 
-  const saveRecord = async (patch: Partial<JanitorDailyRecord>) => {
-    const nextStaffName = patch.staffName || selectedStaff || currentRecord.staffName;
+  type TextField = 'morningOrder' | 'morningDetail' | 'afternoonOrder' | 'afternoonDetail' | 'evaluatorComment' | 'evaluatorName';
+  const [textDraft, setTextDraft] = useState<Partial<Pick<JanitorDailyRecord, TextField>>>({});
+  const mountedRef = useRef(true);
+  const supportPeopleRef = useRef(supportPeople);
+  supportPeopleRef.current = supportPeople;
+  const pendingRef = useRef<{
+    docId: string;
+    date: string;
+    staffName: string;
+    baseRecord: JanitorDailyRecord;
+    patch: Partial<Pick<JanitorDailyRecord, TextField>>;
+  } | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const persistRecord = useCallback(async (
+    targetDocId: string,
+    targetDate: string,
+    targetStaffName: string,
+    baseRecord: JanitorDailyRecord,
+    patch: Partial<JanitorDailyRecord>,
+  ) => {
+    const nextStaffName = patch.staffName || targetStaffName || baseRecord.staffName;
     if (!nextStaffName.trim()) return;
+    const existing = recordsMapRef.current[targetDocId] || baseRecord;
     const next: JanitorDailyRecord = {
-      ...currentRecord,
+      ...existing,
       ...patch,
-      id: docId,
-      date,
+      id: targetDocId,
+      date: targetDate,
       staffName: nextStaffName,
-      staffId: personnelIdByName(supportPeople, nextStaffName) || currentRecord.staffId || '',
+      staffId: personnelIdByName(supportPeopleRef.current, nextStaffName) || existing.staffId || '',
       updatedAt: Date.now(),
     };
-    const updatedMap = { ...recordsMap, [docId]: next };
-    setRecordsMap(updatedMap);
+    const updatedMap = { ...recordsMapRef.current, [targetDocId]: next };
+    recordsMapRef.current = updatedMap;
+    if (mountedRef.current) setRecordsMap(updatedMap);
     try {
       localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(updatedMap));
     } catch { /* ignore */ }
     try {
-      await setDoc(doc(db, 'janitor_tasks', docId), next, { merge: true });
-      setToastMsg('บันทึกข้อมูลการปฏิบัติงานลงระบบแล้ว');
+      await setDoc(doc(db, 'janitor_tasks', targetDocId), next, { merge: true });
+      if (mountedRef.current) setToastMsg('บันทึกข้อมูลการปฏิบัติงานลงระบบแล้ว');
     } catch {
-      setToastMsg('บันทึกในเครื่องแล้ว');
+      if (mountedRef.current) setToastMsg('บันทึกในเครื่องแล้ว');
     }
-    setTimeout(() => setToastMsg(null), 2200);
+    if (mountedRef.current) {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setToastMsg(null);
+      }, 2200);
+    }
+  }, []);
+
+  const flushPendingText = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const pending = pendingRef.current;
+    if (!pending) return;
+    pendingRef.current = null;
+    if (mountedRef.current) setTextDraft({});
+    void persistRecord(pending.docId, pending.date, pending.staffName, pending.baseRecord, pending.patch);
+  }, [persistRecord]);
+
+  // Flush unsaved text edits when switching date/staff or unmounting
+  useEffect(() => {
+    return () => {
+      flushPendingText();
+    };
+  }, [docId, flushPendingText]);
+
+  const updateTextField = (field: TextField, value: string) => {
+    if (pendingRef.current && pendingRef.current.docId !== docId) {
+      flushPendingText();
+    }
+    setTextDraft(prev => ({ ...prev, [field]: value }));
+    pendingRef.current = {
+      docId,
+      date,
+      staffName: selectedStaff,
+      baseRecord: currentRecord,
+      patch: { ...(pendingRef.current?.patch || {}), [field]: value },
+    };
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(() => {
+      flushPendingText();
+    }, 600);
+  };
+
+  const displayRecord: JanitorDailyRecord = useMemo(
+    () => ({ ...currentRecord, ...textDraft }),
+    [currentRecord, textDraft],
+  );
+
+  const saveRecord = async (patch: Partial<JanitorDailyRecord>) => {
+    let mergedPatch: Partial<JanitorDailyRecord> = patch;
+    if (pendingRef.current) {
+      if (pendingRef.current.docId === docId) {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        mergedPatch = { ...pendingRef.current.patch, ...patch };
+        pendingRef.current = null;
+        setTextDraft({});
+      } else {
+        flushPendingText();
+      }
+    }
+    await persistRecord(docId, date, selectedStaff, currentRecord, mergedPatch);
   };
 
   const toggleChecklist = (period: 'morning' | 'afternoon', item: string) => {
@@ -281,7 +380,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
         r.evaluatorComment,
       ]),
     ];
-    downloadCsvReport(`รายงานนักการภารโรง_สัปดาห์_${week[0]}.csv`, rows);
+    downloadCsvReport(`รายงานนักการภารโรง_สัปดาห์_${week[0]}`, rows);
   };
 
   return (
@@ -308,14 +407,17 @@ function JanitorTaskContent({ userName }: { userName: string }) {
             )}
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => {
+                flushPendingText();
+                window.print();
+              }}
               style={{
                 background: '#1E293B', color: 'white', border: 'none',
                 borderRadius: 999, padding: '9px 18px', fontWeight: 800, fontSize: '0.84rem',
                 cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
               }}
             >
-              <Printer size={15} /> พิมพ์ใบตรวจงานนักการ (A4)
+              <Printer size={15} /> {activeTab === 'history' ? 'พิมพ์สรุปรายสัปดาห์ (A4)' : 'พิมพ์ใบตรวจงานนักการ (A4)'}
             </button>
             <button
               type="button"
@@ -433,8 +535,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                   <div>
                     <label style={{ ...lbl, color: '#C2410C' }}>📌 คำสั่งงานช่วงเช้า (โดย ผอ. / หัวหน้างานอาคารสถานที่)</label>
                     <input
-                      value={currentRecord.morningOrder}
-                      onChange={e => saveRecord({ morningOrder: e.target.value })}
+                      value={displayRecord.morningOrder}
+                      onChange={e => updateTextField('morningOrder', e.target.value)}
+                      onBlur={flushPendingText}
                       placeholder="ระบุงานที่มอบหมายเป็นพิเศษในช่วงเช้า..."
                       style={{ ...inp, width: '100%', background: '#FFF7ED', borderColor: '#FDBA74', fontWeight: 700 }}
                     />
@@ -471,8 +574,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     <label style={lbl}>📝 รายละเอียดการปฏิบัติงานช่วงเช้าเพิ่มเติม</label>
                     <textarea
                       rows={2}
-                      value={currentRecord.morningDetail}
-                      onChange={e => saveRecord({ morningDetail: e.target.value })}
+                      value={displayRecord.morningDetail}
+                      onChange={e => updateTextField('morningDetail', e.target.value)}
+                      onBlur={flushPendingText}
                       placeholder="สรุปผลการปฏิบัติงานช่วงเช้า..."
                       style={{ ...inp, width: '100%', resize: 'vertical' }}
                     />
@@ -547,8 +651,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                   <div>
                     <label style={{ ...lbl, color: '#0369A1' }}>📌 คำสั่งงานช่วงบ่าย (โดย ผอ. / หัวหน้างานอาคารสถานที่)</label>
                     <input
-                      value={currentRecord.afternoonOrder}
-                      onChange={e => saveRecord({ afternoonOrder: e.target.value })}
+                      value={displayRecord.afternoonOrder}
+                      onChange={e => updateTextField('afternoonOrder', e.target.value)}
+                      onBlur={flushPendingText}
                       placeholder="ระบุงานที่มอบหมายเป็นพิเศษในช่วงบ่าย..."
                       style={{ ...inp, width: '100%', background: '#F0F9FF', borderColor: '#7DD3FC', fontWeight: 700 }}
                     />
@@ -585,8 +690,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     <label style={lbl}>📝 รายละเอียดการปฏิบัติงานช่วงบ่ายเพิ่มเติม</label>
                     <textarea
                       rows={2}
-                      value={currentRecord.afternoonDetail}
-                      onChange={e => saveRecord({ afternoonDetail: e.target.value })}
+                      value={displayRecord.afternoonDetail}
+                      onChange={e => updateTextField('afternoonDetail', e.target.value)}
+                      onBlur={flushPendingText}
                       placeholder="สรุปผลการปฏิบัติงานช่วงบ่าย..."
                       style={{ ...inp, width: '100%', resize: 'vertical' }}
                     />
@@ -776,16 +882,18 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                 <div>
                   <label style={lbl}>💬 ข้อเสนอแนะ / คำสั่งการเพิ่มเติมจาก ผู้อำนวยการ</label>
                   <input
-                    value={currentRecord.evaluatorComment}
-                    onChange={e => saveRecord({ evaluatorComment: e.target.value })}
+                    value={displayRecord.evaluatorComment}
+                    onChange={e => updateTextField('evaluatorComment', e.target.value)}
+                    onBlur={flushPendingText}
                     style={{ ...inp, width: '100%' }}
                   />
                 </div>
                 <div>
                   <label style={lbl}>👤 ผู้ตรวจประเมิน</label>
                   <input
-                    value={currentRecord.evaluatorName || userName}
-                    onChange={e => saveRecord({ evaluatorName: e.target.value })}
+                    value={'evaluatorName' in textDraft ? (textDraft.evaluatorName ?? '') : (currentRecord.evaluatorName || userName)}
+                    onChange={e => updateTextField('evaluatorName', e.target.value)}
+                    onBlur={flushPendingText}
                     style={{ ...inp, width: '100%', fontWeight: 800 }}
                   />
                 </div>
@@ -876,99 +984,199 @@ function JanitorTaskContent({ userName }: { userName: string }) {
         )}
       </div>
 
-      {/* ================= OFFICIAL A4 PRINT SHEET FOR JANITOR DAILY REPORT ================= */}
+      {/* ================= OFFICIAL A4 PRINT SHEET (DAILY OR WEEKLY BASED ON ACTIVE TAB) ================= */}
       <div className="only-print-janitor print-area">
-        <div style={{ textAlign: 'center', marginBottom: 12 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 58, height: 58, objectFit: 'contain', margin: '0 auto 4px' }}
-          />
-          <div style={{ fontSize: '15pt', fontWeight: 800 }}>
-            แบบรายงานและประเมินผลการปฏิบัติงานของ นักการภารโรงประจำวัน (เช้า - บ่าย)
-          </div>
-          <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
-            {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-          </div>
-          <div style={{ fontSize: '11pt', fontWeight: 700, marginTop: 3 }}>
-            ประจำวันที่ {fmtThai(date)} &nbsp;|&nbsp; ผู้ปฏิบัติงาน: {currentRecord.staffName}
-          </div>
-        </div>
+        {activeTab === 'history' ? (
+          <>
+            <div style={{ textAlign: 'center', marginBottom: 12 }}>
+              <img
+                src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
+                alt="ตราโรงเรียน"
+                style={{ width: 58, height: 58, objectFit: 'contain', margin: '0 auto 4px' }}
+              />
+              <div style={{ fontSize: '15pt', fontWeight: 800 }}>
+                แบบรายงานสรุปการปฏิบัติงานของ นักการภารโรงประจำสัปดาห์
+              </div>
+              <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
+                {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
+              </div>
+              <div style={{ fontSize: '11pt', fontWeight: 700, marginTop: 3 }}>
+                ประจำสัปดาห์ {weekLabel}
+              </div>
+            </div>
 
-        <table className="janitor-print-table" style={{ marginBottom: 14 }}>
-          <thead>
-            <tr>
-              <th style={{ width: '16%' }}>ช่วงเวลา</th>
-              <th style={{ width: '30%' }}>คำสั่งงานที่ได้รับมอบหมาย</th>
-              <th style={{ width: '38%' }}>รายการปฏิบัติงานจริง</th>
-              <th style={{ width: '16%' }}>หลักฐานรูปภาพ</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td style={{ textAlign: 'center', fontWeight: 800 }}>
-                ช่วงเช้า<br />(07:00 - 12:00 น.)
-              </td>
-              <td>{currentRecord.morningOrder}</td>
-              <td>
-                <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
-                  {currentRecord.morningChecklist.map(c => <li key={c}>{c}</li>)}
-                </ul>
-                <div><b>สรุป:</b> {currentRecord.morningDetail}</div>
-              </td>
-              <td style={{ textAlign: 'center' }}>
-                แนบลิงก์รูปภาพ<br /><b>{currentRecord.morningPhotos.length} รูป</b>
-              </td>
-            </tr>
-            <tr>
-              <td style={{ textAlign: 'center', fontWeight: 800 }}>
-                ช่วงบ่าย<br />(13:00 - 16:30 น.)
-              </td>
-              <td>{currentRecord.afternoonOrder}</td>
-              <td>
-                <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
-                  {currentRecord.afternoonChecklist.map(c => <li key={c}>{c}</li>)}
-                </ul>
-                <div><b>สรุป:</b> {currentRecord.afternoonDetail}</div>
-              </td>
-              <td style={{ textAlign: 'center' }}>
-                แนบลิงก์รูปภาพ<br /><b>{currentRecord.afternoonPhotos.length} รูป</b>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+            <table className="janitor-print-table" style={{ marginBottom: 12 }}>
+              <thead>
+                <tr>
+                  <th style={{ width: '11%' }}>วันที่</th>
+                  <th style={{ width: '13%' }}>ผู้ปฏิบัติงาน</th>
+                  <th style={{ width: '24%' }}>ภารกิจช่วงเช้า</th>
+                  <th style={{ width: '24%' }}>ภารกิจช่วงบ่าย</th>
+                  <th style={{ width: '6%' }}>รูป</th>
+                  <th style={{ width: '10%' }}>ผลการตรวจ</th>
+                  <th style={{ width: '12%' }}>คะแนน/ความเห็น</th>
+                </tr>
+              </thead>
+              <tbody>
+                {weekRecords.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: 14 }}>
+                      ยังไม่มีบันทึกการปฏิบัติงานของนักการภารโรงในสัปดาห์นี้
+                    </td>
+                  </tr>
+                ) : (
+                  [...weekRecords]
+                    .sort((a, b) => a.date.localeCompare(b.date))
+                    .map(r => (
+                      <tr key={r.id}>
+                        <td style={{ textAlign: 'center', fontWeight: 700 }}>{fmtThai(r.date)}</td>
+                        <td>{r.staffName}</td>
+                        <td>
+                          <div><b>คำสั่ง:</b> {r.morningOrder || '-'}</div>
+                          <div>
+                            ทำแล้ว {r.morningChecklist?.length || 0} รายการ
+                            {r.morningDetail ? ` · ${r.morningDetail}` : ''}
+                          </div>
+                        </td>
+                        <td>
+                          <div><b>คำสั่ง:</b> {r.afternoonOrder || '-'}</div>
+                          <div>
+                            ทำแล้ว {r.afternoonChecklist?.length || 0} รายการ
+                            {r.afternoonDetail ? ` · ${r.afternoonDetail}` : ''}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          {(r.morningPhotos?.length || 0) + (r.afternoonPhotos?.length || 0)}
+                        </td>
+                        <td style={{ textAlign: 'center' }}>{r.complianceStatus}</td>
+                        <td>
+                          <div style={{ textAlign: 'center', fontWeight: 700 }}>
+                            {r.qualityStars > 0 ? `${r.qualityStars}/5 ดาว` : 'รอประเมิน'}
+                          </div>
+                          {r.evaluatorComment && <div style={{ fontSize: '9.5pt' }}>{r.evaluatorComment}</div>}
+                        </td>
+                      </tr>
+                    ))
+                )}
+              </tbody>
+            </table>
 
-        {/* Evaluation Result Box */}
-        <div style={{ border: '1.5px solid #000', padding: '10px 14px', marginBottom: 22, fontSize: '11pt', lineHeight: 1.7 }}>
-          <div style={{ fontWeight: 800, textDecoration: 'underline', marginBottom: 4 }}>
-            ผลการตรวจประเมินการปฏิบัติงานตามคำสั่ง (โดยผู้บริหารสถานศึกษา)
-          </div>
-          <div>
-            <b>ผลการประเมิน:</b> &nbsp;
-            [ {currentRecord.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '✓' : ' '} ] ปฏิบัติงานได้ตามคำสั่งครบถ้วน &nbsp;&nbsp;
-            [ {currentRecord.complianceStatus === 'ทำได้บางส่วน' ? '✓' : ' '} ] ปฏิบัติได้บางส่วน &nbsp;&nbsp;
-            [ {currentRecord.complianceStatus === 'ไม่ตรงตามคำสั่ง' ? '✓' : ' '} ] ไม่ตรงตามคำสั่ง
-          </div>
-          <div>
-            <b>ระดับคุณภาพความเรียบร้อย:</b> {currentRecord.qualityStars} / 5 ดาว
-          </div>
-          <div>
-            <b>ข้อเสนอแนะ / คำสั่งการของผู้อำนวยการ:</b> {currentRecord.evaluatorComment}
-          </div>
-        </div>
+            <div style={{ border: '1.5px solid #000', padding: '8px 12px', marginBottom: 22, fontSize: '10.5pt', lineHeight: 1.7 }}>
+              <b>สรุปประจำสัปดาห์:</b> บันทึกงาน {weekStats.total} วัน &nbsp;|&nbsp;
+              ปฏิบัติได้ตามคำสั่งครบถ้วน {weekStats.fullPass} วัน &nbsp;|&nbsp;
+              ทำได้บางส่วน {weekStats.partial} วัน &nbsp;|&nbsp;
+              คะแนนเฉลี่ย {weekStats.avgStars !== null ? `${weekStats.avgStars.toFixed(1)} / 5.0 ดาว` : 'ยังไม่ประเมิน'} &nbsp;|&nbsp;
+              รูปภาพหลักฐาน {weekStats.totalPhotos} รูป
+            </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 32, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
-          <div>
-            <div>ลงชื่อ .......................................................... ผู้ปฏิบัติงาน</div>
-            <div style={{ marginTop: 4 }}>({currentRecord.staffName})</div>
-            <div>ตำแหน่ง นักการภารโรง</div>
-          </div>
-          <div>
-            <div>ลงชื่อ .......................................................... ผู้ตรวจประเมิน/รับรอง</div>
-            <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
-            <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-          </div>
-        </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 32, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
+              <div>
+                <div>ลงชื่อ .......................................................... ผู้ปฏิบัติงาน</div>
+                <div style={{ marginTop: 4 }}>({selectedStaff})</div>
+                <div>ตำแหน่ง นักการภารโรง</div>
+              </div>
+              <div>
+                <div>ลงชื่อ .......................................................... ผู้ตรวจประเมิน/รับรอง</div>
+                <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
+                <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={{ textAlign: 'center', marginBottom: 12 }}>
+              <img
+                src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
+                alt="ตราโรงเรียน"
+                style={{ width: 58, height: 58, objectFit: 'contain', margin: '0 auto 4px' }}
+              />
+              <div style={{ fontSize: '15pt', fontWeight: 800 }}>
+                แบบรายงานและประเมินผลการปฏิบัติงานของ นักการภารโรงประจำวัน (เช้า - บ่าย)
+              </div>
+              <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
+                {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
+              </div>
+              <div style={{ fontSize: '11pt', fontWeight: 700, marginTop: 3 }}>
+                ประจำวันที่ {fmtThai(date)} &nbsp;|&nbsp; ผู้ปฏิบัติงาน: {displayRecord.staffName}
+              </div>
+            </div>
+
+            <table className="janitor-print-table" style={{ marginBottom: 14 }}>
+              <thead>
+                <tr>
+                  <th style={{ width: '16%' }}>ช่วงเวลา</th>
+                  <th style={{ width: '30%' }}>คำสั่งงานที่ได้รับมอบหมาย</th>
+                  <th style={{ width: '38%' }}>รายการปฏิบัติงานจริง</th>
+                  <th style={{ width: '16%' }}>หลักฐานรูปภาพ</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                    ช่วงเช้า<br />(07:00 - 12:00 น.)
+                  </td>
+                  <td>{displayRecord.morningOrder}</td>
+                  <td>
+                    <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
+                      {displayRecord.morningChecklist.map(c => <li key={c}>{c}</li>)}
+                    </ul>
+                    <div><b>สรุป:</b> {displayRecord.morningDetail}</div>
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    แนบลิงก์รูปภาพ<br /><b>{displayRecord.morningPhotos.length} รูป</b>
+                  </td>
+                </tr>
+                <tr>
+                  <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                    ช่วงบ่าย<br />(13:00 - 16:30 น.)
+                  </td>
+                  <td>{displayRecord.afternoonOrder}</td>
+                  <td>
+                    <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
+                      {displayRecord.afternoonChecklist.map(c => <li key={c}>{c}</li>)}
+                    </ul>
+                    <div><b>สรุป:</b> {displayRecord.afternoonDetail}</div>
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    แนบลิงก์รูปภาพ<br /><b>{displayRecord.afternoonPhotos.length} รูป</b>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+
+            {/* Evaluation Result Box */}
+            <div style={{ border: '1.5px solid #000', padding: '10px 14px', marginBottom: 22, fontSize: '11pt', lineHeight: 1.7 }}>
+              <div style={{ fontWeight: 800, textDecoration: 'underline', marginBottom: 4 }}>
+                ผลการตรวจประเมินการปฏิบัติงานตามคำสั่ง (โดยผู้บริหารสถานศึกษา)
+              </div>
+              <div>
+                <b>ผลการประเมิน:</b> &nbsp;
+                [ {displayRecord.complianceStatus === 'ตามคำสั่งครบถ้วน' ? '✓' : ' '} ] ปฏิบัติงานได้ตามคำสั่งครบถ้วน &nbsp;&nbsp;
+                [ {displayRecord.complianceStatus === 'ทำได้บางส่วน' ? '✓' : ' '} ] ปฏิบัติได้บางส่วน &nbsp;&nbsp;
+                [ {displayRecord.complianceStatus === 'ไม่ตรงตามคำสั่ง' ? '✓' : ' '} ] ไม่ตรงตามคำสั่ง
+              </div>
+              <div>
+                <b>ระดับคุณภาพความเรียบร้อย:</b> {displayRecord.qualityStars} / 5 ดาว
+              </div>
+              <div>
+                <b>ข้อเสนอแนะ / คำสั่งการของผู้อำนวยการ:</b> {displayRecord.evaluatorComment}
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 32, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
+              <div>
+                <div>ลงชื่อ .......................................................... ผู้ปฏิบัติงาน</div>
+                <div style={{ marginTop: 4 }}>({displayRecord.staffName})</div>
+                <div>ตำแหน่ง นักการภารโรง</div>
+              </div>
+              <div>
+                <div>ลงชื่อ .......................................................... ผู้ตรวจประเมิน/รับรอง</div>
+                <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
+                <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       <style>{`
@@ -989,11 +1197,6 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     </SmartSchoolLayout>
   );
 }
-
-const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
 
 const fmtThai = (iso: string) => {
   const [y, m, d] = iso.split('-').map(Number);

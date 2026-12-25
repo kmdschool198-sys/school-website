@@ -13,7 +13,6 @@ import {
   Sparkles,
   Image as ImageIcon,
   Database,
-  CheckCircle2,
   AlertTriangle,
   Save,
   ArrowUp,
@@ -30,7 +29,7 @@ import {
 } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import {
-  collection, addDoc, getDocs, deleteDoc, doc, orderBy, query,
+  collection, addDoc, getDocs, deleteDoc, deleteField, doc, orderBy, query,
   updateDoc, setDoc, getDoc, writeBatch, onSnapshot
 } from 'firebase/firestore';
 import {
@@ -51,6 +50,7 @@ import PdpaNotice from '../components/PdpaNotice';
 import Toast from '../components/Toast';
 import { DEFAULT_STUDENTS } from '../data/defaultStudents';
 import { SCHOOL_NAME, SCHOOL_ADDRESS, SCHOOL_EMAIL, SCHOOL_PHONE } from '../config/siteLinks';
+import { todayIso } from '../utils/dates';
 import PersonnelSync from '../components/PersonnelSync';
 import BranchPersonnelManager from '../components/BranchPersonnelManager';
 import {
@@ -277,16 +277,13 @@ function Admin() {
   const askConfirm = (message: string, onConfirm: () => void) =>
     setConfirmState({ open: true, message, onConfirm });
 
-  // DB Status
-  const [dbStatus, setDbStatus] = useState<'checking' | 'online' | 'offline'>('checking');
-
   // News
   const [posts, setPosts] = useState<Post[]>([]);
   const [postId, setPostId] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
   const [newContent, setNewContent] = useState('');
   const [newCategory, setNewCategory] = useState('ข่าวประชาสัมพันธ์');
-  const [newDate, setNewDate] = useState(new Date().toISOString().split('T')[0]);
+  const [newDate, setNewDate] = useState(todayIso);
   const [newImageUrl, setNewImageUrl] = useState('');
   const [newImageType, setNewImageType] = useState<'image' | 'pdf'>('image');
   const [newAlbumUrl, setNewAlbumUrl] = useState('');
@@ -338,7 +335,7 @@ function Admin() {
   // Activities
   const [activities, setActivities] = useState<Activity[]>([]);
   const [aId, setAId] = useState<string | null>(null);
-  const [aDate, setADate] = useState(new Date().toISOString().slice(0, 10));
+  const [aDate, setADate] = useState(todayIso);
   const [aEndDate, setAEndDate] = useState('');
   const [aTitle, setATitle] = useState('');
   const [aDesc, setADesc] = useState('');
@@ -446,13 +443,11 @@ function Admin() {
   }, [activeTab, canManageUsers]);
 
   const refreshAll = async () => {
-    setDbStatus('checking');
     try {
       await Promise.all([loadNews(), loadPersonnel(), loadHighlights(), loadActivities(), loadSettings()]);
-      setDbStatus('online');
     } catch (e) {
       console.error(e);
-      setDbStatus('offline');
+      showToast('เชื่อมต่อฐานข้อมูลไม่สำเร็จ', 'error');
     }
   };
 
@@ -525,8 +520,9 @@ function Admin() {
         const isFemale = (n: string) => /เด็กหญิง|น\.ส\.|ด\.ญ\.|นางสาว|นาง/.test(n);
         
         const newRows = data.classes.map(c => {
-          const male = c.students.filter((s: any) => isMale(s.name)).length;
-          const female = c.students.filter((s: any) => isFemale(s.name)).length;
+          const activeStudents = (c.students || []).filter((s: any) => s.status !== 'transferred');
+          const male = activeStudents.filter((s: any) => isMale(s.name)).length;
+          const female = activeStudents.filter((s: any) => isFemale(s.name)).length;
           const existing = studentRows.find(r => r.class === c.label);
           return {
             class: c.label,
@@ -675,7 +671,7 @@ function Admin() {
 
   // ---------- Activities ----------
   const resetActivityForm = () => {
-    setAId(null); setADate(new Date().toISOString().slice(0, 10)); setAEndDate('');
+    setAId(null); setADate(todayIso()); setAEndDate('');
     setATitle(''); setADesc(''); setALoc(''); setATime(''); setAHoliday(false); setAColor('#FF6A01');
   };
 
@@ -683,8 +679,9 @@ function Admin() {
     e.preventDefault();
     setLoading(true);
     try {
+      const trimmedEndDate = aEndDate.trim();
       const data: any = {
-        date: aDate || new Date().toISOString().slice(0, 10),
+        date: aDate || todayIso(),
         title: (aTitle || '').trim(),
         description: (aDesc || '').trim(),
         location: (aLoc || '').trim(),
@@ -692,10 +689,16 @@ function Admin() {
         isHoliday: Boolean(aHoliday),
         color: aColor || '#FF6A01',
       };
-      if (aEndDate) data.endDate = aEndDate.trim();
+      if (trimmedEndDate) data.endDate = trimmedEndDate;
       if (aId) {
-        await setDoc(doc(db, 'activities', aId), data, { merge: true });
-        setActivities(prev => prev.map(a => a.id === aId ? { ...a, ...data } : a));
+        const writeData = trimmedEndDate ? data : { ...data, endDate: deleteField() };
+        await setDoc(doc(db, 'activities', aId), writeData, { merge: true });
+        setActivities(prev => prev.map(a => {
+          if (a.id !== aId) return a;
+          const updated: Activity = { ...a, ...data };
+          if (!trimmedEndDate) delete updated.endDate;
+          return updated;
+        }));
         showToast('อัปเดตกิจกรรมแล้ว', 'success');
       } else {
         const docRef = await addDoc(collection(db, 'activities'), data);
@@ -712,7 +715,7 @@ function Admin() {
   };
 
   const handleEditActivity = (a: Activity) => {
-    setAId(a.id); setADate(a.date || new Date().toISOString().slice(0, 10)); setAEndDate(a.endDate || '');
+    setAId(a.id); setADate(a.date || todayIso()); setAEndDate(a.endDate || '');
     setATitle(a.title || ''); setADesc(a.description || ''); setALoc(a.location || '');
     setATime(a.time || ''); setAHoliday(!!a.isHoliday); setAColor(a.color || '#FF6A01');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -799,7 +802,7 @@ function Admin() {
     setPostId(null); setNewTitle(''); setNewContent(''); setNewImageUrl(''); setNewImageType('image'); 
     setNewAlbumUrl(''); setNewTiktokUrl(''); setNewFacebookUrl(''); setNewWebsiteUrl(''); setNewDocumentUrl('');
     setNewCategory('ข่าวประชาสัมพันธ์');
-    setNewDate(new Date().toISOString().split('T')[0]);
+    setNewDate(todayIso());
     setShowAdvancedPostFields(false);
   };
 
@@ -818,7 +821,7 @@ function Admin() {
         facebookUrl: (newFacebookUrl || '').trim(),
         websiteUrl: (newWebsiteUrl || '').trim(),
         documentUrl: (newDocumentUrl || '').trim(),
-        date: newDate || new Date().toISOString().split('T')[0],
+        date: newDate || todayIso(),
         childMediaConsent: Boolean(childMediaConsentOk),
       };
       if (postId) {
@@ -917,7 +920,7 @@ function Admin() {
     setNewTitle(p.title || '');
     setNewContent(p.content || '');
     setNewCategory(p.category || 'ข่าวประชาสัมพันธ์');
-    setNewDate(p.date || new Date().toISOString().split('T')[0]);
+    setNewDate(p.date || todayIso());
     setNewImageUrl(p.imageUrl || '');
     setNewImageType(p.imageType || 'image');
     setNewAlbumUrl(p.albumUrl || '');
@@ -1342,26 +1345,17 @@ function Admin() {
   return (
     <SmartSchoolLayout pageTitle="จัดการเว็บไซต์ (ผู้ดูแลระบบ)">
       <div className="admin-main">
-        {/* Account and connection: this page signs in with the school Google account (website admin rights) */}
-        <div className="admin-topbar">
-          {currentStaff && (
+        {/* Account info: SmartSchoolLayout already renders the Online badge and logout button */}
+        {currentStaff && (
+          <div className="admin-topbar">
             <div className="admin-topbar-user">
               <ShieldCheck size={16} color="#C2410C" />
               <strong>{currentStaff.name}</strong>
               <span>{currentStaff.email}</span>
               <span className="admin-role-badge">{roleLabel(currentStaff.role)}</span>
             </div>
-          )}
-          <div className="admin-topbar-status">
-            {dbStatus === 'online' && <CheckCircle2 size={16} color="#16A34A" />}
-            {dbStatus === 'offline' && <AlertTriangle size={16} color="#DC2626" />}
-            {dbStatus === 'checking' && <Database size={16} color="#C2410C" />}
-            Firestore {dbStatus === 'online' ? 'เชื่อมต่อแล้ว' : dbStatus === 'offline' ? 'ออฟไลน์' : 'กำลังตรวจสอบ...'}
           </div>
-          <button onClick={handleLogout} className="btn btn-outline-danger btn-sm rounded-3 d-flex align-items-center gap-2" aria-label="ออกจากระบบจัดการเว็บไซต์">
-            <LogOut size={14} /> ออกจากระบบ
-          </button>
-        </div>
+        )}
 
         <nav className="admin-tabs" aria-label="ส่วนจัดการเว็บไซต์">
           {navGroups.map(group => (
@@ -1382,7 +1376,7 @@ function Admin() {
           ))}
         </nav>
         <p className="admin-tabs-note">
-          งานประจำของครู (เช็คชื่อ คะแนน ตารางสอน รายชื่อนักเรียน ชุมนุม) อยู่ที่ <a href="/teacher-hub">ระบบครู</a> · หน้านี้สำหรับเนื้อหาเว็บไซต์และสิทธิ์ผู้ใช้
+          งานประจำของครู (เช็คชื่อ คะแนน ตารางสอน รายชื่อนักเรียน ชุมนุม) อยู่ที่ <Link to="/teacher-hub">ระบบครู</Link> · หน้านี้สำหรับเนื้อหาเว็บไซต์และสิทธิ์ผู้ใช้
         </p>
 
         <header className="mb-4">
@@ -2014,7 +2008,14 @@ function Admin() {
                     </div>
                     <div className="col-md-6">
                       <label className="small fw-bold mb-1">ถึงวันที่ (ถ้าหลายวัน)</label>
-                      <input type="date" className="form-control" value={aEndDate} onChange={e => setAEndDate(e.target.value)} />
+                      <div className="input-group">
+                        <input type="date" className="form-control" value={aEndDate} onChange={e => setAEndDate(e.target.value)} />
+                        {aEndDate && (
+                          <button type="button" className="btn btn-outline-secondary" onClick={() => setAEndDate('')} title="ล้างวันที่สิ้นสุด" aria-label="ล้างวันที่สิ้นสุด">
+                            <X size={14} />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div className="mb-3">

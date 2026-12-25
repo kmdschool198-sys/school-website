@@ -8,7 +8,9 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
 import { downloadCsvReport, makeReportRows } from '../utils/csvReport';
-import { SCHOOL_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 
 const COLOR = '#FF6A01';
 
@@ -24,6 +26,7 @@ export default function SchoolStatsReportPage() {
 
 function App({ userName, onLogout }: { userName: string; onLogout: () => void }) {
   const { classes: availableClasses } = useSchoolRoster();
+  const { holidays, schoolDays } = useSchoolDays();
   const [month, setMonth] = useState(thisMonthStr());
   const [attendanceDocs, setAttendanceDocs] = useState<AttDoc[]>([]);
   const [loading, setLoading] = useState(false);
@@ -54,12 +57,22 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
       });
   }, [month]);
 
+  // Exclude empty attendance docs (records: {}) and closed school days
+  const validAttendanceDocs = useMemo(
+    () => attendanceDocs.filter(d =>
+      !!d.date
+      && Object.keys(d.records || {}).length > 0
+      && resolveSchoolDay(d.date, schoolDays, holidays).open
+    ),
+    [attendanceDocs, schoolDays, holidays],
+  );
+
   // Calculations per class
   const classStats = useMemo(() => {
     return availableClasses.map(c => {
-      const classDocs = attendanceDocs.filter(d => d.classId === c.id);
+      const classDocs = validAttendanceDocs.filter(d => d.classId === c.id);
       const studentCount = c.students.length;
-      const checkedDays = classDocs.length;
+      const checkedDays = new Set(classDocs.map(d => d.date)).size;
       
       let totalPresent = 0;
       let totalAbsent = 0;
@@ -95,7 +108,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
         totalBrush
       };
     });
-  }, [availableClasses, attendanceDocs]);
+  }, [availableClasses, validAttendanceDocs]);
 
   // School-wide summaries (weighted attendance rate and real sum averages)
   const schoolSummary = useMemo(() => {
@@ -106,7 +119,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
     
     let sumPresentAll = 0;
     let sumCheckedRecordsAll = 0;
-    attendanceDocs.forEach(d => {
+    validAttendanceDocs.forEach(d => {
       Object.values(d.records || {}).forEach((r: any) => {
         if (r.status === 'present' || r.status === 'absent' || r.status === 'leave') {
           sumCheckedRecordsAll += 1;
@@ -131,7 +144,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
       totalMilk,
       totalBrush
     };
-  }, [classStats, attendanceDocs]);
+  }, [classStats, validAttendanceDocs]);
 
   const [yearStr, monStr] = month.split('-');
   const yearNum = Number(yearStr);
@@ -176,7 +189,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
             <div style={{ fontSize: '1.3rem', fontWeight: 900 }}>📊 รายงานสถิติภาพรวมประจำเดือน</div>
             <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>จัดเตรียมพิมพ์เสนอ ผอ. · {userName}</div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <input type="month" value={month} onChange={e => setMonth(e.target.value)} style={inp} />
             <button onClick={() => window.print()} style={btnPrint}>
               <Printer size={15} /> พิมพ์รายงาน
@@ -322,7 +335,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           </div>
           <div>
             <p>ลงชื่อ .............................................................. ผู้รับรองรายงาน</p>
-            <p style={{ marginTop: 6 }}>(นายปรัชญา ปรางค์ชัยภูมิ)</p>
+            <p style={{ marginTop: 6 }}>({DIRECTOR_NAME})</p>
             <p style={{ marginTop: 4 }}>ผู้อำนวยการ{SCHOOL_NAME}</p>
           </div>
         </div>

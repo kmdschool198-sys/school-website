@@ -1,11 +1,15 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, query, orderBy, where, getDocs } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, orderBy, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, X, MapPin, Clock, AlertCircle, Image as ImageIcon, FileText, Link as LinkIcon, Newspaper, Images } from 'lucide-react';
 import Header from '../components/Header';
 import Footer from '../components/Footer';
 import DriveImage from '../components/DriveImage';
 import { DEFAULT_ACTIVITIES, COLOR_ACTIVITY } from '../data/defaultActivities';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
+import { useTeacherAuth } from '../utils/teacherAuth';
+import { todayIso } from '../utils/dates';
 
 interface Post {
   id: string;
@@ -36,6 +40,7 @@ export interface Activity {
 
 const THAI_MONTHS = ['มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'];
 const THAI_DAYS = ['อา','จ','อ','พ','พฤ','ศ','ส'];
+const MAX_RANGE_DAYS = 366;
 
 const fmt = (d: Date) => {
   const y = d.getFullYear();
@@ -44,36 +49,56 @@ const fmt = (d: Date) => {
   return `${y}-${m}-${day}`;
 };
 
+function parseLocalDate(iso: string | undefined): Date | null {
+  if (!iso) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mon = Number(m[2]);
+  const day = Number(m[3]);
+  const d = new Date(y, mon - 1, day);
+  if (d.getFullYear() !== y || d.getMonth() !== mon - 1 || d.getDate() !== day) return null;
+  return d;
+}
+
 export default function CalendarPage() {
-  const today = new Date();
-  const [year, setYear] = useState(today.getFullYear());
-  const [month, setMonth] = useState(today.getMonth()); // 0-11
+  const auth = useTeacherAuth();
+  const signedIn = auth.authed;
+  const todayStr = todayIso();
+  const todayParts = todayStr.split('-').map(Number);
+  const [year, setYear] = useState(todayParts[0]);
+  const [month, setMonth] = useState(todayParts[1] - 1); // 0-11
   const [activities, setActivities] = useState<Activity[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [attStats, setAttStats] = useState<{ classId: string; label: string; p: number; a: number; l: number; tot: number }[] | null>(null);
   const [attLoading, setAttLoading] = useState(false);
 
-  // Load attendance stats for the selected date
+  const { holidays, schoolDays } = useSchoolDays();
+
+  // Load attendance stats for the selected date ONLY when signed in as staff
   useEffect(() => {
-    if (!selectedDate) { setAttStats(null); return; }
+    if (!selectedDate || !signedIn) {
+      setAttStats(null);
+      setAttLoading(false);
+      return;
+    }
+    let alive = true;
     setAttLoading(true);
     (async () => {
       try {
-        // Get class roster (label lookup)
-        const rosterSnap = await getDocs(query(collection(db, 'config')));
+        // Read attendance_classes directly (instead of scanning entire config collection)
+        const rosterDoc = await getDoc(doc(db, 'config', 'attendance_classes'));
         let classes: Array<{ classId: string; label: string }> = [];
-        rosterSnap.forEach(d => {
-          if (d.id === 'attendance_classes') {
-            const data = d.data() as any;
-            if (Array.isArray(data.classes)) classes = data.classes.map((c: any) => ({ classId: c.classId, label: c.label }));
-          }
-        });
+        if (rosterDoc.exists()) {
+          const data = rosterDoc.data() as any;
+          if (Array.isArray(data.classes)) classes = data.classes.map((c: any) => ({ classId: c.classId, label: c.label }));
+        }
         const labelMap = new Map(classes.map(c => [c.classId, c.label]));
 
         const q = query(collection(db, 'attendance'), where('date', '==', selectedDate));
         const snap = await getDocs(q);
-        const stats: typeof attStats = [];
+        const stats: NonNullable<typeof attStats> = [];
         snap.forEach(d => {
           const data = d.data() as any;
           let p = 0, a = 0, l = 0;
@@ -82,36 +107,54 @@ export default function CalendarPage() {
             else if (r.status === 'absent') a++;
             else if (r.status === 'leave') l++;
           });
-          if (p + a + l > 0) stats!.push({
+          if (p + a + l > 0) stats.push({
             classId: data.classId, label: labelMap.get(data.classId) || data.classId,
             p, a, l, tot: p + a + l,
           });
         });
-        stats!.sort((x, y) => x.label.localeCompare(y.label, 'th'));
-        setAttStats(stats);
-      } catch (e) { console.error(e); setAttStats([]); }
-      finally { setAttLoading(false); }
+        stats.sort((x, y) => x.label.localeCompare(y.label, 'th'));
+        if (alive) setAttStats(stats);
+      } catch (e) {
+        console.error('Calendar: failed to load attendance stats', e);
+        if (alive) setAttStats([]);
+      } finally {
+        if (alive) setAttLoading(false);
+      }
     })();
-  }, [selectedDate]);
+    return () => { alive = false; };
+  }, [selectedDate, signedIn]);
 
   useEffect(() => {
     const q = query(collection(db, 'activities'), orderBy('date', 'asc'));
-    const unsub = onSnapshot(q, snap => {
-      const arr: Activity[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      // Merge with defaults: Firestore data overrides defaults with same id
-      const fireIds = new Set(arr.map(a => a.id));
-      const merged = [...DEFAULT_ACTIVITIES.filter(a => !fireIds.has(a.id)), ...arr];
-      // Apply default activity color (blue) if user didn't pick one
-      merged.forEach(a => { if (!a.color && !a.isHoliday) a.color = COLOR_ACTIVITY; });
-      merged.sort((a, b) => a.date.localeCompare(b.date));
-      setActivities(merged);
-    });
-    const unsubPosts = onSnapshot(collection(db, 'posts'), snap => {
-      const arr: Post[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setPosts(arr);
-    });
+    const unsub = onSnapshot(
+      q,
+      snap => {
+        const arr: Activity[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        // Merge with defaults: Firestore data overrides defaults with same id
+        const fireIds = new Set(arr.map(a => a.id));
+        const merged = [...DEFAULT_ACTIVITIES.filter(a => !fireIds.has(a.id)), ...arr];
+        // Apply default activity color (blue) if user didn't pick one
+        merged.forEach(a => { if (!a.color && !a.isHoliday) a.color = COLOR_ACTIVITY; });
+        merged.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+        setActivities(merged);
+      },
+      err => {
+        console.error('Calendar: failed to load activities', err);
+        setActivities([...DEFAULT_ACTIVITIES]);
+      },
+    );
+    const unsubPosts = onSnapshot(
+      collection(db, 'posts'),
+      snap => {
+        const arr: Post[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        setPosts(arr);
+      },
+      err => {
+        console.error('Calendar: failed to load posts', err);
+      },
+    );
     return () => { unsub(); unsubPosts(); };
   }, []);
 
@@ -121,13 +164,16 @@ export default function CalendarPage() {
     return map;
   }, [posts]);
 
-  // Group by date
+  // Group by date (local YYYY-MM-DD parsing, capped at 366 days so bad endDate can't freeze the tab)
   const byDate = useMemo(() => {
     const map: Record<string, Activity[]> = {};
     activities.forEach(a => {
-      const start = new Date(a.date);
-      const end = a.endDate ? new Date(a.endDate) : start;
-      for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+      const start = parseLocalDate(a.date);
+      if (!start) return;
+      const parsedEnd = parseLocalDate(a.endDate);
+      const end = parsedEnd && parsedEnd >= start ? parsedEnd : start;
+      let steps = 0;
+      for (let d = new Date(start); d <= end && steps < MAX_RANGE_DAYS; d.setDate(d.getDate() + 1), steps++) {
         const k = fmt(d);
         (map[k] = map[k] || []).push(a);
       }
@@ -151,13 +197,19 @@ export default function CalendarPage() {
     if (month === 11) { setMonth(0); setYear(year + 1); }
     else setMonth(month + 1);
   };
-  const goToday = () => { setMonth(today.getMonth()); setYear(today.getFullYear()); setSelectedDate(fmt(today)); };
+  const goToday = () => {
+    const [ty, tm] = todayIso().split('-').map(Number);
+    setMonth(tm - 1);
+    setYear(ty);
+    setSelectedDate(todayIso());
+  };
 
-  const todayStr = fmt(today);
   const selectedActs = selectedDate ? (byDate[selectedDate] || []) : [];
   const selectedPosts = selectedDate ? (postsByDate[selectedDate] || []) : [];
+  const selectedDayInfo = selectedDate ? resolveSchoolDay(selectedDate, schoolDays, holidays) : null;
+  const selectedOverride = selectedDate ? schoolDays[selectedDate] : undefined;
   const upcoming = activities
-    .filter(a => a.date >= todayStr)
+    .filter(a => (a.date || '') >= todayStr)
     .slice(0, 6);
 
   return (
@@ -170,7 +222,7 @@ export default function CalendarPage() {
             <CalendarIcon size={28} />
             <h1 style={{ margin: 0, fontSize: '2.5rem', fontWeight: 900 }}>ปฏิทินการปฏิบัติงาน</h1>
           </div>
-          <p style={{ opacity: 0.9, fontSize: '1.05rem', margin: 0 }}>คลิกวันที่เพื่อดูกิจกรรม / วันหยุด แอดมินเพิ่มกิจกรรมใหม่ได้ผ่านระบบหลังบ้าน</p>
+          <p style={{ opacity: 0.9, fontSize: '1.05rem', margin: 0 }}>คลิกวันที่เพื่อดูกิจกรรม / วันหยุด และประกาศเปิด-ปิดเรียนของโรงเรียน</p>
         </div>
       </section>
 
@@ -196,26 +248,29 @@ export default function CalendarPage() {
                 const dateStr = fmt(new Date(year, month, d));
                 const acts = byDate[dateStr] || [];
                 const dayPosts = postsByDate[dateStr] || [];
-                const hasHoliday = acts.some(a => a.isHoliday);
+                const resolved = resolveSchoolDay(dateStr, schoolDays, holidays);
+                const isMakeupOpen = resolved.reason === 'override' && resolved.open;
+                const isClosedHoliday = !resolved.open && resolved.reason !== 'weekend';
                 const isToday = dateStr === todayStr;
                 const isSelected = dateStr === selectedDate;
                 return (
-                  <button key={i} onClick={() => setSelectedDate(dateStr)} style={{
+                  <button key={i} onClick={() => setSelectedDate(dateStr)} title={resolved.label} style={{
                     aspectRatio: '1', borderRadius: '12px', position: 'relative',
                     background: isSelected ? 'linear-gradient(135deg,#FF6A01,#FB923C)' :
-                      hasHoliday ? '#FEE2E2' :
+                      isMakeupOpen ? '#DBEAFE' :
+                      isClosedHoliday ? '#FEE2E2' :
                       acts.length > 0 ? '#FFF7ED' : '#FAFAFA',
-                    color: isSelected ? 'white' : hasHoliday ? '#B91C1C' : '#0F172A',
+                    color: isSelected ? 'white' : isMakeupOpen ? '#1E40AF' : isClosedHoliday ? '#B91C1C' : '#0F172A',
                     fontWeight: 700, cursor: 'pointer', padding: '6px',
                     display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between',
-                    border: isToday && !isSelected ? '2px solid #FF6A01' : '2px solid transparent',
+                    border: isToday && !isSelected ? '2px solid #FF6A01' : isMakeupOpen && !isSelected ? '1px solid #93C5FD' : '2px solid transparent',
                     transition: 'transform 0.15s ease',
                   }}
                     onMouseOver={e => (e.currentTarget.style.transform = 'scale(1.05)')}
                     onMouseOut={e => (e.currentTarget.style.transform = 'scale(1)')}
                   >
                     <span style={{ fontSize: '0.95rem' }}>{d}</span>
-                    {(acts.length > 0 || dayPosts.length > 0) && (() => {
+                    {(acts.length > 0 || dayPosts.length > 0 || isClosedHoliday || isMakeupOpen) && (() => {
                       const hasActivity = acts.some(a => !a.isHoliday);
                       const hasAlbum = dayPosts.some(p => p.albumUrl || (p.imageUrl && p.imageType !== 'pdf'));
                       const hasPdf = dayPosts.some(p => (p.imageUrl && p.imageType === 'pdf') || p.documentUrl);
@@ -223,7 +278,8 @@ export default function CalendarPage() {
                       const hasNews = dayPosts.length > 0 && !hasAlbum && !hasPdf && !hasLink;
                       return (
                         <div style={{ display: 'flex', gap: '2px', flexWrap: 'wrap', justifyContent: 'center', fontSize: '0.7rem', lineHeight: 1 }}>
-                          {hasHoliday && <span title="วันหยุด">🚫</span>}
+                          {isMakeupOpen && <span title={resolved.label}>🏫</span>}
+                          {isClosedHoliday && <span title={resolved.label}>🚫</span>}
                           {hasActivity && <span title="กิจกรรม">📌</span>}
                           {hasNews && <span title="ข่าว/ประชาสัมพันธ์">📣</span>}
                           {hasAlbum && <span title="ภาพ/อัลบั้ม">🖼️</span>}
@@ -239,7 +295,8 @@ export default function CalendarPage() {
 
             <div style={{ display: 'flex', gap: '14px', marginTop: '1.5rem', flexWrap: 'wrap', fontSize: '0.8rem', color: '#64748B', alignItems: 'center' }}>
               <span>📌 กิจกรรม</span>
-              <span>🚫 วันหยุด</span>
+              <span>🚫 วันหยุด / ปิดเรียน</span>
+              <span>🏫 เปิดเรียนชดเชย</span>
               <span>📣 ข่าว/ประชาสัมพันธ์</span>
               <span>🖼️ ภาพ/อัลบั้ม</span>
               <span>📄 PDF</span>
@@ -274,58 +331,74 @@ export default function CalendarPage() {
               <X size={18} color="#FF6A01" />
             </button>
             <div style={{ color: '#FF6A01', fontWeight: 800, fontSize: '0.85rem', textTransform: 'uppercase', letterSpacing: '2px', marginBottom: '4px' }}>วันที่</div>
-            <h3 style={{ fontWeight: 900, color: '#0F172A', marginBottom: '1.5rem' }}>{selectedDate}</h3>
+            <h3 style={{ fontWeight: 900, color: '#0F172A', marginBottom: '1rem' }}>{selectedDate}</h3>
 
-            {/* Attendance stats for this date */}
-            <div style={{ marginBottom: '1.25rem', padding: '14px', background: '#FFF7ED', border: '1px solid #FFEDD5', borderRadius: '14px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-                <span style={{ fontSize: '1.1rem' }}>📋</span>
-                <div style={{ fontWeight: 800, color: '#7C2D12', fontSize: '0.95rem' }}>สถิติการเช็คชื่อ</div>
+            {/* School open/closed status banner from school_calendar + holidays */}
+            {selectedDayInfo && (selectedOverride || !selectedDayInfo.open) && (
+              <div style={{
+                marginBottom: '1.1rem', padding: '12px 14px', borderRadius: '14px',
+                background: selectedDayInfo.open ? '#DBEAFE' : '#FEE2E2',
+                border: `1px solid ${selectedDayInfo.open ? '#93C5FD' : '#FCA5A5'}`,
+                color: selectedDayInfo.open ? '#1E40AF' : '#991B1B',
+                fontWeight: 800, fontSize: '0.9rem',
+              }}>
+                {selectedDayInfo.open ? '🏫 เปิดเรียนกรณีพิเศษ / ชดเชย: ' : '🚫 ปิดเรียน (วันหยุด): '}
+                {selectedDayInfo.label}
               </div>
-              {attLoading ? (
-                <div style={{ color: '#94A3B8', fontSize: '0.85rem' }}>กำลังโหลด…</div>
-              ) : !attStats || attStats.length === 0 ? (
-                <div style={{ color: '#94A3B8', fontSize: '0.85rem' }}>ยังไม่มีการเช็คชื่อในวันนี้</div>
-              ) : (
-                <>
-                  {/* Total summary */}
-                  {(() => {
-                    const tp = attStats.reduce((s, x) => s + x.p, 0);
-                    const ta = attStats.reduce((s, x) => s + x.a, 0);
-                    const tl = attStats.reduce((s, x) => s + x.l, 0);
-                    const tot = tp + ta + tl;
-                    const pct = tot ? Math.round((tp / tot) * 100) : 0;
-                    return (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 6, marginBottom: 10 }}>
-                        <Mini label="มา" value={tp} color="#FF6A01" />
-                        <Mini label="ขาด" value={ta} color="#EF4444" />
-                        <Mini label="ลา" value={tl} color="#F59E0B" />
-                        <Mini label={`${pct}%`} value={tot} color="#0F172A" sub="รวม" />
-                      </div>
-                    );
-                  })()}
-                  {/* Per class */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {attStats.map(s => (
-                      <div key={s.classId} style={{
-                        background: 'white', borderRadius: 10, padding: '8px 12px',
-                        display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.82rem',
-                      }}>
-                        <span style={{ fontWeight: 800, color: '#0F172A', minWidth: 60 }}>{s.label}</span>
-                        <div style={{ flex: 1, display: 'flex', height: 16, borderRadius: 8, overflow: 'hidden', background: '#F1F5F9' }}>
-                          {s.p > 0 && <div style={{ width: `${(s.p / s.tot) * 100}%`, background: '#FF6A01' }} />}
-                          {s.a > 0 && <div style={{ width: `${(s.a / s.tot) * 100}%`, background: '#EF4444' }} />}
-                          {s.l > 0 && <div style={{ width: `${(s.l / s.tot) * 100}%`, background: '#F59E0B' }} />}
+            )}
+
+            {/* Attendance stats for this date — visible ONLY for signed-in staff */}
+            {signedIn && (
+              <div style={{ marginBottom: '1.25rem', padding: '14px', background: '#FFF7ED', border: '1px solid #FFEDD5', borderRadius: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                  <span style={{ fontSize: '1.1rem' }}>📋</span>
+                  <div style={{ fontWeight: 800, color: '#7C2D12', fontSize: '0.95rem' }}>สถิติการเช็คชื่อ</div>
+                </div>
+                {attLoading ? (
+                  <div style={{ color: '#94A3B8', fontSize: '0.85rem' }}>กำลังโหลด…</div>
+                ) : !attStats || attStats.length === 0 ? (
+                  <div style={{ color: '#94A3B8', fontSize: '0.85rem' }}>ยังไม่มีการเช็คชื่อในวันนี้</div>
+                ) : (
+                  <>
+                    {/* Total summary */}
+                    {(() => {
+                      const tp = attStats.reduce((s, x) => s + x.p, 0);
+                      const ta = attStats.reduce((s, x) => s + x.a, 0);
+                      const tl = attStats.reduce((s, x) => s + x.l, 0);
+                      const tot = tp + ta + tl;
+                      const pct = tot ? Math.round((tp / tot) * 100) : 0;
+                      return (
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 6, marginBottom: 10 }}>
+                          <Mini label="มา" value={tp} color="#FF6A01" />
+                          <Mini label="ขาด" value={ta} color="#EF4444" />
+                          <Mini label="ลา" value={tl} color="#F59E0B" />
+                          <Mini label={`${pct}%`} value={tot} color="#0F172A" sub="รวม" />
                         </div>
-                        <span style={{ color: '#64748B', fontWeight: 700, minWidth: 60, textAlign: 'right' }}>
-                          {s.p}/{s.tot}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
+                      );
+                    })()}
+                    {/* Per class */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {attStats.map(s => (
+                        <div key={s.classId} style={{
+                          background: 'white', borderRadius: 10, padding: '8px 12px',
+                          display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.82rem',
+                        }}>
+                          <span style={{ fontWeight: 800, color: '#0F172A', minWidth: 60 }}>{s.label}</span>
+                          <div style={{ flex: 1, display: 'flex', height: 16, borderRadius: 8, overflow: 'hidden', background: '#F1F5F9' }}>
+                            {s.p > 0 && <div style={{ width: `${(s.p / s.tot) * 100}%`, background: '#FF6A01' }} />}
+                            {s.a > 0 && <div style={{ width: `${(s.a / s.tot) * 100}%`, background: '#EF4444' }} />}
+                            {s.l > 0 && <div style={{ width: `${(s.l / s.tot) * 100}%`, background: '#F59E0B' }} />}
+                          </div>
+                          <span style={{ color: '#64748B', fontWeight: 700, minWidth: 60, textAlign: 'right' }}>
+                            {s.p}/{s.tot}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
             {selectedActs.length === 0 && selectedPosts.length === 0 ? (
               <div style={{ padding: '2rem', background: '#FAFAFA', borderRadius: '16px', textAlign: 'center', color: '#94A3B8' }}>

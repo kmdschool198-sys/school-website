@@ -1,12 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
 import {
-  doc, onSnapshot, getDoc, getDocs, collection, writeBatch, query, where,
-  type DocumentData, type QuerySnapshot,
+  doc, onSnapshot, getDoc, getDocs, collection, writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { buildSeedRosters } from '../utils/useSchoolRoster';
-import { Trash2, UserPlus, Upload, Download, RefreshCw, Save } from 'lucide-react';
+import { UserMinus, RotateCcw, ChevronDown, ChevronRight, UserPlus, Upload, Download, RefreshCw, Save } from 'lucide-react';
 import { PageLoading } from './PageState';
+import { toast } from './GlobalToast';
+import { todayIso } from '../utils/dates';
 import type { ResultAnnouncement } from '../data/results';
 import {
   buildStudentCountRows,
@@ -21,8 +22,65 @@ import {
   type StudentCountRow,
 } from '../utils/studentRosterSync';
 
-type Student = RosterStudent;
-type ClassRoster = RosterClass;
+type Student = RosterStudent & {
+  status?: 'active' | 'transferred';
+  exitDate?: string;
+};
+type ClassRoster = Omit<RosterClass, 'students'> & {
+  students: Student[];
+};
+
+const BATCH_LIMIT = 400;
+
+async function commitChunkedBatch(ops: Array<(batch: ReturnType<typeof writeBatch>) => void>) {
+  for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+    const batch = writeBatch(db);
+    for (const op of ops.slice(i, i + BATCH_LIMIT)) {
+      op(batch);
+    }
+    await batch.commit();
+  }
+}
+
+const isArchived = (s: Student) => s.status === 'transferred';
+const isIncompleteRow = (s: Student) => !isArchived(s) && (!String(s.name || '').trim() || !String(s.code || '').trim());
+const activeOnly = (list: ClassRoster[]): ClassRoster[] =>
+  list.map(cls => ({ ...cls, students: cls.students.filter(s => !isArchived(s)) }));
+
+const sanitizeForSave = (list: ClassRoster[]): ClassRoster[] =>
+  list.map(cls => ({
+    classId: cls.classId,
+    label: cls.label,
+    students: (cls.students || [])
+      .filter(s => !isIncompleteRow(s))
+      .map(s => {
+        const clean: Student = {
+          id: String(s.id || '').trim() || `${cls.classId}_s${Date.now()}`,
+          code: String(s.code || '').trim(),
+          name: String(s.name || '').trim(),
+          emoji: String(s.emoji || '🧒').trim(),
+        };
+        if (s.status === 'transferred') {
+          clean.status = 'transferred';
+          if (s.exitDate) clean.exitDate = s.exitDate;
+        }
+        return clean;
+      }),
+  }));
+
+const rosterSignature = (list: ClassRoster[]) =>
+  JSON.stringify(list.map(c => ({
+    classId: c.classId,
+    label: c.label,
+    students: c.students.map(s => ({
+      id: s.id,
+      code: s.code || '',
+      name: s.name,
+      emoji: s.emoji || '',
+      status: s.status || '',
+      exitDate: s.exitDate || '',
+    })),
+  })));
 
 const seedClasses = (): ClassRoster[] => {
   return buildSeedRosters().map(r => ({
@@ -43,23 +101,46 @@ export default function RosterManager() {
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const isDirtyRef = useRef(false);
+  const hasIncompleteRef = useRef(false);
+  const lastSavedRef = useRef<ClassRoster[]>(sanitizeForSave(classes));
+
+  const incompleteCount = classes.reduce(
+    (sum, c) => sum + c.students.filter(isIncompleteRow).length,
+    0,
+  );
 
   useEffect(() => {
     isDirtyRef.current = isDirty;
   }, [isDirty]);
 
   useEffect(() => {
-    return onSnapshot(doc(db, 'config', 'attendance_classes'), snap => {
-      if (snap.exists()) {
-        const d = snap.data() as { classes: ClassRoster[] };
-        if (d.classes?.length) {
-          if (isDirtyRef.current) return;
-          // keep the saved class ids: attendance history is keyed by them
-          setClasses(prev => mergeSavedRoster(prev, d.classes));
+    hasIncompleteRef.current = incompleteCount > 0;
+  }, [incompleteCount]);
+
+  useEffect(() => {
+    return onSnapshot(
+      doc(db, 'config', 'attendance_classes'),
+      snap => {
+        if (snap.exists()) {
+          const d = snap.data() as { classes: ClassRoster[] };
+          if (d.classes?.length) {
+            if (isDirtyRef.current || hasIncompleteRef.current) return;
+            // keep the saved class ids: attendance history is keyed by them
+            setClasses(prev => {
+              const merged = mergeSavedRoster(prev, d.classes) as ClassRoster[];
+              lastSavedRef.current = sanitizeForSave(merged);
+              return merged;
+            });
+          }
         }
+      },
+      err => {
+        console.error('[RosterManager] onSnapshot error:', err);
+        toast.error('โหลดรายชื่อนักเรียนไม่สำเร็จ: ' + (err?.message || err));
       }
-    });
+    );
   }, []);
 
   useEffect(() => {
@@ -71,28 +152,38 @@ export default function RosterManager() {
   useEffect(() => {
     if (!isDirty) return;
     const timer = setTimeout(() => {
-      save(classes);
+      save(classes, false, true);
     }, 1500);
     return () => clearTimeout(timer);
   }, [classes, isDirty]);
 
   const current = classes.find(c => c.classId === classId);
+  const activeStudents = current ? current.students.filter(s => !isArchived(s)) : [];
+  const archivedStudents = current ? current.students.filter(isArchived) : [];
 
-  const save = async (nextToSave?: ClassRoster[], forceSync = false) => {
+  const save = async (nextToSave?: ClassRoster[], forceSync = false, isAutoSave = false) => {
     const rawTarget = nextToSave || classes;
-    const cleanClasses: ClassRoster[] = rawTarget.map(cls => ({
-      classId: cls.classId,
-      label: cls.label,
-      students: (cls.students || []).map(s => ({
-        id: String(s.id || '').trim() || `${cls.classId}_s${Date.now()}`,
-        code: String(s.code || '').trim(),
-        name: String(s.name || '').trim(),
-        emoji: String(s.emoji || '🧒').trim(),
-      }))
-    }));
+    const skippedIncomplete = rawTarget.reduce(
+      (sum, cls) => sum + (cls.students || []).filter(isIncompleteRow).length,
+      0,
+    );
+    const cleanClasses = sanitizeForSave(rawTarget);
+    const prevSnapshot = lastSavedRef.current;
 
-    const changes = detectRosterChanges(classes, cleanClasses);
-    setClasses(cleanClasses);
+    // If only incomplete rows were edited/added, skip writing to Firestore and keep them in local state
+    if (!forceSync && rosterSignature(prevSnapshot) === rosterSignature(cleanClasses)) {
+      if (!isAutoSave && skippedIncomplete > 0) {
+        toast.warn(`ยังมี ${skippedIncomplete} แถวที่กรอกรหัสหรือชื่อไม่ครบ (ยังไม่บันทึกจนกว่าจะกรอกครบ)`);
+      }
+      if (skippedIncomplete === 0) {
+        setIsDirty(false);
+        isDirtyRef.current = false;
+      }
+      return;
+    }
+
+    const activeClean = activeOnly(cleanClasses);
+    const changes = detectRosterChanges(activeOnly(prevSnapshot), activeClean);
     setSaving(true);
     try {
       const now = Date.now();
@@ -102,59 +193,20 @@ export default function RosterManager() {
         && Array.isArray(studentCountSnapshot.data().rows)
         ? studentCountSnapshot.data().rows as StudentCountRow[]
         : [];
-      const countRows = buildStudentCountRows(cleanClasses, existingCountRows);
-      const configBatch = writeBatch(db);
-      configBatch.set(doc(db, 'config', 'attendance_classes'), { classes: cleanClasses, updatedAt: now });
-      configBatch.set(studentCountRef, { rows: countRows, updatedAt: now }, { merge: true });
-      await configBatch.commit();
-
-      // Removed and moved students must disappear from their previous class history.
-      if (changes.removedFromClass.length > 0) {
-        const affectedClasses = new Set(changes.removedFromClass.map(item => item.classId));
-        for (const cid of affectedClasses) {
-          const q = query(collection(db, 'attendance'), where('classId', '==', cid));
-          const snap = await getDocs(q);
-
-          if (!snap.empty) {
-            const batch = writeBatch(db);
-            let updatedCount = 0;
-
-            snap.docs.forEach(docSnap => {
-              const docData = docSnap.data();
-              const records = { ...(docData.records || {}) };
-              let changed = false;
-
-              changes.removedFromClass.forEach(x => {
-                if (x.classId === cid) {
-                  if (records[x.id]) {
-                    delete records[x.id];
-                    changed = true;
-                  }
-                }
-              });
-
-              if (changed) {
-                batch.update(docSnap.ref, { records });
-                updatedCount++;
-              }
-            });
-
-            if (updatedCount > 0) {
-              await batch.commit();
-            }
-          }
-        }
-      }
+      const countRows = buildStudentCountRows(activeClean, existingCountRows);
+      await commitChunkedBatch([
+        b => b.set(doc(db, 'config', 'attendance_classes'), { classes: cleanClasses, updatedAt: now }),
+        b => b.set(studentCountRef, { rows: countRows, updatedAt: now }, { merge: true }),
+      ]);
 
       const shouldSyncDependents = forceSync || changes.hasChanges;
-      let clubsSnapshot: QuerySnapshot<DocumentData> | null = null;
 
       if (shouldSyncDependents) {
         // Club member cards are references by studentId; refresh copied labels for every reader.
-        clubsSnapshot = await getDocs(collection(db, 'clubs'));
+        // Historical club_attendance / club_evaluations / attendance / saving / BMI are NEVER deleted.
+        const clubsSnapshot = await getDocs(collection(db, 'clubs'));
         if (!clubsSnapshot.empty) {
-          const clubBatch = writeBatch(db);
-          let changedClubs = 0;
+          const clubOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
           clubsSnapshot.docs.forEach(clubDoc => {
             const clubData = clubDoc.data();
             const result = syncClubMembers(
@@ -162,107 +214,39 @@ export default function RosterManager() {
               changes.nextIndex,
             );
             if (result.changed) {
-              clubBatch.update(clubDoc.ref, { members: result.members, updatedAt: now });
-              changedClubs++;
+              clubOps.push(b => b.update(clubDoc.ref, { members: result.members, updatedAt: now }));
             }
           });
-          if (changedClubs > 0) await clubBatch.commit();
+          if (clubOps.length > 0) await commitChunkedBatch(clubOps);
         }
 
-        // Draft results follow the live roster. Published results remain an audit snapshot.
+        // Draft results follow the live active roster. Published results remain an audit snapshot.
         const resultsSnapshot = await getDocs(collection(db, 'results'));
         if (!resultsSnapshot.empty) {
-          const resultBatch = writeBatch(db);
-          let changedResults = 0;
+          const resultOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
           resultsSnapshot.docs.forEach(resultDoc => {
             const result = { id: resultDoc.id, ...resultDoc.data() } as ResultAnnouncement;
             if (result.visible) return;
-            const rosterClass = cleanClasses.find((item: ClassRoster) => item.classId === result.classId);
+            const rosterClass = activeClean.find(item => item.classId === result.classId);
             if (!rosterClass) return;
             const records = syncDraftResultRows(result.records || [], rosterClass.students);
-            resultBatch.update(resultDoc.ref, {
+            resultOps.push(b => b.update(resultDoc.ref, {
               className: rosterClass.label,
               records,
               rosterUpdatedAt: now,
-            });
-            changedResults++;
+            }));
           });
-          if (changedResults > 0) await resultBatch.commit();
+          if (resultOps.length > 0) await commitChunkedBatch(resultOps);
         }
       }
 
-      // Permanently deleted students are removed from sensitive operational records.
-      for (const studentId of changes.deletedIds) {
-          // 1. Delete body metrics records
-          const bmQuery = query(collection(db, 'log_body_metrics'), where('studentId', '==', studentId));
-          const bmSnap = await getDocs(bmQuery);
-          if (!bmSnap.empty) {
-            const bmBatch = writeBatch(db);
-            bmSnap.docs.forEach(d => bmBatch.delete(d.ref));
-            await bmBatch.commit();
-          }
-
-          // 2. Delete savings records
-          const svQuery = query(collection(db, 'log_saving'), where('studentId', '==', studentId));
-          const svSnap = await getDocs(svQuery);
-          if (!svSnap.empty) {
-            const svBatch = writeBatch(db);
-            svSnap.docs.forEach(d => svBatch.delete(d.ref));
-            await svBatch.commit();
-          }
-
-          // 3. Remove club attendance and evaluations for clubs the student belonged to.
-          const clubsSnap = clubsSnapshot || await getDocs(collection(db, 'clubs'));
-          if (!clubsSnap.empty) {
-            for (const clubDoc of clubsSnap.docs) {
-              const clubData = clubDoc.data();
-              const membersList = clubData.members || [];
-              const hasMember = membersList.some((member: LinkedClubMember) => member.studentId === studentId);
-              if (hasMember) {
-                const clubAttQuery = query(collection(db, 'club_attendance'), where('clubId', '==', clubDoc.id));
-                const clubAttSnap = await getDocs(clubAttQuery);
-                if (!clubAttSnap.empty) {
-                  const clubAttBatch = writeBatch(db);
-                  let changedAtt = false;
-                  clubAttSnap.docs.forEach(caDoc => {
-                    const caData = caDoc.data();
-                    if (caData.records?.[studentId]) {
-                      const recs = { ...caData.records };
-                      delete recs[studentId];
-                      clubAttBatch.update(caDoc.ref, { records: recs });
-                      changedAtt = true;
-                    }
-                  });
-                  if (changedAtt) {
-                    await clubAttBatch.commit();
-                  }
-                }
-
-                // Delete club evaluations
-                try {
-                  const evalSnap = await getDocs(query(collection(db, 'club_evaluations'), where('clubId', '==', clubDoc.id)));
-                  if (!evalSnap.empty) {
-                    const evalDoc = evalSnap.docs[0];
-                    const evalData = evalDoc.data();
-                    if (evalData.records?.[studentId]) {
-                      const recs = { ...evalData.records };
-                      delete recs[studentId];
-                      const evalBatch = writeBatch(db);
-                      evalBatch.update(evalDoc.ref, { records: recs });
-                      await evalBatch.commit();
-                    }
-                  }
-                } catch (err) {
-                  console.error('Error cleaning evaluations:', err);
-                }
-              }
-            }
-          }
-      }
-
+      lastSavedRef.current = cleanClasses;
       setSavedAt(new Date());
       setIsDirty(false);
       isDirtyRef.current = false;
+      if (!isAutoSave && skippedIncomplete > 0) {
+        toast.warn(`บันทึกแล้ว (ข้าม ${skippedIncomplete} แถวที่ยังกรอกรหัสหรือชื่อไม่ครบ)`);
+      }
     } catch (e: any) {
       alert('❌ บันทึกไม่สำเร็จ: ' + (e?.message || e));
     } finally {
@@ -284,8 +268,43 @@ export default function RosterManager() {
   };
 
   const removeStudent = (sid: string) => {
-    if (typeof window !== 'undefined' && window.confirm && !window.confirm('ยืนยันการลบนักเรียนคนนี้ออกจากฐานข้อมูล?')) return;
-    const next = classes.map(c => c.classId === classId ? { ...c, students: c.students.filter(x => x.id !== sid) } : c);
+    const target = current?.students.find(x => x.id === sid);
+    if (!target) return;
+    const wasSaved = lastSavedRef.current.some(c => c.students.some(s => s.id === sid));
+    // Unsaved incomplete draft row can simply be discarded locally
+    if (!wasSaved && isIncompleteRow(target)) {
+      setClasses(prev => prev.map(c => c.classId === classId ? { ...c, students: c.students.filter(x => x.id !== sid) } : c));
+      return;
+    }
+    if (typeof window !== 'undefined' && window.confirm && !window.confirm(`ยืนยันย้ายออก/จำหน่าย "${target.name}"?\n(ข้อมูลประวัติเช็คชื่อ ออมเงิน น้ำหนัก-ส่วนสูง และชุมนุมจะยังถูกเก็บรักษาไว้)`)) return;
+    const exitDate = todayIso();
+    const next = classes.map(c =>
+      c.classId === classId
+        ? {
+            ...c,
+            students: c.students.map(x =>
+              x.id === sid ? { ...x, status: 'transferred' as const, exitDate } : x
+            ),
+          }
+        : c
+    );
+    setClasses(next);
+    save(next);
+  };
+
+  const restoreStudent = (sid: string) => {
+    const next = classes.map(c =>
+      c.classId === classId
+        ? {
+            ...c,
+            students: c.students.map(x => {
+              if (x.id !== sid) return x;
+              const { status: _st, exitDate: _ed, ...rest } = x;
+              return rest;
+            }),
+          }
+        : c
+    );
     setClasses(next);
     save(next);
   };
@@ -299,12 +318,12 @@ export default function RosterManager() {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const text = reader.result as string;
+        const text = String(reader.result || '').replace(/^\uFEFF/, '');
         const lines = text.replace(/\r/g, '').split('\n').filter(l => l.trim());
         if (lines.length === 0) throw new Error('ไฟล์ว่าง');
 
         // Detect header row (if first cell is "รหัส" or "code")
-        const first = lines[0].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+        const first = lines[0].split(',').map(s => s.trim().replace(/^"|"$/g, '').replace(/^\uFEFF/, ''));
         const hasHeader = /รหัส|code/i.test(first[0]);
         const dataLines = hasHeader ? lines.slice(1) : lines;
 
@@ -319,7 +338,7 @@ export default function RosterManager() {
             else cur += ch;
           }
           cells.push(cur);
-          const [code, name, emoji] = cells.map(c => c.trim().replace(/^"|"$/g, ''));
+          const [code, name, emoji] = cells.map(c => c.trim().replace(/^"|"$/g, '').replace(/^\uFEFF/, ''));
           const existing = findExistingStudent(classes, code, name || code);
           let id = existing?.id;
           if (!id || usedIds.has(id)) {
@@ -344,8 +363,10 @@ export default function RosterManager() {
           `[Cancel] = ต่อท้ายรายชื่อเดิม`
         );
         const currentStudents = classes.find(item => item.classId === classId)?.students || [];
+        // Preserve already archived students even when replacing active list (unless re-imported)
+        const baseStudents = mode ? currentStudents.filter(isArchived) : currentStudents;
         const mergedStudents = new Map(
-          (mode ? [] : currentStudents).map(student => [student.id, student]),
+          baseStudents.map(student => [student.id, student]),
         );
         newStudents.forEach(student => mergedStudents.set(student.id, student));
         const importedIds = new Set(newStudents.map(student => student.id));
@@ -358,6 +379,7 @@ export default function RosterManager() {
             students: rosterClass.students.filter(student => !importedIds.has(student.id)),
           };
         });
+        setClasses(nextClasses);
         save(nextClasses);
       } catch (e: any) {
         alert('❌ อ่านไฟล์ไม่สำเร็จ: ' + (e?.message || e));
@@ -369,7 +391,7 @@ export default function RosterManager() {
   const exportCsv = () => {
     if (!current) return;
     const rows = [['รหัส', 'ชื่อ', 'emoji']];
-    current.students.forEach(s => rows.push([s.code || '', s.name, s.emoji || '']));
+    activeStudents.forEach(s => rows.push([s.code || '', s.name, s.emoji || '']));
     const csv = '\ufeff' + rows.map(r => r.map(c => `"${c.replace(/"/g, '""')}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -389,16 +411,21 @@ export default function RosterManager() {
 
   if (!current) return <PageLoading compact title="กำลังโหลดรายชื่อ" message="กำลังเตรียมข้อมูลชั้นเรียน" />;
 
+  const totalActiveCount = classes.reduce((s, c) => s + c.students.filter(st => !isArchived(st)).length, 0);
+
   return (
     <div>
       {/* Class picker + status */}
       <div style={{ display: 'flex', gap: 12, marginBottom: 14, flexWrap: 'wrap', alignItems: 'center' }}>
         <select value={classId} onChange={e => setClassId(e.target.value)}
           style={{ padding: '10px 14px', borderRadius: 10, border: '1px solid #FFEDD5', fontWeight: 700, minWidth: 180 }}>
-          {classes.map(c => <option key={c.classId} value={c.classId}>{c.label} ({c.students.length} คน)</option>)}
+          {classes.map(c => {
+            const activeLen = c.students.filter(st => !isArchived(st)).length;
+            return <option key={c.classId} value={c.classId}>{c.label} ({activeLen} คน)</option>;
+          })}
         </select>
         <span style={{ fontSize: '0.85rem', color: '#64748B' }}>
-          📊 รวม <b style={{ color: '#FF6A01' }}>{classes.reduce((s, c) => s + c.students.length, 0)}</b> คน · {classes.length} ชั้นเรียน
+          📊 รวม <b style={{ color: '#FF6A01' }}>{totalActiveCount}</b> คน · {classes.length} ชั้นเรียน
         </span>
         {isDirty && (
           <button
@@ -430,7 +457,12 @@ export default function RosterManager() {
           <RefreshCw size={14} />ซิงก์ทุกระบบ
         </button>
         {saving && <span style={{ fontSize: '0.78rem', color: '#F59E0B', fontWeight: 700 }}>💾 กำลังบันทึก…</span>}
-        {isDirty && !saving && <span style={{ fontSize: '0.78rem', color: '#EA580C', fontWeight: 700 }}>⚠️ แก้ไขแล้ว (รอเซฟ...)</span>}
+        {incompleteCount > 0 && !saving && (
+          <span style={{ fontSize: '0.78rem', color: '#B45309', fontWeight: 700 }}>
+            ⚠️ มี {incompleteCount} แถวยังกรอกรหัส/ชื่อไม่ครบ (ยังไม่บันทึก)
+          </span>
+        )}
+        {isDirty && !saving && incompleteCount === 0 && <span style={{ fontSize: '0.78rem', color: '#EA580C', fontWeight: 700 }}>⚠️ แก้ไขแล้ว (รอเซฟ...)</span>}
         {savedAt && !saving && !isDirty && <span style={{ fontSize: '0.78rem', color: '#10B981', fontWeight: 700 }}>✓ {savedAt.toLocaleTimeString('th-TH')}</span>}
       </div>
 
@@ -474,31 +506,36 @@ export default function RosterManager() {
         }}>
           <span>#</span><span></span><span>รหัส</span><span>ชื่อ-นามสกุล</span><span></span>
         </div>
-        {current.students.length === 0 ? (
+        {activeStudents.length === 0 ? (
           <div style={{ padding: '2rem', textAlign: 'center', color: '#94A3B8' }}>
             ยังไม่มีรายชื่อ — Import CSV หรือกดเพิ่มทีละคน
           </div>
-        ) : current.students.map((s, i) => (
-          <div key={s.id} style={{
-            display: 'grid', gridTemplateColumns: '50px 60px 130px 1fr 60px',
-            padding: '8px 14px', alignItems: 'center', gap: 8,
-            borderBottom: '1px solid #FFF7ED',
-          }}>
-            <span style={{ color: '#94A3B8', fontWeight: 700 }}>{i + 1}</span>
-            <input value={s.emoji || ''} onChange={e => updateStudent(s.id, { emoji: e.target.value })}
-              style={{ width: 40, padding: 4, borderRadius: 6, border: '1px solid #E2E8F0', textAlign: 'center', fontSize: '1.2rem' }} />
-            <input value={s.code || ''} onChange={e => updateStudent(s.id, { code: e.target.value })}
-              placeholder="รหัส"
-              style={{ padding: 6, borderRadius: 6, border: '1px solid #E2E8F0', fontSize: '0.85rem' }} />
-            <input value={s.name} onChange={e => updateStudent(s.id, { name: e.target.value })}
-              placeholder="ชื่อ-นามสกุล"
-              style={{ padding: 6, borderRadius: 6, border: '1px solid #E2E8F0', fontSize: '0.9rem' }} />
-            <button onClick={() => removeStudent(s.id)}
-              style={{ background: 'none', border: 'none', color: '#DC2626', cursor: 'pointer', justifySelf: 'end' }}>
-              <Trash2 size={16} />
-            </button>
-          </div>
-        ))}
+        ) : activeStudents.map((s, i) => {
+          const incomplete = isIncompleteRow(s);
+          return (
+            <div key={s.id} style={{
+              display: 'grid', gridTemplateColumns: '50px 60px 130px 1fr 60px',
+              padding: '8px 14px', alignItems: 'center', gap: 8,
+              borderBottom: '1px solid #FFF7ED',
+              background: incomplete ? '#FFFBEB' : 'white',
+            }}>
+              <span style={{ color: '#94A3B8', fontWeight: 700 }}>{i + 1}</span>
+              <input value={s.emoji || ''} onChange={e => updateStudent(s.id, { emoji: e.target.value })}
+                style={{ width: 40, padding: 4, borderRadius: 6, border: '1px solid #E2E8F0', textAlign: 'center', fontSize: '1.2rem' }} />
+              <input value={s.code || ''} onChange={e => updateStudent(s.id, { code: e.target.value })}
+                placeholder="รหัส (จำเป็น)"
+                style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.code || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.85rem' }} />
+              <input value={s.name} onChange={e => updateStudent(s.id, { name: e.target.value })}
+                placeholder="ชื่อ-นามสกุล (จำเป็น)"
+                style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.name || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.9rem' }} />
+              <button onClick={() => removeStudent(s.id)}
+                title="ย้ายออก/จำหน่าย (เก็บประวัติเดิมไว้)"
+                style={{ background: 'none', border: 'none', color: '#DC2626', cursor: 'pointer', justifySelf: 'end' }}>
+                <UserMinus size={16} />
+              </button>
+            </div>
+          );
+        })}
         <button onClick={addStudent} style={{
           width: '100%', padding: '12px', background: 'white', border: 'none',
           borderTop: '2px dashed #FFD7B0', color: '#FF6A01', fontWeight: 800, cursor: 'pointer',
@@ -507,6 +544,50 @@ export default function RosterManager() {
           <UserPlus size={16} />เพิ่มนักเรียน
         </button>
       </div>
+
+      {/* Collapsible transferred/archived students */}
+      {archivedStudents.length > 0 && (
+        <div style={{ marginTop: 14, background: 'white', borderRadius: 12, border: '1px solid #E2E8F0', overflow: 'hidden' }}>
+          <button
+            type="button"
+            onClick={() => setShowArchived(v => !v)}
+            style={{
+              width: '100%', padding: '10px 14px', background: '#F8FAFC', border: 'none',
+              display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+              fontWeight: 800, fontSize: '0.85rem', color: '#475569', textAlign: 'left',
+            }}
+          >
+            {showArchived ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span>ย้ายออก/จำหน่าย ({archivedStudents.length} คน) — เก็บประวัติเดิมไว้ทั้งหมด</span>
+          </button>
+          {showArchived && (
+            <div>
+              {archivedStudents.map(s => (
+                <div key={s.id} style={{
+                  display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px',
+                  borderTop: '1px solid #F1F5F9', fontSize: '0.85rem', color: '#64748B', flexWrap: 'wrap',
+                }}>
+                  <span style={{ fontWeight: 700, minWidth: 80 }}>{s.code || '-'}</span>
+                  <span style={{ flex: 1, fontWeight: 700, color: '#334155' }}>{s.emoji} {s.name}</span>
+                  {s.exitDate && <span style={{ fontSize: '0.75rem', color: '#94A3B8' }}>วันที่จำหน่าย: {s.exitDate}</span>}
+                  <button
+                    type="button"
+                    onClick={() => restoreStudent(s.id)}
+                    disabled={saving}
+                    style={{
+                      padding: '4px 10px', borderRadius: 6, border: '1px solid #A7F3D0',
+                      background: '#ECFDF5', color: '#047857', fontWeight: 700, fontSize: '0.76rem',
+                      cursor: saving ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                    }}
+                  >
+                    <RotateCcw size={13} /> กู้คืน
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="alert alert-info small mt-3 mb-0">
         💡 <b>เคล็ดลับ:</b> ดาวน์โหลด <b>เทมเพลต CSV</b> → กรอกในโปรแกรมสเปรดชีต/Google Sheets → Save as CSV (UTF-8) → Import กลับมา

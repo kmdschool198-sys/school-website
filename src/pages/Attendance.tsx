@@ -1,20 +1,21 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { doc, onSnapshot, setDoc, deleteDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { buildSeedRosters, mergeWithFirestoreClasses } from '../utils/useSchoolRoster';
 import {
   Check, X as XIcon, Clock, Save, Download,
-  Users, BarChart3, Calendar, ChevronLeft, AlertCircle, LogOut, Plus, Trash2, Edit2,
+  Users, BarChart3, Calendar, ChevronLeft, AlertCircle, LogOut, Plus, Trash2, Edit2, Ban, Lock, Unlock, RefreshCw,
 } from 'lucide-react';
-import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useTeacherAuth, roleLabel, type Role } from '../utils/teacherAuth';
 import { useStaffScope } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
 import { SCHOOL_NAME } from '../config/siteLinks';
-import { attendanceDateIssue } from '../utils/dates';
+import { attendanceDateIssue, todayIso } from '../utils/dates';
 import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
 
 type Status = 'present' | 'absent' | 'leave';
 interface Student { id: string; code?: string; name: string; emoji?: string; }
@@ -37,10 +38,7 @@ const STATUS_LABELS: Record<Status, string> = {
   present: 'มาเรียน', absent: 'ขาด', leave: 'ลา',
 };
 
-const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
+const todayStr = () => todayIso();
 const fmtThai = (iso: string) => {
   const [y, m, d] = iso.split('-').map(Number);
   const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
@@ -81,10 +79,10 @@ export default function Attendance() {
 
 function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onLogout: () => void }) {
   const isSuper = role === 'owner' || role === 'super' || role === 'admin';
-  const today = todayStr();
+  const [today, setToday] = useState<string>(() => todayStr());
   const [classes, setClasses] = useState<ClassRoster[]>(seedClasses);
   const [classId, setClassId] = useState<string>('');
-  const [date, setDate] = useState<string>(todayStr());
+  const [date, setDate] = useState<string>(() => todayStr());
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [records, setRecords] = useState<AttDoc['records']>({});
@@ -93,30 +91,63 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const [tab, setTab] = useState<Tab>('check');
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [remoteUpdatedWhileDirty, setRemoteUpdatedWhileDirty] = useState(false);
+  const [unlockClosedDay, setUnlockClosedDay] = useState(false);
 
+  const dirtyRef = useRef(false);
+  const loadedDocKeyRef = useRef<string | null>(null);
+  const latestRemoteRecordsRef = useRef<AttDoc['records']>({});
+
+  const setDirtyFlag = (v: boolean) => {
+    dirtyRef.current = v;
+    setDirty(v);
+    if (!v) setRemoteUpdatedWhileDirty(false);
+  };
+
+  // Refresh today's date automatically if the tab stays open past midnight
+  useEffect(() => {
+    const syncToday = () => {
+      const cur = todayStr();
+      setToday(prev => (prev !== cur ? cur : prev));
+    };
+    const id = window.setInterval(syncToday, 60000);
+    window.addEventListener('visibilitychange', syncToday);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('visibilitychange', syncToday);
+    };
+  }, []);
 
   const [history, setHistory] = useState<AttDoc[]>([]); // for stats
-  // date -> holiday name, from the school calendar (term breaks included)
-  const { holidays } = useSchoolDays();
-  const [schoolDays, setSchoolDays] = useState<Record<string, { open?: boolean }>>({}); // school_calendar: make-up / closed days
+  // date -> holiday name & school_calendar overrides (unified across all pages)
+  const { holidays, schoolDays } = useSchoolDays();
   const [recentDocs, setRecentDocs] = useState<AttDoc[]>([]);
 
   // Load class roster from Firestore (subscribe) and merge with DMC master fallback
   useEffect(() => {
-    return onSnapshot(doc(db, 'config', 'attendance_classes'), snap => {
-      if (snap.exists()) {
-        const d = snap.data() as { classes: ClassRoster[] };
-        if (d.classes?.length) {
-          const merged = mergeWithFirestoreClasses(d.classes);
-          setClasses(merged.map(r => ({
-            classId: r.classId,
-            label: r.label,
-            homeroomTeacher: r.homeroomTeacher,
-            students: r.students.map(s => ({ id: s.id, code: s.code, name: s.name, emoji: s.emoji })),
-          })));
+    return onSnapshot(
+      doc(db, 'config', 'attendance_classes'),
+      snap => {
+        if (snap.exists()) {
+          const d = snap.data() as { classes: ClassRoster[] };
+          if (d.classes?.length) {
+            const merged = mergeWithFirestoreClasses(d.classes);
+            setClasses(merged.map(r => ({
+              classId: r.classId,
+              label: r.label,
+              homeroomTeacher: r.homeroomTeacher,
+              students: r.students
+                .filter(s => (s as any).status !== 'transferred')
+                .map(s => ({ id: s.id, code: s.code, name: s.name, emoji: s.emoji })),
+            })));
+          }
         }
-      }
-    });
+      },
+      err => {
+        console.error('Attendance: failed to load class roster', err);
+      },
+    );
   }, []);
 
   // a teacher checks only the classes they are homeroom teacher of; admins check every class
@@ -125,15 +156,40 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   useEffect(() => {
     const pick = myClasses[0] || classes[0];
     if (pick && (!classId || !classes.some(c => c.classId === classId))) setClassId(pick.classId);
-  }, [classes, myClasses]);
+  }, [classes, myClasses, classId]);
   const canEditClass = scope.canManageClass(classId);
-  // read-only: not this teacher's class, or a past date for a non-admin
-  const locked = !canEditClass || (!isSuper && date !== today);
+
+  const selectedDay = useMemo(() => resolveSchoolDay(date, schoolDays, holidays), [date, schoolDays, holidays]);
+  const isFutureDate = date > today;
+  const isClosedBlocked = !selectedDay.open && !(isSuper && unlockClosedDay);
+
+  // Homeroom teachers CAN backfill missed past OPEN school days on their own class (per AGENTS.md);
+  // future dates and closed holidays remain blocked unless an admin explicitly unlocks a closed day.
+  const locked = !canEditClass || isFutureDate || isClosedBlocked;
 
   const docKey = classId ? `${classId}_${date}` : '';
   const docLoaded = !!docKey && loadedDocKey === docKey;
   const activeRecords = useMemo(() => (docLoaded ? records : {}), [docLoaded, records]);
   const cannotEdit = locked || !docLoaded;
+
+  // Reset unlock & dirty flags whenever classId or date changes
+  useEffect(() => {
+    setUnlockClosedDay(false);
+    setDirtyFlag(false);
+    loadedDocKeyRef.current = null;
+    latestRemoteRecordsRef.current = {};
+  }, [docKey]);
+
+  // Warn before closing tab with unsaved local ticks
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
 
   // Load attendance for current date — docLoaded resets to false immediately when classId/date changes
   useEffect(() => {
@@ -143,13 +199,22 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       doc(db, 'attendance', docKey),
       snap => {
         if (!active) return;
-        setRecords(snap.exists() ? (snap.data() as AttDoc).records || {} : {});
+        const incoming = snap.exists() ? (snap.data() as AttDoc).records || {} : {};
+        latestRemoteRecordsRef.current = incoming;
+        if (dirtyRef.current && loadedDocKeyRef.current === docKey) {
+          // Don't wipe unsaved local ticks if another page writes to this doc
+          setRemoteUpdatedWhileDirty(true);
+          return;
+        }
+        setRecords(incoming);
+        loadedDocKeyRef.current = docKey;
         setLoadedDocKey(docKey);
         setLoadError(null);
       },
       err => {
         if (!active) return;
         console.error('Failed to load attendance doc:', err);
+        loadedDocKeyRef.current = null;
         setLoadedDocKey(null);
         setLoadError('โหลดข้อมูลเช็คชื่อไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่');
       },
@@ -160,13 +225,6 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     };
   }, [docKey]);
 
-  // school_calendar: Saturdays opened for make-up classes and weekdays closed by the school
-  useEffect(() => onSnapshot(collection(db, 'school_calendar'), snap => {
-    const map: Record<string, { open?: boolean }> = {};
-    snap.forEach(d => { map[d.id] = d.data() as { open?: boolean }; });
-    setSchoolDays(map);
-  }), []);
-
   // One check before every attendance write: never for a day that has not happened, and only after
   // a confirm for a weekend or closed day (a Sunday record for ป.6/1 was typed in three weeks early).
   const dateAllowed = (d: string) => {
@@ -174,42 +232,52 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     if (issue === 'invalid') { alert('รูปแบบวันที่ไม่ถูกต้อง — ต้องเป็น YYYY-MM-DD'); return false; }
     if (issue === 'future') { alert(`ยังไม่ถึงวันที่ ${d} — บันทึกเช็คชื่อล่วงหน้าไม่ได้`); return false; }
     if (issue === 'weekend' || issue === 'closed') {
-      return confirm(`${d} เป็น${issue === 'weekend' ? 'วันเสาร์-อาทิตย์' : 'วันหยุด/วันปิดเรียน'} — ยืนยันบันทึกเช็คชื่อวันนี้?`);
+      if (!isSuper) {
+        alert(`${fmtThai(d)} เป็นวันหยุด/ปิดเรียน — ไม่ต้องเช็คชื่อ`);
+        return false;
+      }
+      return confirm(`${fmtThai(d)} เป็น${issue === 'weekend' ? 'วันเสาร์-อาทิตย์' : 'วันหยุด/วันปิดเรียน'} — ยืนยันบันทึกเช็คชื่อวันนี้?`);
     }
     return true;
   };
 
-  // A day needs a check only when the school is open: not a weekend, holiday or ปิดภาคเรียน day
-  // (unless school_calendar opens it), and not in the future
-  const isOpenDay = (d: string) => attendanceDateIssue(d, todayStr(), schoolDays[d], holidays[d]) === null;
+  // A day needs a check only when the school is open per resolveSchoolDay(), and not in the future
+  const isOpenDay = (d: string) => d <= today && resolveSchoolDay(d, schoolDays, holidays).open;
 
-  // Calculate recent dates (last 5 weekdays)
+  // Calculate recent dates (last 5 OPEN school days per resolveSchoolDay: skips closed holidays/weekends, includes make-up Saturdays)
   const recentDates = useMemo(() => {
-    const dates = [];
-    const d = new Date();
-    // Look back up to 10 calendar days to find 5 weekdays
-    for (let i = 0; i < 10; i++) {
-      const temp = new Date(d);
-      temp.setDate(d.getDate() - i);
-      const day = temp.getDay();
-      if (day !== 0 && day !== 6) {
-        const dateStr = `${temp.getFullYear()}-${String(temp.getMonth() + 1).padStart(2, '0')}-${String(temp.getDate()).padStart(2, '0')}`;
+    const dates: string[] = [];
+    const [ty, tm, td] = today.split('-').map(Number);
+    const base = new Date(ty, tm - 1, td);
+    for (let i = 0; i < 30 && dates.length < 5; i++) {
+      const temp = new Date(base);
+      temp.setDate(base.getDate() - i);
+      const dateStr = `${temp.getFullYear()}-${String(temp.getMonth() + 1).padStart(2, '0')}-${String(temp.getDate()).padStart(2, '0')}`;
+      if (resolveSchoolDay(dateStr, schoolDays, holidays).open) {
         dates.push(dateStr);
       }
-      if (dates.length >= 5) break;
     }
     return dates;
-  }, []);
+  }, [today, schoolDays, holidays]);
 
-  // Subscribe to attendance records of recent dates
+  // Subscribe to attendance records of recent open school days
   useEffect(() => {
-    if (recentDates.length === 0) return;
+    if (recentDates.length === 0) {
+      setRecentDocs([]);
+      return;
+    }
     const q = query(collection(db, 'attendance'), where('date', 'in', recentDates));
-    return onSnapshot(q, snap => {
-      const arr: AttDoc[] = [];
-      snap.forEach(d => arr.push(d.data() as AttDoc));
-      setRecentDocs(arr);
-    });
+    return onSnapshot(
+      q,
+      snap => {
+        const arr: AttDoc[] = [];
+        snap.forEach(d => arr.push(d.data() as AttDoc));
+        setRecentDocs(arr);
+      },
+      err => {
+        console.error('Attendance: failed to load recent attendance docs', err);
+      },
+    );
   }, [recentDates]);
 
   const todayDocs = useMemo(() => {
@@ -222,10 +290,15 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     return ids;
   }, [recentDocs, today]);
 
+  const bannerClasses = useMemo(
+    () => (isSuper || myClasses.length === 0 ? classes : myClasses),
+    [isSuper, myClasses, classes],
+  );
+
   const pastPending = useMemo(() => {
     const result: Array<{ date: string; pendingClasses: ClassRoster[] }> = [];
     
-    // Only past school days can be overdue
+    // Only past OPEN school days can be overdue
     const pastDates = recentDates.filter(d => d !== today && isOpenDay(d));
 
     pastDates.forEach(d => {
@@ -237,7 +310,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
           .map(doc => doc.classId)
       );
 
-      const pending = classes.filter(c => !checkedClassIds.has(c.classId));
+      const pending = bannerClasses.filter(c => !checkedClassIds.has(c.classId));
       if (pending.length > 0) {
         result.push({
           date: d,
@@ -247,8 +320,8 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     });
 
     return result;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isOpenDay reads holidays / schoolDays, listed here
-  }, [recentDates, recentDocs, holidays, schoolDays, classes, today]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isOpenDay reads holidays / schoolDays / today
+  }, [recentDates, recentDocs, holidays, schoolDays, bannerClasses, today]);
 
   // Load all history for this class (for stats)
   useEffect(() => {
@@ -269,22 +342,27 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   const setStatus = (sid: string, status: Status) => {
     if (cannotEdit) return;
+    setDirtyFlag(true);
     setRecords(r => ({ ...r, [sid]: { ...r[sid], status } }));
   };
   const setNote = (sid: string, note: string) => {
     if (cannotEdit) return;
+    setDirtyFlag(true);
     setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), note } }));
   };
   const setMilk = (sid: string, drank: boolean) => {
     if (cannotEdit) return;
+    setDirtyFlag(true);
     setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), noMilk: !drank } }));
   };
   const setBrush = (sid: string, brushed: boolean) => {
     if (cannotEdit) return;
+    setDirtyFlag(true);
     setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), noBrush: !brushed } }));
   };
   const markAll = (status: Status) => {
     if (cannotEdit) return;
+    setDirtyFlag(true);
     setRecords(prev => {
       const next: AttDoc['records'] = { ...prev };
       students.forEach(s => {
@@ -295,22 +373,36 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     });
   };
 
-  // Strip undefined values and default to present before sending to Firestore
+  // Strip undefined values and default to present before sending to Firestore;
+  // also merge fresh external fields (noLunch, noDuty) from latestRemoteRecordsRef if updated concurrently
   const cleanRecords = (recs: AttDoc['records']): AttDoc['records'] => {
     const out: AttDoc['records'] = {};
+    const remote = latestRemoteRecordsRef.current || {};
     // Preserve any existing student entries (including fields from LunchPage / DutyPage)
+    Object.entries(remote).forEach(([sid, rv]) => {
+      if (!rv) return;
+      const lv = recs[sid];
+      const item: any = { ...rv, ...(lv || {}), status: lv?.status || rv.status || 'present' };
+      if (rv.noLunch !== undefined && lv?.noLunch === undefined) item.noLunch = rv.noLunch;
+      if (rv.noDuty !== undefined && lv?.noDuty === undefined) item.noDuty = rv.noDuty;
+      Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
+      if (item.note === '') delete item.note;
+      out[sid] = item;
+    });
     Object.entries(recs).forEach(([sid, v]) => {
       if (!v) return;
-      const item: any = { ...v, status: v.status || 'present' };
+      const rv = remote[sid];
+      const item: any = { ...(rv || {}), ...v, status: v.status || 'present' };
       Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
       if (item.note === '') delete item.note;
       out[sid] = item;
     });
     students.forEach(s => {
+      const rv = remote[s.id];
       const v = recs[s.id] || { status: 'present' };
       // Keep fields other pages store in the same record (noLunch from LunchPage, noDuty from
       // DutyPage, noMilk, noBrush, note), or saving attendance would wipe them; Firestore rejects undefined values
-      const item: any = { ...v, status: v.status || 'present' };
+      const item: any = { ...(rv || {}), ...v, status: v.status || 'present' };
       Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
       if (item.note === '') delete item.note;
       out[s.id] = item;
@@ -319,15 +411,8 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   };
   const clearAll = () => {
     if (cannotEdit) return;
-    setRecords(prev => {
-      const next: AttDoc['records'] = {};
-      Object.entries(prev).forEach(([sid, rec]) => {
-        if (!rec) return;
-        // Reset attendance status while preserving shared fields (noLunch, noDuty, noMilk, noBrush, note)
-        next[sid] = { ...rec, status: 'present' };
-      });
-      return next;
-    });
+    setDirtyFlag(true);
+    setRecords({});
   };
 
   const save = async () => {
@@ -335,9 +420,12 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     setSaving(true);
     try {
       const id = `${classId}_${date}`;
+      const cleaned = cleanRecords(records);
       await setDoc(doc(db, 'attendance', id), {
-        classId, date, records: cleanRecords(records), updatedAt: Date.now(),
+        classId, date, records: cleaned, updatedAt: Date.now(),
       }, { merge: true });
+      setRecords(cleaned);
+      setDirtyFlag(false);
       setSavedAt(new Date());
     } catch (e: any) {
       alert('❌ บันทึกไม่สำเร็จ: ' + (e?.message || e));
@@ -349,14 +437,16 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const counts = useMemo(() => {
     const c = { present: 0, absent: 0, leave: 0, untracked: 0 };
     students.forEach(s => {
-      const st = activeRecords[s.id]?.status || 'present';
-      c[st]++;
+      const st = activeRecords[s.id]?.status;
+      if (!st) c.untracked++;
+      else c[st]++;
     });
     return c;
   }, [activeRecords, students]);
 
   const total = students.length;
-  const pct = total ? Math.round((counts.present / total) * 100) : 0;
+  const checkedTotal = counts.present + counts.absent + counts.leave;
+  const pct = checkedTotal ? Math.round((counts.present / total) * 100) : 0;
 
   // Stats: per-student attendance rate over history
   const studentRates = useMemo(() => {
@@ -376,6 +466,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   const dailyStats = useMemo(() => {
     return [...history]
+      .filter(h => Object.keys(h.records || {}).length > 0)
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-14)
       .map(h => {
@@ -396,35 +487,29 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     try {
       await deleteDoc(doc(db, 'attendance', `${classId}_${targetDate}`));
       setHistory(h => h.filter(x => x.date !== targetDate));
-      if (date === targetDate) setRecords({});
+      if (date === targetDate) {
+        setRecords({});
+        setDirtyFlag(false);
+      }
       alert('✅ ลบเรียบร้อย');
     } catch (e: any) {
       alert('❌ ลบไม่สำเร็จ: ' + (e?.message || e));
     }
   };
 
-  // Super-only: create blank record for a chosen date (then jump to edit)
+  // Super-only: open a chosen date for entry (never pre-writes an empty records: {} doc)
   const addNewDay = async () => {
     if (!classId) return;
     const inp = prompt('เพิ่มประวัติของวันที่ (YYYY-MM-DD):', todayStr());
     if (!inp) return;
     if (!dateAllowed(inp)) return;
-    if (history.some(h => h.date === inp)) {
+    if (history.some(h => h.date === inp && Object.keys(h.records || {}).length > 0)) {
       if (!confirm('วันนี้มีข้อมูลอยู่แล้ว — เปิดเพื่อแก้ไข?')) return;
-      setDate(inp);
-      setTab('check');
-      return;
     }
-    try {
-      await setDoc(doc(db, 'attendance', `${classId}_${inp}`), {
-        classId, date: inp, records: {}, updatedAt: Date.now(),
-      });
-      setHistory(h => [...h, { classId, date: inp, records: {}, updatedAt: Date.now() }]);
-      setDate(inp);
-      setTab('check');
-    } catch (e: any) {
-      alert('❌ เพิ่มไม่สำเร็จ: ' + (e?.message || e));
-    }
+    const targetResolved = resolveSchoolDay(inp, schoolDays, holidays);
+    setDate(inp);
+    if (!targetResolved.open && isSuper) setUnlockClosedDay(true);
+    setTab('check');
   };
 
   const exportCsv = async () => {
@@ -513,13 +598,16 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
             <div style={{ fontSize: '1.3rem', fontWeight: 900 }}>📋 ระบบเช็คชื่อนักเรียนออนไลน์</div>
             <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>{SCHOOL_NAME}</div>
           </div>
-          {isSuper && (
-            <span style={{
+          <span
+            title={roleLabel(role)}
+            style={{
               background: 'rgba(255,255,255,0.25)', color: 'white', padding: '4px 10px',
               borderRadius: 999, fontSize: '0.72rem', fontWeight: 800,
               border: '1px solid rgba(255,255,255,0.4)',
-            }}>👑 jameskmd</span>
-          )}
+            }}
+          >
+            {isSuper ? '👑' : '👤'} {name || roleLabel(role)}
+          </span>
           <Link to="/print-form/attendance" style={{
             background: 'rgba(255,255,255,0.2)', color: 'white', border: '1px solid rgba(255,255,255,0.4)',
             padding: '6px 12px', borderRadius: 8, fontWeight: 700, fontSize: '0.8rem',
@@ -538,10 +626,11 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       <main style={{ maxWidth: 1200, margin: '0 auto', padding: '1.25rem' }}>
         {/* Check-in status banner (with past backlog warnings) */}
         {(() => {
-          const todayOpen = isOpenDay(today);
-          const pending = todayOpen ? classes.filter(c => !todayDocs.has(c.classId)) : [];
-          const done = classes.length - classes.filter(c => !todayDocs.has(c.classId)).length;
-          if (classes.length === 0) return null;
+          const todayResolved = resolveSchoolDay(today, schoolDays, holidays);
+          const todayOpen = todayResolved.open;
+          const pending = todayOpen ? bannerClasses.filter(c => !todayDocs.has(c.classId)) : [];
+          const done = bannerClasses.filter(c => todayDocs.has(c.classId)).length;
+          if (bannerClasses.length === 0) return null;
           const allDone = pending.length === 0;
           const hasBacklogs = pastPending.length > 0;
           const isSuccessful = allDone && !hasBacklogs;
@@ -571,14 +660,14 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                 display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
                 marginBottom: (pending.length > 0 || hasBacklogs) ? 8 : 0,
               }}>
-                <span style={{ fontSize: '1.4rem' }}>{isSuccessful ? '✅' : '⚠️'}</span>
+                <span style={{ fontSize: '1.4rem' }}>{!todayOpen ? '🚫' : isSuccessful ? '✅' : '⚠️'}</span>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontWeight: 900, color: isSuccessful ? '#166534' : '#92400E', fontSize: '0.95rem' }}>
                     {!todayOpen
-                      ? `วันนี้ไม่มีเรียน (${holidays[today] || (schoolDays[today]?.open === false ? 'ปิดเรียน' : 'เสาร์-อาทิตย์')}) — ไม่ต้องเช็คชื่อ`
+                      ? `วันนี้วันหยุด / ปิดเรียน (${todayResolved.label}) — ไม่ต้องเช็คชื่อ`
                       : allDone
-                      ? `เช็คชื่อครบทุกชั้นแล้ววันนี้ (${done}/${classes.length})`
-                      : `ยังไม่ได้เช็คชื่อ ${pending.length} ชั้นวันนี้ — เช็คแล้ว ${done}/${classes.length}`}
+                      ? `เช็คชื่อครบ${isSuper ? 'ทุกชั้น' : ''}แล้ววันนี้ (${done}/${bannerClasses.length})`
+                      : `ยังไม่ได้เช็คชื่อ ${pending.length} ชั้นวันนี้ — เช็คแล้ว ${done}/${bannerClasses.length}`}
                   </div>
                   <div style={{ fontSize: '0.72rem', color: '#64748B' }}>{fmtThai(today)}</div>
                 </div>
@@ -605,7 +694,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                   display: 'flex', flexDirection: 'column', gap: 8
                 }}>
                   <div style={{ fontWeight: 900, color: '#C2410C', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    ⏳ มีรายการเช็คชื่อค้างย้อนหลัง:
+                    ⏳ มีรายการเช็คชื่อค้างย้อนหลัง (เฉพาะวันเปิดเรียน):
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     {pastPending.map(p => (
@@ -635,7 +724,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         {/* Filters */}
         <div style={{
           background: 'white', borderRadius: 14, padding: '1rem',
-          marginBottom: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(200px,1fr))', gap: 12,
+          marginBottom: 14, display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(220px,1fr))', gap: 12,
         }}>
           <div>
             <label style={lbl}>เลือกชั้นเรียน</label>
@@ -648,14 +737,48 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
           </div>
           <div>
             <label style={lbl}>
-              วันที่เช็คชื่อ {locked && <span style={{ color: '#EF4444', fontSize: '0.7rem' }}>(อ่านอย่างเดียว)</span>}
+              วันที่เช็คชื่อ{' '}
+              {!selectedDay.open && <span style={{ color: '#DC2626', fontSize: '0.72rem' }}>(วันหยุด / ปิดเรียน)</span>}
+              {selectedDay.open && locked && <span style={{ color: '#EF4444', fontSize: '0.7rem' }}>(อ่านอย่างเดียว)</span>}
             </label>
             <input type="date" value={date} max={today}
               onChange={e => setDate(e.target.value)} style={inp} />
             <div style={{ fontSize: '0.72rem', color: '#94A3B8', marginTop: 4 }}>
               {fmtThai(date)}
-              {isSuper && <span style={{ color: '#7C2D12', fontWeight: 700, marginLeft: 8 }}>👑 ผู้ดูแลระบบ — แก้ไขย้อนหลังได้</span>}
+              {selectedDay.reason === 'override' && selectedDay.open && (
+                <span style={{ color: '#1D4ED8', fontWeight: 700, marginLeft: 8 }}>🏫 เปิดเรียนชดเชย ({selectedDay.label})</span>
+              )}
+              {canEditClass && selectedDay.open && !isFutureDate && (
+                <span style={{ color: '#7C2D12', fontWeight: 700, marginLeft: 8 }}>
+                  {isSuper ? '👑 ผู้ดูแลระบบ' : '✓ ครูประจำชั้น — เช็คชื่อย้อนหลังได้'}
+                </span>
+              )}
             </div>
+            {/* Quick pills for recent OPEN school days only (excludes closed holidays & weekends) */}
+            {recentDates.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                {recentDates.map(d => {
+                  const isSel = d === date;
+                  const checked = recentDocs.some(docItem => docItem.classId === classId && docItem.date === d && Object.keys(docItem.records || {}).length > 0);
+                  return (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setDate(d)}
+                      style={{
+                        padding: '4px 10px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 800,
+                        cursor: 'pointer',
+                        background: isSel ? BRAND : checked ? '#DCFCE7' : '#FFF7ED',
+                        color: isSel ? 'white' : checked ? '#166534' : '#9A3412',
+                        border: isSel ? `1px solid ${BRAND}` : `1px solid ${checked ? '#86EFAC' : '#FED7AA'}`,
+                      }}
+                    >
+                      {checked ? '✓ ' : '• '}{d === today ? 'วันนี้' : fmtThai(d).split(' ').slice(0, 2).join(' ')}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
@@ -679,21 +802,111 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         {/* CHECK TAB */}
         {tab === 'check' && (
           <>
-            {/* Read-only banner for normal users on past dates */}
-            {locked && (
+            {/* Closed holiday / non-school day banner — hides tick grid & Save by default */}
+            {!selectedDay.open && (
+              <div style={{
+                background: '#FEF2F2', border: '2px solid #FCA5A5', color: '#991B1B',
+                padding: '16px 18px', borderRadius: 14, marginBottom: 14,
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <Ban size={22} color="#DC2626" style={{ flexShrink: 0 }} />
+                  <div style={{ flex: 1, minWidth: 200 }}>
+                    <div style={{ fontWeight: 900, fontSize: '1rem' }}>
+                      🚫 วันหยุด / ปิดเรียน: {selectedDay.label} — ไม่ต้องเช็คชื่อ
+                    </div>
+                    <div style={{ fontSize: '0.8rem', color: '#7F1D1D', marginTop: 2 }}>
+                      {fmtThai(date)} · ระบบปิดตารางเช็คชื่อในวันหยุดอัตโนมัติตามปฏิทินเปิด-ปิดโรงเรียน
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {recentDates[0] && recentDates[0] !== date && (
+                      <button
+                        type="button"
+                        onClick={() => setDate(recentDates[0])}
+                        style={{
+                          background: '#0F172A', color: 'white', border: 'none', borderRadius: 9,
+                          padding: '8px 13px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                        }}
+                      >
+                        ไปวันเปิดเรียนล่าสุด ({fmtThai(recentDates[0]).split(' ').slice(0, 2).join(' ')})
+                      </button>
+                    )}
+                    {isSuper && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (unlockClosedDay) {
+                            setUnlockClosedDay(false);
+                          } else if (confirm(`วันที่ ${fmtThai(date)} เป็นวันหยุด (${selectedDay.label})\nต้องการปลดล็อกเพื่อดูหรือแก้ไขข้อมูลเก่า?`)) {
+                            setUnlockClosedDay(true);
+                          }
+                        }}
+                        style={{
+                          background: unlockClosedDay ? '#DC2626' : 'white',
+                          color: unlockClosedDay ? 'white' : '#991B1B',
+                          border: '1px solid #FCA5A5', borderRadius: 9,
+                          padding: '8px 13px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                          display: 'inline-flex', alignItems: 'center', gap: 5,
+                        }}
+                      >
+                        {unlockClosedDay
+                          ? <><Lock size={14} /> ล็อกกลับเป็นวันหยุด</>
+                          : <><Unlock size={14} /> ปลดล็อกเพื่อดู/แก้ไขข้อมูลเก่า</>}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Future date banner */}
+            {isFutureDate && (
+              <div style={{
+                background: '#FEF3C7', border: '1px solid #FDE68A', color: '#92400E',
+                padding: '14px 16px', borderRadius: 12, marginBottom: 14, fontWeight: 800, fontSize: '0.9rem',
+              }}>
+                🚫 ยังไม่ถึงวันที่ {fmtThai(date)} — ไม่สามารถเช็คชื่อล่วงหน้าได้
+              </div>
+            )}
+
+            {/* Read-only banner for teachers viewing another class */}
+            {!canEditClass && !isClosedBlocked && !isFutureDate && (
               <div style={{
                 background: '#FEF3C7', border: '1px solid #FDE68A', color: '#92400E',
                 padding: '10px 14px', borderRadius: 10, marginBottom: 12,
                 fontSize: '0.85rem', fontWeight: 700,
               }}>
-                {canEditClass
-                  ? `🔒 โหมดอ่านอย่างเดียว — แก้ไขย้อนหลังต้องเข้าโดยผู้ดูแลระบบ (${fmtThai(date)})`
-                  : `🔒 อ่านอย่างเดียว — เช็คชื่อได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น`}
+                🔒 อ่านอย่างเดียว — เช็คชื่อได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น
+              </div>
+            )}
+
+            {/* Remote update notification while user has unsaved local edits */}
+            {remoteUpdatedWhileDirty && !isClosedBlocked && !isFutureDate && (
+              <div style={{
+                background: '#EFF6FF', border: '1px solid #BFDBFE', color: '#1E40AF',
+                padding: '10px 14px', borderRadius: 10, marginBottom: 12,
+                fontSize: '0.82rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+              }}>
+                <span>ℹ️ มีการอัปเดตข้อมูลวันนี้จากหน้าอื่น (เช่น อาหาร/เวร) ระบบคงค่าที่คุณติ๊กไว้ให้ — กดบันทึกเพื่อผสานข้อมูล</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecords(latestRemoteRecordsRef.current);
+                    setDirtyFlag(false);
+                  }}
+                  style={{
+                    marginLeft: 'auto', background: 'white', border: '1px solid #93C5FD', color: '#1D4ED8',
+                    borderRadius: 8, padding: '4px 10px', fontWeight: 800, fontSize: '0.76rem', cursor: 'pointer',
+                    display: 'inline-flex', alignItems: 'center', gap: 4,
+                  }}
+                >
+                  <RefreshCw size={12} /> โหลดค่าจากระบบแทน
+                </button>
               </div>
             )}
 
             {/* Load status / error banner before saving */}
-            {loadError && (
+            {loadError && !isClosedBlocked && !isFutureDate && (
               <div style={{
                 background: '#FEE2E2', border: '1px solid #FECACA', color: '#991B1B',
                 padding: '10px 14px', borderRadius: 10, marginBottom: 12,
@@ -702,7 +915,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                 ⚠️ {loadError}
               </div>
             )}
-            {!loadError && !docLoaded && !!classId && (
+            {!loadError && !docLoaded && !!classId && !isClosedBlocked && !isFutureDate && (
               <div style={{
                 background: '#E0F2FE', border: '1px solid #BAE6FD', color: '#075985',
                 padding: '10px 14px', borderRadius: 10, marginBottom: 12,
@@ -712,112 +925,155 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               </div>
             )}
 
-            {/* Quick actions */}
-            <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button onClick={() => markAll('present')} disabled={cannotEdit}
-                style={{ ...quickBtn, background: BRAND, opacity: cannotEdit ? 0.4 : 1 }}>
-                ✓ มาทั้งหมด
-              </button>
-              <button onClick={clearAll} disabled={cannotEdit}
-                style={{ ...quickBtn, background: '#EF4444', opacity: cannotEdit ? 0.4 : 1 }}>
-                ↺ ล้างทั้งหมด
-              </button>
-              <button onClick={save} disabled={saving || cannotEdit}
-                style={{ ...quickBtn, background: '#0F172A', marginLeft: 'auto', opacity: cannotEdit ? 0.4 : 1 }}>
-                <Save size={14} style={{ marginRight: 4 }} />{saving ? 'กำลังบันทึก…' : !docLoaded ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
-              </button>
-              {savedAt && <span style={{ fontSize: '0.72rem', color: BRAND, fontWeight: 700 }}>✓ {savedAt.toLocaleTimeString('th-TH')}</span>}
-            </div>
+            {/* Student check-in controls & list — hidden on closed holidays & future dates */}
+            {!isClosedBlocked && !isFutureDate && (
+              <>
+                {/* Quick actions */}
+                <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button onClick={() => markAll('present')} disabled={cannotEdit}
+                    style={{ ...quickBtn, background: BRAND, opacity: cannotEdit ? 0.4 : 1 }}>
+                    ✓ มาทั้งหมด
+                  </button>
+                  <button onClick={clearAll} disabled={cannotEdit}
+                    style={{ ...quickBtn, background: '#EF4444', opacity: cannotEdit ? 0.4 : 1 }}>
+                    ↺ ล้างทั้งหมด
+                  </button>
+                  <button onClick={save} disabled={saving || cannotEdit}
+                    style={{ ...quickBtn, background: '#0F172A', marginLeft: 'auto', opacity: cannotEdit ? 0.4 : 1 }}>
+                    <Save size={14} style={{ marginRight: 4 }} />{saving ? 'กำลังบันทึก…' : !docLoaded ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
+                  </button>
+                  {savedAt && !dirty && <span style={{ fontSize: '0.72rem', color: BRAND, fontWeight: 700 }}>✓ {savedAt.toLocaleTimeString('th-TH')}</span>}
+                  {dirty && <span style={{ fontSize: '0.72rem', color: '#B45309', fontWeight: 800 }}>● ยังไม่ได้บันทึก</span>}
+                </div>
 
-            {/* Mini summary */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 14 }}>
-              <Stat label="มา" value={counts.present} color={STATUS_COLORS.present} />
-              <Stat label="ขาด" value={counts.absent} color={STATUS_COLORS.absent} />
-              <Stat label="ลา" value={counts.leave} color={STATUS_COLORS.leave} />
-              <Stat label="ยังไม่เช็ค" value={counts.untracked} color="#94A3B8" />
-            </div>
+                {/* Mini summary */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 14 }}>
+                  <Stat label="มา" value={counts.present} color={STATUS_COLORS.present} />
+                  <Stat label="ขาด" value={counts.absent} color={STATUS_COLORS.absent} />
+                  <Stat label="ลา" value={counts.leave} color={STATUS_COLORS.leave} />
+                  <Stat label="ยังไม่เช็ค" value={counts.untracked} color="#94A3B8" />
+                </div>
 
-            {/* Student list */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {students.map((s, i) => {
-                const r = activeRecords[s.id];
-                const st = r?.status || 'present';
-                return (
-                  <div key={s.id} style={{
-                    background: 'white', borderRadius: 12, padding: '12px 14px',
-                    display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
-                    borderLeft: `4px solid ${STATUS_COLORS[st]}`,
-                  }}>
-                    <span style={{ fontWeight: 800, color: '#94A3B8', minWidth: 24 }}>{i + 1}</span>
-                    <span style={{ fontSize: '1.6rem' }}>{s.emoji || '🧒'}</span>
-                    <div style={{ flex: 1, minWidth: 180 }}>
-                      <div style={{ fontSize: '0.72rem', color: '#94A3B8' }}>{s.code}</div>
-                      <div style={{ fontWeight: 700, color: '#0F172A' }}>{s.name}</div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      {(['present', 'absent', 'leave'] as Status[]).map(status => (
-                        <button key={status} onClick={() => setStatus(s.id, status)}
-                          disabled={cannotEdit}
-                          style={{
-                          padding: '8px 12px', borderRadius: 10, border: 'none',
-                          cursor: cannotEdit ? 'not-allowed' : 'pointer',
-                          fontWeight: 800, fontSize: '0.78rem',
-                          background: st === status ? STATUS_COLORS[status] : '#F1F5F9',
-                          color: st === status ? 'white' : '#64748B',
-                          opacity: cannotEdit ? 0.5 : 1,
-                          display: 'inline-flex', alignItems: 'center', gap: 4,
-                        }}>
-                          {status === 'present' ? <Check size={12} /> : status === 'absent' ? <XIcon size={12} /> : <Clock size={12} />}
-                          {STATUS_LABELS[status]}
-                        </button>
-                      ))}
-                    </div>
+                {/* Student list */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {students.map((s, i) => {
+                    const r = activeRecords[s.id];
+                    const st = r?.status;
+                    const borderColor = st ? STATUS_COLORS[st] : '#CBD5E1';
+                    return (
+                      <div key={s.id} style={{
+                        background: 'white', borderRadius: 12, padding: '12px 14px',
+                        display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+                        borderLeft: `4px solid ${borderColor}`,
+                      }}>
+                        <span style={{ fontWeight: 800, color: '#94A3B8', minWidth: 24 }}>{i + 1}</span>
+                        <span style={{ fontSize: '1.6rem' }}>{s.emoji || '🧒'}</span>
+                        <div style={{ flex: 1, minWidth: 180 }}>
+                          <div style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
+                            {s.code} {!st && <span style={{ color: '#94A3B8', fontWeight: 700 }}>· ยังไม่เช็ค</span>}
+                          </div>
+                          <div style={{ fontWeight: 700, color: '#0F172A' }}>{s.name}</div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          {(['present', 'absent', 'leave'] as Status[]).map(status => (
+                            <button key={status} onClick={() => setStatus(s.id, status)}
+                              disabled={cannotEdit}
+                              style={{
+                              padding: '8px 12px', borderRadius: 10, border: 'none',
+                              cursor: cannotEdit ? 'not-allowed' : 'pointer',
+                              fontWeight: 800, fontSize: '0.78rem',
+                              background: st === status ? STATUS_COLORS[status] : '#F1F5F9',
+                              color: st === status ? 'white' : '#64748B',
+                              opacity: cannotEdit ? 0.5 : 1,
+                              display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}>
+                              {status === 'present' ? <Check size={12} /> : status === 'absent' ? <XIcon size={12} /> : <Clock size={12} />}
+                              {STATUS_LABELS[status]}
+                            </button>
+                          ))}
+                        </div>
 
-                    {st === 'present' && (
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <button
-                          onClick={() => setMilk(s.id, !!r?.noMilk)}
-                          disabled={cannotEdit}
-                          style={{
-                            background: r?.noMilk ? '#F1F5F9' : '#DBEAFE',
-                            color: r?.noMilk ? '#64748B' : '#1E40AF',
-                            border: `1px solid ${r?.noMilk ? '#CBD5E1' : '#93C5FD'}`,
-                            borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
-                            cursor: cannotEdit ? 'not-allowed' : 'pointer',
-                            opacity: cannotEdit ? 0.5 : 1,
-                            display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          🥛 {r?.noMilk ? 'ไม่กินนม' : 'กินนม'}
-                        </button>
-                        <button
-                          onClick={() => setBrush(s.id, !!r?.noBrush)}
-                          disabled={cannotEdit}
-                          style={{
-                            background: r?.noBrush ? '#F1F5F9' : '#CFFAFE',
-                            color: r?.noBrush ? '#64748B' : '#0891B2',
-                            border: `1px solid ${r?.noBrush ? '#CBD5E1' : '#67E8F9'}`,
-                            borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
-                            cursor: cannotEdit ? 'not-allowed' : 'pointer',
-                            opacity: cannotEdit ? 0.5 : 1,
-                            display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          🦷 {r?.noBrush ? 'ไม่แปรงฟัน' : 'แปรงฟัน'}
-                        </button>
+                        {st === 'present' && (
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <button
+                              onClick={() => setMilk(s.id, !!r?.noMilk)}
+                              disabled={cannotEdit}
+                              style={{
+                                background: r?.noMilk ? '#F1F5F9' : '#DBEAFE',
+                                color: r?.noMilk ? '#64748B' : '#1E40AF',
+                                border: `1px solid ${r?.noMilk ? '#CBD5E1' : '#93C5FD'}`,
+                                borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
+                                cursor: cannotEdit ? 'not-allowed' : 'pointer',
+                                opacity: cannotEdit ? 0.5 : 1,
+                                display: 'inline-flex', alignItems: 'center', gap: 4,
+                              }}
+                            >
+                              🥛 {r?.noMilk ? 'ไม่กินนม' : 'กินนม'}
+                            </button>
+                            <button
+                              onClick={() => setBrush(s.id, !!r?.noBrush)}
+                              disabled={cannotEdit}
+                              style={{
+                                background: r?.noBrush ? '#F1F5F9' : '#CFFAFE',
+                                color: r?.noBrush ? '#64748B' : '#0891B2',
+                                border: `1px solid ${r?.noBrush ? '#CBD5E1' : '#67E8F9'}`,
+                                borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
+                                cursor: cannotEdit ? 'not-allowed' : 'pointer',
+                                opacity: cannotEdit ? 0.5 : 1,
+                                display: 'inline-flex', alignItems: 'center', gap: 4,
+                              }}
+                            >
+                              🦷 {r?.noBrush ? 'ไม่แปรงฟัน' : 'แปรงฟัน'}
+                            </button>
+                          </div>
+                        )}
+                        <input
+                          placeholder="หมายเหตุ..."
+                          value={r?.note || ''}
+                          readOnly={cannotEdit}
+                          onChange={e => setNote(s.id, e.target.value)}
+                          style={{ ...inp, maxWidth: 180, fontSize: '0.78rem' }}
+                        />
                       </div>
-                    )}
-                    <input
-                      placeholder="หมายเหตุ..."
-                      value={r?.note || ''}
-                      readOnly={cannotEdit}
-                      onChange={e => setNote(s.id, e.target.value)}
-                      style={{ ...inp, maxWidth: 180, fontSize: '0.78rem' }}
-                    />
+                    );
+                  })}
+                </div>
+
+                {/* Sticky Bottom Save Bar (easy thumb reach on mobile & long classes) */}
+                {canEditClass && (
+                  <div style={{
+                    position: 'sticky', bottom: 0, zIndex: 40,
+                    marginTop: 16, padding: '10px 14px',
+                    background: 'rgba(255,255,255,0.96)', backdropFilter: 'blur(8px)',
+                    borderTop: '1px solid #FED7AA', borderRadius: '14px 14px 0 0',
+                    boxShadow: '0 -6px 20px rgba(15,23,42,0.1)',
+                    display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+                  }}>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#334155', flex: 1, minWidth: 150 }}>
+                      <span style={{ color: STATUS_COLORS.present }}>มา {counts.present}</span> ·{' '}
+                      <span style={{ color: STATUS_COLORS.absent }}>ขาด {counts.absent}</span> ·{' '}
+                      <span style={{ color: STATUS_COLORS.leave }}>ลา {counts.leave}</span>
+                      {counts.untracked > 0 && <span style={{ color: '#64748B' }}> · ยังไม่เช็ค {counts.untracked}</span>}
+                      {dirty && <div style={{ fontSize: '0.7rem', color: '#B45309' }}>มีการเปลี่ยนแปลงที่ยังไม่ได้บันทึก</div>}
+                    </div>
+                    <button
+                      onClick={save}
+                      disabled={saving || cannotEdit}
+                      style={{
+                        background: dirty ? BRAND : '#0F172A', color: 'white', border: 'none',
+                        borderRadius: 10, padding: '10px 20px', fontWeight: 900, fontSize: '0.9rem',
+                        cursor: saving || cannotEdit ? 'not-allowed' : 'pointer',
+                        opacity: cannotEdit ? 0.5 : 1,
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                      }}
+                    >
+                      <Save size={16} />
+                      {saving ? 'กำลังบันทึก…' : !docLoaded ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
+                    </button>
                   </div>
-                );
-              })}
-            </div>
+                )}
+              </>
+            )}
           </>
         )}
 
@@ -828,9 +1084,15 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white',
               padding: '1.5rem', borderRadius: 18, marginBottom: 14, textAlign: 'center',
             }}>
-              <div style={{ fontSize: '0.85rem', opacity: 0.9 }}>อัตราการเข้าเรียนวันนี้</div>
-              <div style={{ fontSize: '3rem', fontWeight: 900, marginTop: 4 }}>{pct}%</div>
-              <div style={{ fontSize: '0.85rem', opacity: 0.9 }}>{counts.present} จาก {total} คน</div>
+              <div style={{ fontSize: '0.85rem', opacity: 0.9 }}>อัตราการเข้าเรียนวันที่ {fmtThai(date)}</div>
+              <div style={{ fontSize: '3rem', fontWeight: 900, marginTop: 4 }}>
+                {checkedTotal === 0 ? '—' : `${pct}%`}
+              </div>
+              <div style={{ fontSize: '0.85rem', opacity: 0.9 }}>
+                {checkedTotal === 0
+                  ? 'ยังไม่ได้เช็คชื่อวันนี้'
+                  : `${counts.present} จาก ${total} คน${counts.untracked > 0 ? ` (ยังไม่เช็ค ${counts.untracked} คน)` : ''}`}
+              </div>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10, marginBottom: 14 }}>
@@ -1120,16 +1382,17 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
   // ─── Today's attendance per class ───
   const todayPerClass = useMemo(() => {
     const map = new Map<string, AttDoc>();
-    allDocs.filter(d => d.date === today).forEach(d => map.set(d.classId, d));
+    allDocs.filter(d => d.date === today && Object.keys(d.records || {}).length > 0).forEach(d => map.set(d.classId, d));
     return classes.map(c => {
       const doc = map.get(c.classId);
-      if (!doc) return { c, status: 'pending' as const, p: 0, a: 0, l: 0 };
+      if (!doc || Object.keys(doc.records || {}).length === 0) return { c, status: 'pending' as const, p: 0, a: 0, l: 0 };
       let p = 0, a = 0, l = 0;
       Object.values(doc.records || {}).forEach(r => {
         if (r.status === 'present') p++;
         else if (r.status === 'absent') a++;
         else if (r.status === 'leave') l++;
       });
+      if (p + a + l === 0) return { c, status: 'pending' as const, p: 0, a: 0, l: 0 };
       return { c, status: 'done' as const, p, a, l };
     });
   }, [classes, allDocs, today]);
@@ -1138,14 +1401,17 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
   const trend = useMemo(() => {
     const byDate: Record<string, { p: number; a: number; l: number }> = {};
     allDocs.forEach(d => {
+      const recs = Object.values(d.records || {});
+      if (recs.length === 0) return;
       if (!byDate[d.date]) byDate[d.date] = { p: 0, a: 0, l: 0 };
-      Object.values(d.records || {}).forEach(r => {
+      recs.forEach(r => {
         if (r.status === 'present') byDate[d.date].p++;
         else if (r.status === 'absent') byDate[d.date].a++;
         else if (r.status === 'leave') byDate[d.date].l++;
       });
     });
     return Object.entries(byDate)
+      .filter(([, v]) => v.p + v.a + v.l > 0)
       .map(([date, v]) => ({ date, ...v }))
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-30);
