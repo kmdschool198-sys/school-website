@@ -9,7 +9,9 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import QuickDate from '../components/QuickDate';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { todayIso } from '../utils/dates';
 import { toast } from '../components/GlobalToast';
 import ExcelPasteModal from '../components/ExcelPasteModal';
@@ -385,6 +387,11 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             <div style={{ fontSize: '1.3rem', fontWeight: 900 }}>💰 ระบบออมทรัพย์นักเรียน</div>
             <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>กรอกไว 1 คลิก · วางจาก Excel · พิมพ์แบบฟอร์มราชการ A4 · {userName}</div>
           </div>
+          <WordExportButton
+            fileName={`รายงานออมทรัพย์_${current?.label || ''}_${date}`}
+            selector=".saving-print-doc"
+            style={{ background: 'white', color: '#1D4ED8', padding: '6px 12px', fontSize: '0.8rem' }}
+          />
           <button onClick={() => window.print()} style={{ ...btnLogout, background: 'white', color: '#065F46', border: 'none' }}>
             <Printer size={14} /> พิมพ์ฟอร์มราชการ (A4)
           </button>
@@ -427,6 +434,11 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             >
               <ClipboardPaste size={14} /> วางจาก Excel
             </button>
+            <WordExportButton
+              fileName={`รายงานออมทรัพย์_${current?.label || ''}_${date}`}
+              selector=".saving-print-doc"
+              label="โหลด Word (.docx)"
+            />
             <button onClick={() => window.print()} style={{ ...btnSecondary, background: '#1D4ED8', color: 'white', border: 'none' }}>
               <Printer size={14} /> พิมพ์ใบสรุปออมทรัพย์ (A4)
             </button>
@@ -627,35 +639,23 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         />
       </main>
 
-      {/* ─── OFFICIAL GOVERNMENT PRINT FORM (A4 PORTRAIT) ─── */}
-      <div className="print-area" style={{ display: 'none', background: 'white', fontFamily: "'Sarabun', sans-serif", color: '#000' }}>
-        <div style={{ textAlign: 'center', marginBottom: 14 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 52, height: 52, objectFit: 'contain', marginBottom: 4 }}
-          />
-          <div style={{ fontWeight: 900, fontSize: '15pt', lineHeight: 1.3 }}>
-            แบบรายงานการออมทรัพย์นักเรียนตามโครงการส่งเสริมการออมตามหลักปรัชญาของเศรษฐกิจพอเพียง
-          </div>
-          <div style={{ fontWeight: 800, fontSize: '12pt', lineHeight: 1.35 }}>
-            {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-          </div>
-          <div style={{ fontSize: '11pt', marginTop: 4 }}>
-            ระดับชั้น <b>{current?.fullClassName || current?.label || '-'}</b> &nbsp;·&nbsp; ข้อมูล ณ วันที่ <b>{thaiDateLabel}</b>
-          </div>
-        </div>
+      {/* ─── OFFICIAL GOVERNMENT PRINT FORM (A4 PORTRAIT, left 3cm right 2cm, TH Sarabun 16pt) ─── */}
+      <OfficialDocument className="saving-print-doc" style={{ display: 'none' }}>
+        <OfficialHeader
+          title="แบบรายงานการออมทรัพย์นักเรียนตามโครงการส่งเสริมการออมตามหลักปรัชญาของเศรษฐกิจพอเพียง"
+          lines={[`ระดับชั้น ${current?.fullClassName || current?.label || '-'}   ข้อมูล ณ วันที่ ${thaiDateLabel}`]}
+        />
 
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5pt' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14pt' }}>
           <thead>
-            <tr style={{ background: '#F1F5F9' }}>
-              <th style={{ ...pTh, width: '7%' }}>เลขที่</th>
-              <th style={{ ...pTh, width: '14%' }}>รหัสประจำตัว</th>
-              <th style={{ ...pTh, width: '33%', textAlign: 'left', paddingLeft: 8 }}>ชื่อ - นามสกุล</th>
-              <th style={{ ...pTh, width: '11%' }}>ฝากวันนี้ (บาท)</th>
-              <th style={{ ...pTh, width: '12%' }}>ฝากเดือนนี้ (บาท)</th>
-              <th style={{ ...pTh, width: '11%' }}>ถอนเดือนนี้ (บาท)</th>
-              <th style={{ ...pTh, width: '12%' }}>คงเหลือ (บาท)</th>
+            <tr>
+              <th style={{ ...officialTh, width: '7%' }}>เลขที่</th>
+              <th style={{ ...officialTh, width: '14%' }}>รหัสประจำตัว</th>
+              <th style={{ ...officialTh, width: '33%', textAlign: 'left', paddingLeft: 8 }}>ชื่อ - นามสกุล</th>
+              <th style={{ ...officialTh, width: '11%' }}>ฝากวันนี้<br />(บาท)</th>
+              <th style={{ ...officialTh, width: '12%' }}>ฝากเดือนนี้<br />(บาท)</th>
+              <th style={{ ...officialTh, width: '11%' }}>ถอนเดือนนี้<br />(บาท)</th>
+              <th style={{ ...officialTh, width: '12%' }}>คงเหลือ<br />(บาท)</th>
             </tr>
           </thead>
           <tbody>
@@ -665,48 +665,40 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
               const bal = balanceOf(s);
               return (
                 <tr key={s.id}>
-                  <td style={pTd}>{i + 1}</td>
-                  <td style={pTd}>{s.code || '-'}</td>
-                  <td style={{ ...pTd, textAlign: 'left', paddingLeft: 8 }}>{s.name}</td>
-                  <td style={pTd}>{e?.amount ? e.amount.toLocaleString('th-TH') : '-'}</td>
-                  <td style={pTd}>{mBal > 0 ? mBal.toLocaleString('th-TH') : '-'}</td>
-                  <td style={pTd}>{monthWithdrawnOf(s) > 0 ? monthWithdrawnOf(s).toLocaleString('th-TH') : '-'}</td>
-                  <td style={{ ...pTd, fontWeight: 700 }}>{bal > 0 ? bal.toLocaleString('th-TH') : '-'}</td>
+                  <td style={officialTd}>{i + 1}</td>
+                  <td style={officialTd}>{s.code || '-'}</td>
+                  <td style={{ ...officialTdLeft, paddingLeft: 8 }}>{s.name}</td>
+                  <td style={officialTd}>{e?.amount ? e.amount.toLocaleString('th-TH') : '-'}</td>
+                  <td style={officialTd}>{mBal > 0 ? mBal.toLocaleString('th-TH') : '-'}</td>
+                  <td style={officialTd}>{monthWithdrawnOf(s) > 0 ? monthWithdrawnOf(s).toLocaleString('th-TH') : '-'}</td>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>{bal > 0 ? bal.toLocaleString('th-TH') : '-'}</td>
                 </tr>
               );
             })}
-            <tr style={{ fontWeight: 800, background: '#F8FAFC' }}>
-              <td colSpan={3} style={{ ...pTd, textAlign: 'right', paddingRight: 10 }}>
+            <tr className="shade" style={{ fontWeight: 700, background: SHADE }}>
+              <td colSpan={3} style={{ ...officialTd, textAlign: 'right', paddingRight: 10 }}>
                 รวมทั้งสิ้น ({students.length} คน)
               </td>
-              <td style={pTd}>{todayTotal.toLocaleString('th-TH')}</td>
-              <td style={pTd}>{monthTotal.toLocaleString('th-TH')}</td>
-              <td style={pTd}>{monthWithdrawnTotal.toLocaleString('th-TH')}</td>
-              <td style={pTd}>{allTimeTotal.toLocaleString('th-TH')}</td>
+              <td style={officialTd}>{todayTotal.toLocaleString('th-TH')}</td>
+              <td style={officialTd}>{monthTotal.toLocaleString('th-TH')}</td>
+              <td style={officialTd}>{monthWithdrawnTotal.toLocaleString('th-TH')}</td>
+              <td style={officialTd}>{allTimeTotal.toLocaleString('th-TH')}</td>
             </tr>
           </tbody>
         </table>
 
-        <div style={{ marginTop: 36, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 40, textAlign: 'center', fontSize: '11pt' }}>
-          <div>
-            <div>ลงชื่อ ....................................................... ครูประจำชั้น/ผู้รับฝาก</div>
-            <div style={{ marginTop: 4 }}>({current?.homeroomTeacher || userName || '.......................................................'})</div>
-            <div style={{ marginTop: 2 }}>ครูประจำชั้น {current?.label}</div>
-          </div>
-          <div>
-            <div>ลงชื่อ ....................................................... ผู้รับรองข้อมูล</div>
-            <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
-            <div style={{ marginTop: 2 }}>ผู้อำนวยการ{SCHOOL_NAME}</div>
-          </div>
-        </div>
-      </div>
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', name: current?.homeroomTeacher || userName || '', position: `ครูประจำชั้น${current?.label ? ` ${current.label}` : ''}` },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
 
       <style>{`
         @media print {
-          @page { size: A4 portrait; margin: 12mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           body { background: white !important; }
           .no-print { display: none !important; }
-          .print-area { display: block !important; }
+          .saving-print-doc { display: block !important; }
         }
       `}</style>
     </div>
@@ -729,5 +721,3 @@ const btnLogout: React.CSSProperties = { background: 'rgba(255,255,255,0.2)', co
 const btnSecondary: React.CSSProperties = { background: 'white', color: '#475569', border: '1px solid #E2E8F0', borderRadius: 8, padding: '8px 14px', fontWeight: 700, fontSize: '0.85rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
 const th: React.CSSProperties = { padding: '10px 12px', fontWeight: 800, fontSize: '0.8rem', textAlign: 'center' };
 const td: React.CSSProperties = { padding: '8px 10px', textAlign: 'center' };
-const pTh: React.CSSProperties = { border: '1px solid #000', padding: '6px 4px', fontWeight: 800, textAlign: 'center' };
-const pTd: React.CSSProperties = { border: '1px solid #000', padding: '5px 4px', textAlign: 'center' };

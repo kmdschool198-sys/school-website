@@ -15,7 +15,9 @@ import {
   subjectsForSemester,
 } from '../data/academicData';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft } from '../components/print/officialStyles';
 
 interface SubjectDistRow {
   classId: string;
@@ -552,6 +554,12 @@ function AcademicSummaryContent() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <WordExportButton
+            fileName={`สรุปผลสัมฤทธิ์ทางการเรียน_${semester}`}
+            selector=".only-print-exec-acad"
+            label="ดาวน์โหลด Word (.docx)"
+            style={{ borderRadius: 999, padding: '9px 18px', fontSize: '0.84rem', background: '#0369A1' }}
+          />
           <button
             type="button"
             onClick={() => window.print()}
@@ -1232,48 +1240,39 @@ function AcademicSummaryContent() {
       )}
 
       {/* ================= OFFICIAL A4 EXECUTIVE PRINT REPORT ================= */}
-      <div className="only-print-exec-acad print-area">
-        <div style={{ textAlign: 'center', marginBottom: 10 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 54, height: 54, objectFit: 'contain', margin: '0 auto 4px' }}
-          />
-          <div style={{ fontSize: '14pt', fontWeight: 800 }}>
-            รายงานสรุปผลสัมฤทธิ์ทางการเรียนและการวิเคราะห์คุณภาพการจัดการเรียนรู้ (สำหรับผู้บริหาร)
-          </div>
-          <div style={{ fontSize: '11pt', fontWeight: 700 }}>
-            {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION} &nbsp;|&nbsp; {semester} &nbsp;|&nbsp; GPA เฉลี่ยทั้งโรงเรียน: {directorAnalytics.schoolAvgGpa.toFixed(2)}
-          </div>
-        </div>
+      <OfficialDocument className="only-print-exec-acad">
+        <OfficialHeader
+          title="รายงานสรุปผลสัมฤทธิ์ทางการเรียนและการวิเคราะห์คุณภาพการจัดการเรียนรู้ (สำหรับผู้บริหาร)"
+          lines={[`${semester}   GPA เฉลี่ยทั้งโรงเรียน ${directorAnalytics.schoolAvgGpa.toFixed(2)}`]}
+        />
 
-        <div style={{ fontWeight: 800, fontSize: '10.5pt', marginBottom: 4 }}>
+        <div className="official-section-title">
           1. สรุปผลสัมฤทธิ์รายชั้นเรียน (วิชาที่นักเรียนเก่งที่สุด และวิชาที่ต้องเร่งยกระดับ)
         </div>
-        <table className="exec-print-table" style={{ marginBottom: 12 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt', marginBottom: 12 }}>
           <thead>
             <tr>
-              <th style={{ width: '9%' }}>ชั้น</th>
-              <th style={{ width: '9%' }}>จำนวน</th>
-              <th style={{ width: '10%' }}>GPA ห้อง</th>
-              <th style={{ width: '36%' }}>วิชาที่ผลสัมฤทธิ์สูงสุด (จุดแข็ง)</th>
-              <th style={{ width: '36%' }}>วิชาที่ควรเสริมเร่งด่วน (จุดที่ต้องพัฒนา)</th>
+              <th style={{ ...officialTh, width: '9%' }}>ชั้น</th>
+              <th style={{ ...officialTh, width: '9%' }}>จำนวน</th>
+              <th style={{ ...officialTh, width: '10%' }}>GPA ห้อง</th>
+              <th style={{ ...officialTh, width: '36%' }}>วิชาที่ผลสัมฤทธิ์สูงสุด (จุดแข็ง)</th>
+              <th style={{ ...officialTh, width: '36%' }}>วิชาที่ควรเสริมเร่งด่วน (จุดที่ต้องพัฒนา)</th>
             </tr>
           </thead>
           <tbody>
             {directorAnalytics.classStrengthWeakness.map(r => (
               <tr key={r.classId}>
-                <td style={{ textAlign: 'center', fontWeight: 700 }}>{r.shortName}/1</td>
-                <td style={{ textAlign: 'center' }}>{r.studentCount} คน</td>
-                <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                <td style={{ ...officialTd, fontWeight: 700 }}>{r.shortName}/1</td>
+                <td style={officialTd}>{r.studentCount} คน</td>
+                <td style={{ ...officialTd, fontWeight: 700 }}>
                   {r.classAvgGpa !== null ? r.classAvgGpa.toFixed(2) : 'รอภาค 2'}
                 </td>
-                <td>
+                <td style={officialTdLeft}>
                   {r.strongest
                     ? `${r.strongest.code} ${r.strongest.name} (${r.strongest.gradedCount > 0 ? `GPA ${r.strongest.avgGrade.toFixed(2)}` : `${r.strongest.avgTotalScore.toFixed(1)}/50`})`
                     : '-'}
                 </td>
-                <td>
+                <td style={officialTdLeft}>
                   {r.weakest
                     ? `${r.weakest.code} ${r.weakest.name} (${r.weakest.gradedCount > 0 ? `GPA ${r.weakest.avgGrade.toFixed(2)}` : `${r.weakest.avgTotalScore.toFixed(1)}/50`})`
                     : '-'}
@@ -1283,27 +1282,27 @@ function AcademicSummaryContent() {
           </tbody>
         </table>
 
-        <div style={{ fontWeight: 800, fontSize: '10.5pt', marginBottom: 4 }}>
+        <div className="official-section-title">
           2. อันดับผลสัมฤทธิ์แยกตาม 8 กลุ่มสาระการเรียนรู้
         </div>
-        <table className="exec-print-table" style={{ marginBottom: 18 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt', marginBottom: 14 }}>
           <thead>
             <tr>
-              <th style={{ width: '8%' }}>อันดับ</th>
-              <th style={{ width: '32%' }}>กลุ่มสาระการเรียนรู้</th>
-              <th style={{ width: '20%' }}>เกรดเฉลี่ยรวม (GPA)</th>
-              <th style={{ width: '20%' }}>ร้อยละเกรด 3 ขึ้นไป</th>
-              <th style={{ width: '20%' }}>การประเมินคุณภาพ</th>
+              <th style={{ ...officialTh, width: '8%' }}>อันดับ</th>
+              <th style={{ ...officialTh, width: '32%' }}>กลุ่มสาระการเรียนรู้</th>
+              <th style={{ ...officialTh, width: '20%' }}>เกรดเฉลี่ยรวม (GPA)</th>
+              <th style={{ ...officialTh, width: '20%' }}>ร้อยละเกรด 3 ขึ้นไป</th>
+              <th style={{ ...officialTh, width: '20%' }}>การประเมินคุณภาพ</th>
             </tr>
           </thead>
           <tbody>
             {directorAnalytics.groupRanking.map((g, i) => (
               <tr key={g.key}>
-                <td style={{ textAlign: 'center', fontWeight: 700 }}>{i + 1}</td>
-                <td>{g.label}</td>
-                <td style={{ textAlign: 'center', fontWeight: 800 }}>{g.avgGpa.toFixed(2)}</td>
-                <td style={{ textAlign: 'center', fontWeight: 700 }}>{g.avgPct3Up.toFixed(1)}%</td>
-                <td style={{ textAlign: 'center' }}>
+                <td style={{ ...officialTd, fontWeight: 700 }}>{i + 1}</td>
+                <td style={officialTdLeft}>{g.label}</td>
+                <td style={{ ...officialTd, fontWeight: 700 }}>{g.avgGpa.toFixed(2)}</td>
+                <td style={{ ...officialTd, fontWeight: 700 }}>{g.avgPct3Up.toFixed(1)}%</td>
+                <td style={officialTd}>
                   {g.avgGpa >= 3.0 ? 'ดีเยี่ยม' : g.avgGpa >= 2.5 ? 'ดี' : 'ควรส่งเสริม'}
                 </td>
               </tr>
@@ -1311,32 +1310,18 @@ function AcademicSummaryContent() {
           </tbody>
         </table>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, textAlign: 'center', fontSize: '10.5pt', marginTop: 20 }}>
-          <div>
-            <div>ลงชื่อ .......................................................... หัวหน้างานวิชาการ</div>
-            <div style={{ marginTop: 4 }}>(..........................................................)</div>
-          </div>
-          <div>
-            <div>ลงชื่อ .......................................................... ผู้อำนวยการโรงเรียน</div>
-            <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
-            <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-          </div>
-        </div>
-      </div>
+        <SignatureBlock signers={[
+          { role: 'หัวหน้างานวิชาการ', position: 'หัวหน้างานวิชาการ' },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
 
       <style>{`
         .only-print-exec-acad { display: none; }
-        .exec-print-table { width: 100%; border-collapse: collapse; font-size: 9.5pt; }
-        .exec-print-table th, .exec-print-table td { border: 1px solid #000; padding: 4px 6px; }
-        .exec-print-table th { background: #F1F5F9; font-weight: 800; text-align: center; }
         @media print {
-          @page { size: A4 portrait; margin: 10mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           .no-print { display: none !important; }
-          .only-print-exec-acad {
-            display: block !important;
-            font-family: 'Sarabun', 'TH SarabunPSK', sans-serif;
-            color: #000;
-          }
+          .only-print-exec-acad { display: block !important; }
         }
       `}</style>
     </SmartSchoolLayout>

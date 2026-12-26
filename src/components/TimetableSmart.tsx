@@ -12,6 +12,8 @@ import { todayIso } from '../utils/dates';
 import { namesInclude, normalizePersonName } from '../utils/staffScope';
 import type { Club } from '../data/clubs';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { SignatureBlock, WordExportButton } from './print/Official';
+import { DIRECTOR_SIGNER } from './print/officialStyles';
 import {
   Printer, Save, AlertTriangle, X, Users, BookOpen, Calendar as Cal,
   Coffee, UserPlus, Download, Upload, RotateCcw, Database, CloudOff,
@@ -1591,14 +1593,30 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       if (room) tSched[`${slot}${SEP}${day}`] = { room, cell, mark };
     });
 
-    const teacherObj = data.teachers.find(t => teacherName(t) === activeTeacher);
+    // Include synthetic kindergarten schedule when viewing a kindergarten homeroom teacher
+    if (Object.keys(tSched).length === 0) {
+      const kgRoom = getKindergartenRoomForTeacher(activeTeacher);
+      if (kgRoom) {
+        data.days.forEach(day => {
+          data.slots.forEach(slot => {
+            tSched[`${slot.id}${SEP}${day}`] = {
+              room: kgRoom,
+              cell: { subject: 'จัดประสบการณ์ปฐมวัย', teacher: activeTeacher },
+              mark: 'main',
+            };
+          });
+        });
+      }
+    }
+
+    const teacherObj = allTeachers.find(t => teacherName(t) === activeTeacher);
     const totalLoad = (teacherWeeklyLoad[activeTeacher]?.main || 0) + (teacherWeeklyLoad[activeTeacher]?.sub || 0);
 
     return (
       <div>
         {/* Quick Teacher Pills */}
         <div className="tt-no-print" style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
-          {data.teachers.map(t => {
+          {allTeachers.map(t => {
             const name = teacherName(t);
             const isSel = name === activeTeacher;
             return (
@@ -1925,7 +1943,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
 
   // ─── Render Workload Overview ───────────────────────────────────────────
   const renderOverview = () => {
-    const filtered = data.teachers.filter(t =>
+    const filtered = allTeachers.filter(t =>
       !search || `${t.first} ${t.last} ${t.dept || ''}`.toLowerCase().includes(search.toLowerCase())
     );
     return (
@@ -2631,6 +2649,17 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         summaryMap[key].count++;
       }
     });
+    if (Object.keys(summaryMap).length === 0) {
+      const kgRoom = getKindergartenRoomForTeacher(tName);
+      if (kgRoom) {
+        return [{
+          code: 'ปฐมวัย',
+          name: 'จัดประสบการณ์ปฐมวัย',
+          rooms: new Set([kgRoom.label]),
+          count: data.days.length * data.slots.length,
+        }];
+      }
+    }
     return Object.values(summaryMap);
   };
 
@@ -2660,13 +2689,14 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     // 1. OFFICIAL TEACHER TIMETABLE (ตารางสอนรายบุคคล แบบฟอร์มราชการ สพฐ.)
     // ════════════════════════════════════════════════════════════════════════
     if (view === 'teacher') {
-      const teacherObj = data.teachers.find(t => teacherName(t) === activeTeacher);
+      const teacherObj = allTeachers.find(t => teacherName(t) === activeTeacher);
       const isPhattara = activeTeacher.includes('ภัทรสุดา');
       const subjSummary = getTeacherSubjectSummary(activeTeacher);
       const totalHours = subjSummary.reduce((sum, s) => sum + s.count, 0);
 
       // Matrix: [day][slotId] -> teaching cell info
       const matrix: Record<string, Record<number, { roomLabel: string; subject: string; isSub: boolean }>> = {};
+      let explicitCells = 0;
       data.days.forEach(d => {
         matrix[d] = {};
         data.slots.forEach(s => {
@@ -2684,9 +2714,20 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           });
           if (match) {
             matrix[d][s.id] = match;
+            explicitCells++;
           }
         });
       });
+      if (explicitCells === 0) {
+        const kgRoom = getKindergartenRoomForTeacher(activeTeacher);
+        if (kgRoom) {
+          data.days.forEach(d => {
+            data.slots.forEach(s => {
+              matrix[d][s.id] = { roomLabel: kgRoom.label, subject: 'จัดประสบการณ์ปฐมวัย', isSub: false };
+            });
+          });
+        }
+      }
 
       return (
         <div className="tt-official-print-doc">
@@ -3105,22 +3146,22 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       const many = absentInfo.length > 1;
       const compact = rows.length > 8;
       const line = '1px solid #000';
-      const th: React.CSSProperties = { border: line, padding: compact ? '5px 4px' : '7px 4px', fontWeight: 700, background: '#E5E7EB', textAlign: 'center', verticalAlign: 'middle' };
-      const tdc: React.CSSProperties = { border: line, padding: compact ? '4px 6px' : '5px 8px', verticalAlign: 'middle', minHeight: compact ? 28 : 36, wordBreak: 'break-word' };
+      const th: React.CSSProperties = { border: line, padding: compact ? '4px 4px' : '6px 4px', fontWeight: 700, background: '#EFEFEF', textAlign: 'center', verticalAlign: 'middle' };
+      const tdc: React.CSSProperties = { border: line, padding: compact ? '3px 6px' : '5px 8px', verticalAlign: 'middle', minHeight: compact ? 26 : 34, wordBreak: 'break-word' };
       const nowrap: React.CSSProperties = { whiteSpace: 'nowrap' };
       return (
-        <div className="tt-official-print-doc tt-sub-sheet" style={{ fontFamily: "'TH Sarabun New', 'Sarabun', sans-serif", color: '#000', fontSize: compact ? '11pt' : '12pt', lineHeight: 1.4 }}>
+        <div className="tt-official-print-doc tt-sub-sheet official-doc official-portrait" style={{ fontFamily: "'TH Sarabun New', 'TH SarabunPSK', 'Sarabun', sans-serif", color: '#000', fontSize: compact ? '14pt' : '15.5pt', lineHeight: 1.35 }}>
           {/* หัวกระดาษ (แบบฟอร์มธรรมดา ไม่ใช่บันทึกข้อความ) */}
-          <div style={{ textAlign: 'center', marginBottom: compact ? 10 : 14 }}>
+          <div className="official-header" style={{ textAlign: 'center', marginBottom: compact ? 8 : 12 }}>
             <img
-              src="/school_logo_kmd.png"
+              src={`${import.meta.env.BASE_URL}images/school-logo.png`}
               alt="ตราโรงเรียน"
-              style={{ width: compact ? 50 : 60, height: compact ? 50 : 60, objectFit: 'contain', marginBottom: 4 }}
-              onError={e => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
+              className="official-logo"
+              style={{ width: compact ? '1.7cm' : '2.0cm', height: compact ? '1.7cm' : '2.0cm', objectFit: 'contain', margin: '0 auto 4pt' }}
             />
-            <div style={{ fontSize: '18pt', fontWeight: 800 }}>บันทึกการจัดครูสอนแทน</div>
-            <div style={{ fontSize: '13pt', fontWeight: 700 }}>{data.school.name}</div>
-            <div>ภาคเรียนที่ {data.school.semester} ปีการศึกษา {data.school.year}</div>
+            <div className="official-title" style={{ fontSize: '18pt', fontWeight: 700 }}>บันทึกการจัดครูสอนแทน</div>
+            <div className="official-subtitle" style={{ fontSize: '16pt', fontWeight: 700 }}>{data.school.name || SCHOOL_NAME} {SCHOOL_AFFILIATION}</div>
+            <div className="official-line">ภาคเรียนที่ {data.school.semester} ปีการศึกษา {data.school.year}</div>
           </div>
 
           {/* ข้อมูลการลา */}
@@ -3140,12 +3181,12 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           {rows.length === 0 ? (
             <div style={{ border: line, padding: 16, textAlign: 'center' }}>ยังไม่มีการจัดครูสอนแทนในวันนี้</div>
           ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: compact ? '10pt' : '11pt', tableLayout: 'fixed' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: compact ? '13pt' : '14.5pt', tableLayout: 'fixed' }}>
               <colgroup>
-                <col style={{ width: '5%' }} />
-                <col style={{ width: '14%' }} />
+                <col style={{ width: '6%' }} />
+                <col style={{ width: '15%' }} />
                 <col style={{ width: '11%' }} />
-                <col style={{ width: many ? '19%' : '27%' }} />
+                <col style={{ width: many ? '18%' : '26%' }} />
                 {many && <col style={{ width: '17%' }} />}
                 <col style={{ width: many ? '19%' : '26%' }} />
                 <col />
@@ -3167,7 +3208,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                     <td style={{ ...tdc, textAlign: 'center' }}>{i + 1}</td>
                     <td style={{ ...tdc, ...nowrap, textAlign: 'center', lineHeight: 1.2 }}>
                       {row.slot?.label || `คาบที่ ${row.p.slotId}`}
-                      <div style={{ fontSize: '9pt' }}>{row.slot ? `${row.slot.start}–${row.slot.end}` : ''}</div>
+                      <div style={{ fontSize: '11.5pt' }}>{row.slot ? `${row.slot.start}–${row.slot.end}` : ''}</div>
                     </td>
                     <td style={{ ...tdc, textAlign: 'center' }}>{row.room?.label || '-'}</td>
                     <td style={tdc}>{row.p.subject || '-'}</td>
@@ -3184,38 +3225,28 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
             <b>หมายเหตุ:</b> ครูผู้สอนแทนดูแลนักเรียนตามแผนการจัดการเรียนรู้ที่ครูผู้ลามอบหมาย และบันทึกการมาเรียนของนักเรียนในคาบนั้น
           </div>
 
-          {/* ลายเซ็น */}
-          <div className="tt-sub-signatures" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, textAlign: 'center', marginTop: compact ? 28 : 40 }}>
-            <div>
-              <div style={{ height: 24 }} />
-              <div>ลงชื่อ ...............................................</div>
-              <div>({data.school.acadName || 'นางสาวนริศรา ทำจิตรเหมาะ'})</div>
-              <div>หัวหน้างานวิชาการ ผู้จัดสอนแทน</div>
-            </div>
-            <div>
-              <div style={{ height: 24 }}>☐ ทราบ &nbsp;&nbsp; ☐ อนุมัติ</div>
-              <div>ลงชื่อ ...............................................</div>
-              <div>({DIRECTOR_NAME})</div>
-              <div>ผู้อำนวยการสถานศึกษา</div>
-            </div>
-          </div>
+          {/* ลายเซ็นตามแบบเอกสารราชการ (ลงชื่อ / ตำแหน่ง / วันที่ ตรงแนวเดียวกัน) */}
+          <SignatureBlock signers={[
+            { role: 'หัวหน้างานวิชาการ ผู้จัดสอนแทน', name: data.school.acadName || '', position: 'หัวหน้างานวิชาการ ผู้จัดสอนแทน' },
+            { ...DIRECTOR_SIGNER, approvalLine: '☐ ทราบ     ☐ อนุมัติ' },
+          ]} />
         </div>
       );
     }
 
     // Fallback for master, overview and data views
     return (
-      <div className="tt-official-print-doc">
-        <div style={{ textAlign: 'center', marginBottom: 10 }}>
+      <div className="tt-official-print-doc official-doc official-landscape">
+        <div className="official-header" style={{ textAlign: 'center', marginBottom: 10 }}>
           <img
-            src="/school_logo_kmd.png"
+            src={`${import.meta.env.BASE_URL}images/school-logo.png`}
             alt="ตราโรงเรียน"
-            style={{ width: 44, height: 44, objectFit: 'contain', marginBottom: 2 }}
-            onError={e => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
+            className="official-logo"
+            style={{ width: '1.6cm', height: '1.6cm', objectFit: 'contain', margin: '0 auto 2pt' }}
           />
-          <h3 style={{ margin: 0, fontSize: '14pt', fontWeight: 900 }}>{printTitle}</h3>
-          <div style={{ fontSize: '9.5pt', color: '#334155', fontWeight: 700 }}>
-            {data.school.name} · สำนักงานเขตพื้นที่การศึกษาประถมศึกษากำแพงเพชร เขต 2 · ภาคเรียนที่ {data.school.semester} ปีการศึกษา {data.school.year}
+          <div className="official-title" style={{ fontSize: '17pt', fontWeight: 700 }}>{printTitle}</div>
+          <div className="official-subtitle" style={{ fontSize: '14pt', fontWeight: 700 }}>
+            {data.school.name || SCHOOL_NAME} {SCHOOL_AFFILIATION} · ภาคเรียนที่ {data.school.semester} ปีการศึกษา {data.school.year}
           </div>
         </div>
         <div className="tt-grid">
@@ -3236,7 +3267,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           }
           @page {
             size: A4 ${view === 'sub' ? 'portrait' : 'landscape'};
-            margin: ${view === 'sub' ? '15mm 15mm 15mm 20mm' : '5mm 8mm 5mm 8mm'};
+            margin: ${view === 'sub' ? '20mm 20mm 20mm 30mm' : '8mm 10mm 8mm 12mm'};
           }
           html, body {
             margin: 0 !important;
@@ -3398,6 +3429,13 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           </button>
         )}
 
+        <WordExportButton
+          fileName={view === 'sub' ? `ใบจัดสอนแทน_${subDate}` : view === 'teacher' ? `ตารางสอน_${activeTeacher}` : `ตารางเรียน_${activeRoom}`}
+          selector=".tt-print-portal .tt-official-print-doc"
+          landscape={view !== 'sub'}
+          label="Word (.docx)"
+          style={{ padding: '8px 12px', borderRadius: 10, fontSize: '0.82rem' }}
+        />
         <button
           onClick={handleTopPrint}
           style={{

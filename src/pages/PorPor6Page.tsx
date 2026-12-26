@@ -24,6 +24,7 @@ import {
 } from '../data/academicData';
 import { sameStudent, studentCodeOf } from '../utils/studentKey';
 import SssPorPor6PrintBook, { type SssPp6SheetKey } from '../components/SssPorPor6PrintBook';
+import { WordExportButton } from '../components/print/Official';
 
 type PrintMode = 'none' | 'single' | 'batch';
 type FormTemplate = 'sss_excel' | 'smartschool' | 'kmd_excel' | 'elective';
@@ -253,12 +254,18 @@ function PorPor6Content() {
             </button>
           </div>
 
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <span style={{ fontSize: '0.82rem', color: '#CBD5E1', fontWeight: 700 }}>
               {printMode === 'batch'
                 ? `พิมพ์ทั้งห้อง ${currentClass.shortName}/1 (${targetStudents.length} คน)`
                 : `นักเรียน: ${targetStudents[0]?.name || ''}`}
             </span>
+            <WordExportButton
+              fileName={`ปพ6_${currentClass.shortName}_${printMode === 'batch' ? 'ทั้งห้อง' : (targetStudents[0]?.name || 'รายคน')}`}
+              selector=".porpor6-print-container"
+              label="ดาวน์โหลด Word (.docx)"
+              style={{ background: '#0369A1', padding: '9px 16px', fontSize: '0.86rem' }}
+            />
             <button
               type="button"
               onClick={() => window.print()}

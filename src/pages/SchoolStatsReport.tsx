@@ -8,7 +8,9 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
 import { downloadCsvReport, makeReportRows } from '../utils/csvReport';
-import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { resolveSchoolDay } from '../data/schoolCalendar';
 
@@ -191,6 +193,11 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <input type="month" value={month} onChange={e => setMonth(e.target.value)} style={inp} />
+            <WordExportButton
+              fileName={`รายงานสถิติประจำเดือน_${month}`}
+              selector=".stats-print-doc"
+              style={{ background: 'white', color: '#1D4ED8', padding: '8px 12px', fontSize: '0.85rem' }}
+            />
             <button onClick={() => window.print()} style={btnPrint}>
               <Printer size={15} /> พิมพ์รายงาน
             </button>
@@ -269,85 +276,64 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
         </div>
       </main>
 
-      {/* Printable Report Layout (shown only during print) */}
-      <div className="print-area" style={{ display: 'none', background: 'white', fontFamily: 'Sarabun, sans-serif', color: '#000' }}>
-        <div style={{ textAlign: 'center', marginBottom: 18 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 52, height: 52, objectFit: 'contain', marginBottom: 4 }}
-          />
-          <div style={{ fontWeight: 900, fontSize: '18px', lineHeight: 1.4 }}>
-            แบบรายงานสรุปข้อมูลสถิตินักเรียนและการจัดสวัสดิการประจำเดือน
-          </div>
-          <div style={{ fontWeight: 800, fontSize: '15px', lineHeight: 1.4 }}>
-            {SCHOOL_NAME} &nbsp; สังกัดสำนักงานเขตพื้นที่การศึกษาประถมศึกษากำแพงเพชร เขต 2
-          </div>
-          <div style={{ fontSize: '14px', marginTop: 4 }}>
-            ประจำเดือน <b>{THAI_MONTHS[monthNum - 1]} พ.ศ. {yearNum + 543}</b>
-          </div>
-        </div>
+      {/* Printable Report Layout (shown only during print; A4 portrait left 3cm right 2cm TH Sarabun 16pt) */}
+      <OfficialDocument className="stats-print-doc" style={{ display: 'none' }}>
+        <OfficialHeader
+          title="แบบรายงานสรุปข้อมูลสถิตินักเรียนและการจัดสวัสดิการประจำเดือน"
+          lines={[`ประจำเดือน ${THAI_MONTHS[monthNum - 1]} พ.ศ. ${yearNum + 543}`]}
+        />
 
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', marginTop: 15 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14pt', marginTop: 10 }}>
           <thead>
             <tr>
-              <th style={printTh}>ที่</th>
-              <th style={printTh}>ชั้นเรียน</th>
-              <th style={printTh}>จำนวนนักเรียน (คน)</th>
-              <th style={printTh}>วันทำการสอน (วัน)</th>
-              <th style={printTh}>มาเรียนเฉลี่ย (คน/วัน)</th>
-              <th style={printTh}>ร้อยละการมาเรียน</th>
-              <th style={printTh}>นมที่ได้รับ (กล่อง)</th>
-              <th style={printTh}>แปรงฟัน (ครั้ง)</th>
+              <th style={officialTh}>ที่</th>
+              <th style={officialTh}>ชั้นเรียน</th>
+              <th style={officialTh}>จำนวนนักเรียน<br />(คน)</th>
+              <th style={officialTh}>วันทำการ<br />(วัน)</th>
+              <th style={officialTh}>มาเรียนเฉลี่ย<br />(คน/วัน)</th>
+              <th style={officialTh}>ร้อยละ<br />การมาเรียน</th>
+              <th style={officialTh}>นมที่ได้รับ<br />(กล่อง)</th>
+              <th style={officialTh}>แปรงฟัน<br />(ครั้ง)</th>
             </tr>
           </thead>
           <tbody>
             {classStats.map((x, i) => (
               <tr key={x.classId}>
-                <td style={{ ...printTd, textAlign: 'center' }}>{i + 1}</td>
-                <td style={printTd}>{x.label}</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.studentCount}</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.checkedDays}</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.avgPresent}</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.attRate}%</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.totalMilk}</td>
-                <td style={{ ...printTd, textAlign: 'center' }}>{x.totalBrush}</td>
+                <td style={officialTd}>{i + 1}</td>
+                <td style={officialTdLeft}>{x.label}</td>
+                <td style={officialTd}>{x.studentCount}</td>
+                <td style={officialTd}>{x.checkedDays}</td>
+                <td style={officialTd}>{x.avgPresent}</td>
+                <td style={officialTd}>{x.attRate}%</td>
+                <td style={officialTd}>{x.totalMilk}</td>
+                <td style={officialTd}>{x.totalBrush}</td>
               </tr>
             ))}
-            <tr style={{ fontWeight: 'bold', background: '#F8FAFC' }}>
-              <td colSpan={2} style={printTd}>สรุปผลรวมเฉลี่ย</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.totalStudents}</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.avgDays}</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.totalAvgPresent}</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.avgAttRate}%</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.totalMilk}</td>
-              <td style={{ ...printTd, textAlign: 'center' }}>{schoolSummary.totalBrush}</td>
+            <tr className="shade" style={{ fontWeight: 700, background: SHADE }}>
+              <td colSpan={2} style={officialTdLeft}>สรุปผลรวม / เฉลี่ย</td>
+              <td style={officialTd}>{schoolSummary.totalStudents}</td>
+              <td style={officialTd}>{schoolSummary.avgDays}</td>
+              <td style={officialTd}>{schoolSummary.totalAvgPresent}</td>
+              <td style={officialTd}>{schoolSummary.avgAttRate}%</td>
+              <td style={officialTd}>{schoolSummary.totalMilk}</td>
+              <td style={officialTd}>{schoolSummary.totalBrush}</td>
             </tr>
           </tbody>
         </table>
 
-        {/* Signatures block */}
-        <div style={{ marginTop: 50, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 60, textAlign: 'center', fontSize: '13px' }}>
-          <div>
-            <p>ลงชื่อ .............................................................. ผู้สรุปรายงาน</p>
-            <p style={{ marginTop: 6 }}>({userName || 'นางสาวนริศรา ทำจิตรเหมาะ'})</p>
-            <p style={{ marginTop: 4 }}>ครูผู้รับผิดชอบข้อมูลสถิตินักเรียน</p>
-          </div>
-          <div>
-            <p>ลงชื่อ .............................................................. ผู้รับรองรายงาน</p>
-            <p style={{ marginTop: 6 }}>({DIRECTOR_NAME})</p>
-            <p style={{ marginTop: 4 }}>ผู้อำนวยการ{SCHOOL_NAME}</p>
-          </div>
-        </div>
-      </div>
+        <SignatureBlock signers={[
+          { role: 'ผู้สรุปรายงาน', name: userName || '', position: 'ครูผู้รับผิดชอบข้อมูลสถิตินักเรียน' },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
 
       {/* Styled JSX/CSS for Printing & Layout */}
       <style>{`
         @media print {
-          @page { size: A4 portrait; margin: 15mm 12mm 15mm 12mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           body { background: white !important; }
           .no-print { display: none !important; }
-          .print-area { display: block !important; }
+          .stats-print-doc { display: block !important; }
         }
       `}</style>
     </div>
@@ -392,6 +378,3 @@ const btnLogout: React.CSSProperties = { background: 'rgba(255,255,255,0.2)', co
 
 const thCol: React.CSSProperties = { padding: '10px 12px', fontWeight: 800, fontSize: '0.85rem', textAlign: 'center', color: '#475569', whiteSpace: 'nowrap' };
 const tdCell: React.CSSProperties = { padding: '10px 12px', textAlign: 'center', color: '#334155' };
-
-const printTh: React.CSSProperties = { border: '1px solid #1E293B', padding: '6px 4px', background: '#F1F5F9', fontWeight: 'bold' };
-const printTd: React.CSSProperties = { border: '1px solid #1E293B', padding: '6px 6px' };

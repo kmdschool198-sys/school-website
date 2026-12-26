@@ -13,7 +13,7 @@ import { useAcademicData } from '../utils/academicStorage';
 import { scoreScheme, type ClassAcademicData, type StudentSubjectScore } from '../data/academicData';
 import { findStudentInYear, gpaOf, yearRows, yearsBack, type SubjectRow } from '../utils/studentRecord';
 import { activityOverall, itemsLevel, LEVEL_LABELS } from '../utils/assessment';
-import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTd, officialTdLeft, officialTh, SHADE } from '../components/print/officialStyles';
 import { useStaffScope } from '../utils/staffScope';
 import type { Role } from '../utils/teacherAuth';
@@ -96,7 +96,12 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
             {cls.students.map(s => <option key={s.code} value={s.code}>{s.no}. {s.name}</option>)}
           </select>
         </label>
-        {student && <button type="button" onClick={() => window.print()} style={printBtn}><Printer size={16} /> พิมพ์</button>}
+        {student && (
+          <>
+            <WordExportButton fileName={`ผลการเรียนรายบุคคล_${student.code}_${student.name}`} selector=".official-doc" />
+            <button type="button" onClick={() => window.print()} style={printBtn}><Printer size={16} /> พิมพ์</button>
+          </>
+        )}
         {!loaded && <span style={{ color: '#475569' }}>กำลังโหลดคะแนน…</span>}
       </div>
 
@@ -242,8 +247,8 @@ function StudentYear({ cls, studentCode, hasTerm2Subjects, pastYears }: {
         </div>
       ))}
 
-      <SignatureBlock signers={[{ role: 'ครูประจำชั้น', name: cls.homeroomTeachers[0] }, DIRECTOR_SIGNER]} />
-      <style>{`@media print { @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; } .print-area { padding: 0 !important; box-shadow: none !important; } }`}</style>
+      <SignatureBlock signers={[{ role: 'ครูประจำชั้น', name: cls.homeroomTeachers[0], position: `ครูประจำชั้น${cls.className}` }, DIRECTOR_SIGNER]} />
+      <style>{`@media print { @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; } .print-area { padding: 0 !important; box-shadow: none !important; } }`}</style>
     </OfficialDocument>
   );
 }

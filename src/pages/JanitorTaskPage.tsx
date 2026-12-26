@@ -12,7 +12,9 @@ import QuickDate from '../components/QuickDate';
 import DriveImage from '../components/DriveImage';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft } from '../components/print/officialStyles';
 import { janitorDocId } from '../data/janitor';
 import { usePersonnel, personnelIdByName, isJanitor } from '../utils/usePersonnel';
 import { normalizeThaiName } from '../utils/studentKey';
@@ -405,6 +407,13 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                 <CheckCircle2 size={15} /> {toastMsg}
               </span>
             )}
+            <WordExportButton
+              fileName={activeTab === 'history' ? `สรุปงานนักการรายสัปดาห์_${date}` : `ใบตรวจงานนักการ_${date}`}
+              selector=".only-print-janitor"
+              label="ดาวน์โหลด Word (.docx)"
+              onBeforeExport={() => flushPendingText()}
+              style={{ borderRadius: 999, padding: '9px 18px', fontSize: '0.84rem', background: '#0369A1' }}
+            />
             <button
               type="button"
               onClick={() => {
@@ -985,42 +994,30 @@ function JanitorTaskContent({ userName }: { userName: string }) {
       </div>
 
       {/* ================= OFFICIAL A4 PRINT SHEET (DAILY OR WEEKLY BASED ON ACTIVE TAB) ================= */}
-      <div className="only-print-janitor print-area">
+      <OfficialDocument className="only-print-janitor">
         {activeTab === 'history' ? (
           <>
-            <div style={{ textAlign: 'center', marginBottom: 12 }}>
-              <img
-                src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
-                alt="ตราโรงเรียน"
-                style={{ width: 58, height: 58, objectFit: 'contain', margin: '0 auto 4px' }}
-              />
-              <div style={{ fontSize: '15pt', fontWeight: 800 }}>
-                แบบรายงานสรุปการปฏิบัติงานของ นักการภารโรงประจำสัปดาห์
-              </div>
-              <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
-                {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-              </div>
-              <div style={{ fontSize: '11pt', fontWeight: 700, marginTop: 3 }}>
-                ประจำสัปดาห์ {weekLabel}
-              </div>
-            </div>
+            <OfficialHeader
+              title="แบบรายงานสรุปการปฏิบัติงานของนักการภารโรงประจำสัปดาห์"
+              lines={[`ประจำสัปดาห์ ${weekLabel}`]}
+            />
 
-            <table className="janitor-print-table" style={{ marginBottom: 12 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt', marginBottom: 10 }}>
               <thead>
                 <tr>
-                  <th style={{ width: '11%' }}>วันที่</th>
-                  <th style={{ width: '13%' }}>ผู้ปฏิบัติงาน</th>
-                  <th style={{ width: '24%' }}>ภารกิจช่วงเช้า</th>
-                  <th style={{ width: '24%' }}>ภารกิจช่วงบ่าย</th>
-                  <th style={{ width: '6%' }}>รูป</th>
-                  <th style={{ width: '10%' }}>ผลการตรวจ</th>
-                  <th style={{ width: '12%' }}>คะแนน/ความเห็น</th>
+                  <th style={{ ...officialTh, width: '11%' }}>วันที่</th>
+                  <th style={{ ...officialTh, width: '14%' }}>ผู้ปฏิบัติงาน</th>
+                  <th style={{ ...officialTh, width: '24%' }}>ภารกิจช่วงเช้า</th>
+                  <th style={{ ...officialTh, width: '24%' }}>ภารกิจช่วงบ่าย</th>
+                  <th style={{ ...officialTh, width: '6%' }}>รูป</th>
+                  <th style={{ ...officialTh, width: '10%' }}>ผลการตรวจ</th>
+                  <th style={{ ...officialTh, width: '11%' }}>คะแนน/ความเห็น</th>
                 </tr>
               </thead>
               <tbody>
                 {weekRecords.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 14 }}>
+                    <td colSpan={7} style={{ ...officialTd, padding: 14 }}>
                       ยังไม่มีบันทึกการปฏิบัติงานของนักการภารโรงในสัปดาห์นี้
                     </td>
                   </tr>
@@ -1029,31 +1026,31 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     .sort((a, b) => a.date.localeCompare(b.date))
                     .map(r => (
                       <tr key={r.id}>
-                        <td style={{ textAlign: 'center', fontWeight: 700 }}>{fmtThai(r.date)}</td>
-                        <td>{r.staffName}</td>
-                        <td>
+                        <td style={{ ...officialTd, fontWeight: 700 }}>{fmtThai(r.date)}</td>
+                        <td style={officialTdLeft}>{r.staffName}</td>
+                        <td style={officialTdLeft}>
                           <div><b>คำสั่ง:</b> {r.morningOrder || '-'}</div>
                           <div>
                             ทำแล้ว {r.morningChecklist?.length || 0} รายการ
                             {r.morningDetail ? ` · ${r.morningDetail}` : ''}
                           </div>
                         </td>
-                        <td>
+                        <td style={officialTdLeft}>
                           <div><b>คำสั่ง:</b> {r.afternoonOrder || '-'}</div>
                           <div>
                             ทำแล้ว {r.afternoonChecklist?.length || 0} รายการ
                             {r.afternoonDetail ? ` · ${r.afternoonDetail}` : ''}
                           </div>
                         </td>
-                        <td style={{ textAlign: 'center' }}>
+                        <td style={officialTd}>
                           {(r.morningPhotos?.length || 0) + (r.afternoonPhotos?.length || 0)}
                         </td>
-                        <td style={{ textAlign: 'center' }}>{r.complianceStatus}</td>
-                        <td>
-                          <div style={{ textAlign: 'center', fontWeight: 700 }}>
+                        <td style={officialTd}>{r.complianceStatus}</td>
+                        <td style={officialTd}>
+                          <div style={{ fontWeight: 700 }}>
                             {r.qualityStars > 0 ? `${r.qualityStars}/5 ดาว` : 'รอประเมิน'}
                           </div>
-                          {r.evaluatorComment && <div style={{ fontSize: '9.5pt' }}>{r.evaluatorComment}</div>}
+                          {r.evaluatorComment && <div style={{ fontSize: '12pt' }}>{r.evaluatorComment}</div>}
                         </td>
                       </tr>
                     ))
@@ -1061,7 +1058,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
               </tbody>
             </table>
 
-            <div style={{ border: '1.5px solid #000', padding: '8px 12px', marginBottom: 22, fontSize: '10.5pt', lineHeight: 1.7 }}>
+            <div style={{ border: '1px solid #000', padding: '6px 10px', marginBottom: 14, fontSize: '15pt', lineHeight: 1.45 }}>
               <b>สรุปประจำสัปดาห์:</b> บันทึกงาน {weekStats.total} วัน &nbsp;|&nbsp;
               ปฏิบัติได้ตามคำสั่งครบถ้วน {weekStats.fullPass} วัน &nbsp;|&nbsp;
               ทำได้บางส่วน {weekStats.partial} วัน &nbsp;|&nbsp;
@@ -1069,75 +1066,55 @@ function JanitorTaskContent({ userName }: { userName: string }) {
               รูปภาพหลักฐาน {weekStats.totalPhotos} รูป
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 32, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
-              <div>
-                <div>ลงชื่อ .......................................................... ผู้ปฏิบัติงาน</div>
-                <div style={{ marginTop: 4 }}>({selectedStaff})</div>
-                <div>ตำแหน่ง นักการภารโรง</div>
-              </div>
-              <div>
-                <div>ลงชื่อ .......................................................... ผู้ตรวจประเมิน/รับรอง</div>
-                <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
-                <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-              </div>
-            </div>
+            <SignatureBlock signers={[
+              { role: 'ผู้ปฏิบัติงาน', name: selectedStaff, position: 'นักการภารโรง' },
+              DIRECTOR_SIGNER,
+            ]} />
           </>
         ) : (
           <>
-            <div style={{ textAlign: 'center', marginBottom: 12 }}>
-              <img
-                src={`${import.meta.env.BASE_URL}school_logo_kmd.png`}
-                alt="ตราโรงเรียน"
-                style={{ width: 58, height: 58, objectFit: 'contain', margin: '0 auto 4px' }}
-              />
-              <div style={{ fontSize: '15pt', fontWeight: 800 }}>
-                แบบรายงานและประเมินผลการปฏิบัติงานของ นักการภารโรงประจำวัน (เช้า - บ่าย)
-              </div>
-              <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
-                {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-              </div>
-              <div style={{ fontSize: '11pt', fontWeight: 700, marginTop: 3 }}>
-                ประจำวันที่ {fmtThai(date)} &nbsp;|&nbsp; ผู้ปฏิบัติงาน: {displayRecord.staffName}
-              </div>
-            </div>
+            <OfficialHeader
+              title="แบบรายงานและประเมินผลการปฏิบัติงานของนักการภารโรงประจำวัน (เช้า - บ่าย)"
+              lines={[`ประจำวันที่ ${fmtThai(date)}   ผู้ปฏิบัติงาน ${displayRecord.staffName}`]}
+            />
 
-            <table className="janitor-print-table" style={{ marginBottom: 14 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14pt', marginBottom: 12 }}>
               <thead>
                 <tr>
-                  <th style={{ width: '16%' }}>ช่วงเวลา</th>
-                  <th style={{ width: '30%' }}>คำสั่งงานที่ได้รับมอบหมาย</th>
-                  <th style={{ width: '38%' }}>รายการปฏิบัติงานจริง</th>
-                  <th style={{ width: '16%' }}>หลักฐานรูปภาพ</th>
+                  <th style={{ ...officialTh, width: '16%' }}>ช่วงเวลา</th>
+                  <th style={{ ...officialTh, width: '30%' }}>คำสั่งงานที่ได้รับมอบหมาย</th>
+                  <th style={{ ...officialTh, width: '38%' }}>รายการปฏิบัติงานจริง</th>
+                  <th style={{ ...officialTh, width: '16%' }}>หลักฐานรูปภาพ</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>
                     ช่วงเช้า<br />(07:00 - 12:00 น.)
                   </td>
-                  <td>{displayRecord.morningOrder}</td>
-                  <td>
+                  <td style={officialTdLeft}>{displayRecord.morningOrder}</td>
+                  <td style={officialTdLeft}>
                     <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
                       {displayRecord.morningChecklist.map(c => <li key={c}>{c}</li>)}
                     </ul>
                     <div><b>สรุป:</b> {displayRecord.morningDetail}</div>
                   </td>
-                  <td style={{ textAlign: 'center' }}>
+                  <td style={officialTd}>
                     แนบลิงก์รูปภาพ<br /><b>{displayRecord.morningPhotos.length} รูป</b>
                   </td>
                 </tr>
                 <tr>
-                  <td style={{ textAlign: 'center', fontWeight: 800 }}>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>
                     ช่วงบ่าย<br />(13:00 - 16:30 น.)
                   </td>
-                  <td>{displayRecord.afternoonOrder}</td>
-                  <td>
+                  <td style={officialTdLeft}>{displayRecord.afternoonOrder}</td>
+                  <td style={officialTdLeft}>
                     <ul style={{ margin: '0 0 4px 16px', padding: 0 }}>
                       {displayRecord.afternoonChecklist.map(c => <li key={c}>{c}</li>)}
                     </ul>
                     <div><b>สรุป:</b> {displayRecord.afternoonDetail}</div>
                   </td>
-                  <td style={{ textAlign: 'center' }}>
+                  <td style={officialTd}>
                     แนบลิงก์รูปภาพ<br /><b>{displayRecord.afternoonPhotos.length} รูป</b>
                   </td>
                 </tr>
@@ -1145,8 +1122,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
             </table>
 
             {/* Evaluation Result Box */}
-            <div style={{ border: '1.5px solid #000', padding: '10px 14px', marginBottom: 22, fontSize: '11pt', lineHeight: 1.7 }}>
-              <div style={{ fontWeight: 800, textDecoration: 'underline', marginBottom: 4 }}>
+            <div style={{ border: '1px solid #000', padding: '8px 12px', marginBottom: 14, fontSize: '15pt', lineHeight: 1.5 }}>
+              <div style={{ fontWeight: 700, textDecoration: 'underline', marginBottom: 4 }}>
                 ผลการตรวจประเมินการปฏิบัติงานตามคำสั่ง (โดยผู้บริหารสถานศึกษา)
               </div>
               <div>
@@ -1163,35 +1140,20 @@ function JanitorTaskContent({ userName }: { userName: string }) {
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 32, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
-              <div>
-                <div>ลงชื่อ .......................................................... ผู้ปฏิบัติงาน</div>
-                <div style={{ marginTop: 4 }}>({displayRecord.staffName})</div>
-                <div>ตำแหน่ง นักการภารโรง</div>
-              </div>
-              <div>
-                <div>ลงชื่อ .......................................................... ผู้ตรวจประเมิน/รับรอง</div>
-                <div style={{ fontWeight: 800, marginTop: 4 }}>({DIRECTOR_NAME})</div>
-                <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-              </div>
-            </div>
+            <SignatureBlock signers={[
+              { role: 'ผู้ปฏิบัติงาน', name: displayRecord.staffName, position: 'นักการภารโรง' },
+              DIRECTOR_SIGNER,
+            ]} />
           </>
         )}
-      </div>
+      </OfficialDocument>
 
       <style>{`
         .only-print-janitor { display: none; }
-        .janitor-print-table { width: 100%; border-collapse: collapse; font-size: 10.5pt; }
-        .janitor-print-table th, .janitor-print-table td { border: 1px solid #000; padding: 6px 8px; vertical-align: top; }
-        .janitor-print-table th { background: #F1F5F9; font-weight: 800; text-align: center; }
         @media print {
-          @page { size: A4 portrait; margin: 12mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           .no-print { display: none !important; }
-          .only-print-janitor {
-            display: block !important;
-            font-family: 'Sarabun', 'TH SarabunPSK', sans-serif;
-            color: #000;
-          }
+          .only-print-janitor { display: block !important; }
         }
       `}</style>
     </SmartSchoolLayout>

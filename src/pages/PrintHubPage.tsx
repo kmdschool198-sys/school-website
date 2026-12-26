@@ -11,7 +11,9 @@ import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { toast } from '../components/GlobalToast';
 import type { BehaviorLogEntry } from './BehaviorPage';
 import { resolveSchoolDay } from '../data/schoolCalendar';
@@ -272,6 +274,13 @@ function OneStopPrintHub() {
             >
               <Download size={16} /> ส่งออก CSV ฟอร์มนี้
             </button>
+            <WordExportButton
+              fileName={`${currentDocConfig.label}_${currentRoom?.label || ''}_${month}`}
+              selector=".print-hub-sheet"
+              landscape={currentDocConfig.orientation === 'landscape'}
+              label="ดาวน์โหลด Word (.docx)"
+              style={{ borderRadius: 999, padding: '10px 18px', fontSize: '0.85rem', background: '#0369A1' }}
+            />
             <button
               type="button"
               onClick={() => window.print()}
@@ -402,62 +411,54 @@ function OneStopPrintHub() {
       </div>
 
       {/* ================= LIVE PRINTABLE A4 SHEET PREVIEW ================= */}
-      <div
-        className="print-hub-sheet print-area"
+      <OfficialDocument
+        landscape={currentDocConfig.orientation === 'landscape'}
+        className="print-hub-sheet"
         style={{
-          background: '#FFFFFF',
-          maxWidth: currentDocConfig.orientation === 'landscape' ? '297mm' : '210mm',
           margin: '0 auto 24px',
-          padding: '10mm 12mm',
           boxShadow: '0 8px 28px rgba(15,23,42,0.12)',
-          borderRadius: 8,
-          color: '#000000',
-          fontFamily: "'Sarabun', 'TH SarabunPSK', sans-serif",
+          borderRadius: 4,
         }}
       >
         {/* 1) MONTHLY GRID FORMS: MILK / BRUSH / LUNCH / DUTY / ATTENDANCE */}
         {isMonthlyGridDoc && (
           <div>
-            <div style={{ textAlign: 'center', marginBottom: 10 }}>
-              <div style={{ fontWeight: 900, fontSize: '14pt' }}>{formInfo.title}</div>
-              <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
-                {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-              </div>
-              <div style={{ fontSize: '11pt', marginTop: 2 }}>
-                ระดับชั้น <b>{currentRoom?.label || '-'}</b> &nbsp;·&nbsp;
-                ประจำเดือน <b>{THAI_MONTHS[monthNum - 1]} พ.ศ. {year + 543}</b>
-              </div>
-            </div>
+            <OfficialHeader
+              title={formInfo.title}
+              lines={[
+                `ระดับชั้น ${currentRoom?.label || '-'}   ประจำเดือน ${THAI_MONTHS[monthNum - 1]} พ.ศ. ${year + 543}   จำนวนนักเรียน ${currentRoom?.students.length || 0} คน`,
+              ]}
+            />
 
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10.5px', tableLayout: 'fixed' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5pt', tableLayout: 'fixed' }}>
               <thead>
-                <tr style={{ background: '#F1F5F9' }}>
-                  <th style={{ ...thCell, width: '4%' }}>ที่</th>
-                  <th style={{ ...thCell, width: '20%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
+                <tr>
+                  <th style={{ ...officialTh, width: '4%' }}>ที่</th>
+                  <th style={{ ...officialTh, width: '20%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
                   {days.map(d => {
                     const dateStr = `${yearStr}-${monStr}-${String(d).padStart(2, '0')}`;
                     const dt = new Date(year, monthNum - 1, d);
                     const dayInfo = resolveSchoolDay(dateStr, schoolDays, holidays);
-                    const isWeekend = dayInfo.reason === 'weekend';
-                    const holiday = dayInfo.open ? '' : dayInfo.label;
+                    const closed = !dayInfo.open;
                     const dayName = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'][dt.getDay()];
                     return (
                       <th
                         key={d}
-                        title={holiday || ''}
+                        title={closed ? dayInfo.label : ''}
+                        className={closed ? 'shade' : undefined}
                         style={{
-                          ...thCell,
+                          ...officialTh,
                           width: `${66 / daysInMonthCount}%`,
-                          background: holiday ? '#FED7AA' : isWeekend ? '#FEE2E2' : '#F1F5F9',
-                          color: holiday ? '#7C2D12' : isWeekend ? '#991B1B' : '#0F172A',
+                          padding: '1px 0',
+                          background: closed ? SHADE : '#EFEFEF',
                         }}
                       >
                         <div>{d}</div>
-                        <div style={{ fontSize: '8px', fontWeight: 600 }}>{dayName}</div>
+                        <div style={{ fontSize: '9.5pt', fontWeight: 400 }}>{dayName}</div>
                       </th>
                     );
                   })}
-                  <th style={{ ...thCell, width: '10%', background: '#FFEDD5' }}>สรุปผล</th>
+                  <th className="shade" style={{ ...officialTh, width: '10%', background: SHADE }}>สรุปผล</th>
                 </tr>
               </thead>
               <tbody>
@@ -465,34 +466,28 @@ function OneStopPrintHub() {
                   const sum = summaryFor(s.id);
                   return (
                     <tr key={s.id}>
-                      <td style={tdCell}>{i + 1}</td>
-                      <td style={{ ...tdCell, textAlign: 'left', paddingLeft: 6 }}>{s.name}</td>
+                      <td style={officialTd}>{i + 1}</td>
+                      <td style={{ ...officialTdLeft, paddingLeft: 6, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.name}</td>
                       {days.map(d => {
                         const status = statusFor(s.id, d);
                         const dateStr = `${yearStr}-${monStr}-${String(d).padStart(2, '0')}`;
-                        const dayInfo = resolveSchoolDay(dateStr, schoolDays, holidays);
-                        const isWeekend = dayInfo.reason === 'weekend';
-                        const isHoliday = !dayInfo.open && dayInfo.reason !== 'weekend';
-                        let color = '#0F172A';
-                        if (status === formInfo.missMark || status === '−') color = '#DC2626';
-                        else if (status === 'ล') color = '#D97706';
-                        else if (status === '/') color = '#94A3B8';
-                        else if (status === formInfo.mark) color = '#16A34A';
+                        const closed = !resolveSchoolDay(dateStr, schoolDays, holidays).open;
                         return (
                           <td
                             key={d}
+                            className={closed ? 'shade' : undefined}
                             style={{
-                              ...tdCell,
-                              background: isHoliday ? '#FED7AA' : isWeekend ? '#FEF2F2' : 'white',
-                              color,
-                              fontWeight: status ? 800 : 400,
+                              ...officialTd,
+                              padding: '1px 0',
+                              background: closed ? SHADE : undefined,
+                              fontWeight: status && status !== '/' ? 700 : 400,
                             }}
                           >
                             {status}
                           </td>
                         );
                       })}
-                      <td style={{ ...tdCell, background: '#FFFBEB', fontWeight: 700 }}>
+                      <td className="shade" style={{ ...officialTd, background: SHADE, fontWeight: 700 }}>
                         {instantDoc === 'attendance'
                           ? `${sum.present}/${sum.totalDays}`
                           : `${sum.present} ครั้ง`}
@@ -503,21 +498,15 @@ function OneStopPrintHub() {
               </tbody>
             </table>
 
-            <div style={{ marginTop: 8, fontSize: '10px', color: '#334155', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <div><Calendar size={11} style={{ verticalAlign: 'middle' }} /> {formInfo.legendDesc}</div>
+            <div style={{ marginTop: 8, fontSize: '13pt', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <div><Calendar size={12} style={{ verticalAlign: 'middle' }} /> <b>คำอธิบาย</b> {formInfo.legendDesc} &nbsp; ช่องแรเงา = วันหยุด/ปิดเรียน</div>
               <div>จำนวนนักเรียนในชั้น: <b>{currentRoom?.students.length || 0}</b> คน</div>
             </div>
 
-            <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '11pt' }}>
-              <div>
-                <div>ลงชื่อ ....................................................... ครูประจำชั้น</div>
-                <div style={{ marginTop: 2 }}>({homeroomDisplay})</div>
-              </div>
-              <div>
-                <div>ลงชื่อ ....................................................... ผู้อำนวยการโรงเรียน</div>
-                <div style={{ marginTop: 2, fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-              </div>
-            </div>
+            <SignatureBlock signers={[
+              { role: 'ครูประจำชั้น', name: homeroomDisplay === '............................................' ? '' : homeroomDisplay, position: `ครูประจำชั้น${currentRoom?.label ? ` ${currentRoom.label}` : ''}` },
+              DIRECTOR_SIGNER,
+            ]} />
           </div>
         )}
 
@@ -538,35 +527,28 @@ function OneStopPrintHub() {
           const ranks = calculateClassRanks(currentAcadClass.students, currentAcadClass.subjects);
           return (
             <div>
-              <div style={{ textAlign: 'center', marginBottom: 10 }}>
-                <img
-                  src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-                  alt="ตราโรงเรียน"
-                  style={{ width: 54, height: 54, objectFit: 'contain', margin: '0 auto 4px' }}
-                />
-                <div style={{ fontWeight: 900, fontSize: '14pt' }}>
-                  แบบสรุปผลการเรียนรายวิชาและเกรดเฉลี่ยประจำชั้น (ปพ.5 / ปพ.6)
-                </div>
-                <div style={{ fontSize: '11pt', fontWeight: 700 }}>
-                  {SCHOOL_NAME} &nbsp;|&nbsp; ชั้น{currentAcadClass.className} ({currentAcadClass.shortName}/1) &nbsp;|&nbsp; ปีการศึกษา {currentAcadClass.year}
-                </div>
-              </div>
+              <OfficialHeader
+                title="แบบสรุปผลการเรียนรายวิชาและเกรดเฉลี่ยประจำชั้น (ปพ.5 / ปพ.6)"
+                lines={[
+                  `ชั้น${currentAcadClass.className} (${currentAcadClass.shortName}/1)   ปีการศึกษา ${currentAcadClass.year}`,
+                ]}
+              />
 
               <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5pt' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13pt' }}>
                 <thead>
-                  <tr style={{ background: '#F1F5F9' }}>
-                    <th style={thCell}>เลขที่</th>
-                    <th style={thCell}>รหัส</th>
-                    <th style={{ ...thCell, textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
+                  <tr>
+                    <th style={officialTh}>เลขที่</th>
+                    <th style={officialTh}>รหัส</th>
+                    <th style={{ ...officialTh, textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
                     {currentAcadClass.subjects.map(sub => (
-                      <th key={sub.code} style={thCell}>
+                      <th key={sub.code} style={officialTh}>
                         <div>{sub.code}</div>
-                        <div style={{ fontSize: '7.5pt', fontWeight: 600 }}>{sub.name.slice(0, 8)}</div>
+                        <div style={{ fontSize: '10.5pt', fontWeight: 400 }}>{sub.name.slice(0, 8)}</div>
                       </th>
                     ))}
-                    <th style={{ ...thCell, background: '#FEF3C7' }}>GPA</th>
-                    <th style={{ ...thCell, background: '#DCFCE7' }}>ลำดับที่</th>
+                    <th className="shade" style={{ ...officialTh, background: SHADE }}>GPA</th>
+                    <th className="shade" style={{ ...officialTh, background: SHADE }}>ลำดับที่</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -575,16 +557,16 @@ function OneStopPrintHub() {
                     const rInfo = ranks[st.code];
                     return (
                       <tr key={st.code}>
-                        <td style={tdCell}>{st.no}</td>
-                        <td style={tdCell}>{st.code}</td>
-                        <td style={{ ...tdCell, textAlign: 'left', paddingLeft: 6 }}>{st.name}</td>
+                        <td style={officialTd}>{st.no}</td>
+                        <td style={officialTd}>{st.code}</td>
+                        <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{st.name}</td>
                         {currentAcadClass.subjects.map(sub => (
-                          <td key={sub.code} style={{ ...tdCell, fontWeight: 700 }}>
+                          <td key={sub.code} style={{ ...officialTd, fontWeight: 700 }}>
                             {effectiveGrade(st.scores[sub.code]) || '-'}
                           </td>
                         ))}
-                        <td style={{ ...tdCell, fontWeight: 900, background: '#FFFBEB' }}>{gpaInfo.gpaFormatted}</td>
-                        <td style={{ ...tdCell, fontWeight: 800 }}>{rInfo?.hasGrades ? rInfo.rank : '-'}</td>
+                        <td className="shade" style={{ ...officialTd, fontWeight: 700, background: SHADE }}>{gpaInfo.gpaFormatted}</td>
+                        <td style={{ ...officialTd, fontWeight: 700 }}>{rInfo?.hasGrades ? rInfo.rank : '-'}</td>
                       </tr>
                     );
                   })}
@@ -592,16 +574,10 @@ function OneStopPrintHub() {
               </table>
               </div>
 
-              <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '10.5pt' }}>
-                <div>
-                  <div>ลงชื่อ ....................................................... ครูประจำชั้น</div>
-                  <div>({currentAcadClass.homeroomTeachers.join(' / ')})</div>
-                </div>
-                <div>
-                  <div>ลงชื่อ ....................................................... ผู้อำนวยการโรงเรียน</div>
-                  <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-                </div>
-              </div>
+              <SignatureBlock signers={[
+                { role: 'ครูประจำชั้น', name: currentAcadClass.homeroomTeachers.join(' / '), position: `ครูประจำชั้น ${currentAcadClass.shortName}/1` },
+                DIRECTOR_SIGNER,
+              ]} />
             </div>
           );
         })()}
@@ -618,33 +594,26 @@ function OneStopPrintHub() {
           </div>
         ) : (
           <div>
-            <div style={{ textAlign: 'center', marginBottom: 10 }}>
-              <img
-                src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-                alt="ตราโรงเรียน"
-                style={{ width: 54, height: 54, objectFit: 'contain', margin: '0 auto 4px' }}
-              />
-              <div style={{ fontWeight: 900, fontSize: '14pt' }}>
-                แบบสรุปผลการประเมินคะแนนความประพฤติและคุณลักษณะอันพึงประสงค์ประจำชั้น
-              </div>
-              <div style={{ fontSize: '11pt', fontWeight: 700 }}>
-                {SCHOOL_NAME} &nbsp;|&nbsp; ชั้น{currentAcadClass.className} ({currentAcadClass.shortName}/1) &nbsp;|&nbsp; ประจำเดือน {THAI_MONTHS[monthNum - 1]} พ.ศ. {year + 543}
-              </div>
-            </div>
+            <OfficialHeader
+              title="แบบสรุปผลการประเมินคะแนนความประพฤติและคุณลักษณะอันพึงประสงค์ประจำชั้น"
+              lines={[
+                `ชั้น${currentAcadClass.className} (${currentAcadClass.shortName}/1)   ประจำเดือน ${THAI_MONTHS[monthNum - 1]} พ.ศ. ${year + 543}`,
+              ]}
+            />
 
             <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10pt' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14pt' }}>
               <thead>
-                <tr style={{ background: '#F1F5F9' }}>
-                  <th style={{ ...thCell, width: '6%' }}>เลขที่</th>
-                  <th style={{ ...thCell, width: '10%' }}>รหัส</th>
-                  <th style={{ ...thCell, width: '28%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
-                  <th style={{ ...thCell, width: '8%' }}>ตั้งต้น</th>
-                  <th style={{ ...thCell, width: '8%' }}>ความดี (+)</th>
-                  <th style={{ ...thCell, width: '8%' }}>ถูกหัก (-)</th>
-                  <th style={{ ...thCell, width: '9%' }}>คงเหลือ</th>
-                  <th style={{ ...thCell, width: '9%' }}>คุณลักษณะฯ</th>
-                  <th style={{ ...thCell, width: '14%' }}>สรุปความประพฤติ</th>
+                <tr>
+                  <th style={{ ...officialTh, width: '6%' }}>เลขที่</th>
+                  <th style={{ ...officialTh, width: '10%' }}>รหัส</th>
+                  <th style={{ ...officialTh, width: '28%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
+                  <th style={{ ...officialTh, width: '8%' }}>ตั้งต้น</th>
+                  <th style={{ ...officialTh, width: '8%' }}>ความดี (+)</th>
+                  <th style={{ ...officialTh, width: '8%' }}>ถูกหัก (-)</th>
+                  <th className="shade" style={{ ...officialTh, width: '9%', background: SHADE }}>คงเหลือ</th>
+                  <th style={{ ...officialTh, width: '9%' }}>คุณลักษณะฯ</th>
+                  <th style={{ ...officialTh, width: '14%' }}>สรุปความประพฤติ</th>
                 </tr>
               </thead>
               <tbody>
@@ -652,15 +621,15 @@ function OneStopPrintHub() {
                   const beh = getStudentBehaviorSummary(st.code);
                   return (
                     <tr key={st.code}>
-                      <td style={tdCell}>{st.no}</td>
-                      <td style={tdCell}>{st.code}</td>
-                      <td style={{ ...tdCell, textAlign: 'left', paddingLeft: 6 }}>{st.name}</td>
-                      <td style={tdCell}>100</td>
-                      <td style={{ ...tdCell, color: '#15803D', fontWeight: 700 }}>{beh.added > 0 ? `+${beh.added}` : '-'}</td>
-                      <td style={{ ...tdCell, color: '#DC2626', fontWeight: 700 }}>{beh.deducted > 0 ? `-${beh.deducted}` : '-'}</td>
-                      <td style={{ ...tdCell, fontWeight: 900 }}>{beh.netScore}</td>
-                      <td style={tdCell}>{st.traitResult}</td>
-                      <td style={{ ...tdCell, fontWeight: 800 }}>{beh.statusLabel}</td>
+                      <td style={officialTd}>{st.no}</td>
+                      <td style={officialTd}>{st.code}</td>
+                      <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{st.name}</td>
+                      <td style={officialTd}>100</td>
+                      <td style={{ ...officialTd, fontWeight: 700 }}>{beh.added > 0 ? `+${beh.added}` : '-'}</td>
+                      <td style={{ ...officialTd, fontWeight: 700 }}>{beh.deducted > 0 ? `-${beh.deducted}` : '-'}</td>
+                      <td className="shade" style={{ ...officialTd, fontWeight: 700, background: SHADE }}>{beh.netScore}</td>
+                      <td style={officialTd}>{st.traitResult}</td>
+                      <td style={{ ...officialTd, fontWeight: 700 }}>{beh.statusLabel}</td>
                     </tr>
                   );
                 })}
@@ -668,25 +637,19 @@ function OneStopPrintHub() {
             </table>
             </div>
 
-            <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 30, textAlign: 'center', fontSize: '10.5pt' }}>
-              <div>
-                <div>ลงชื่อ ....................................................... ครูประจำชั้น</div>
-                <div>({currentAcadClass.homeroomTeachers.join(' / ')})</div>
-              </div>
-              <div>
-                <div>ลงชื่อ ....................................................... ผู้อำนวยการโรงเรียน</div>
-                <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-              </div>
-            </div>
+            <SignatureBlock signers={[
+              { role: 'ครูประจำชั้น', name: currentAcadClass.homeroomTeachers.join(' / '), position: `ครูประจำชั้น ${currentAcadClass.shortName}/1` },
+              DIRECTOR_SIGNER,
+            ]} />
           </div>
         ))}
-      </div>
+      </OfficialDocument>
 
       <style>{`
         @media print {
           @page {
             size: A4 ${currentDocConfig.orientation};
-            margin: 8mm;
+            margin: ${currentDocConfig.orientation === 'landscape' ? '10mm 12mm 10mm 15mm' : '20mm 20mm 20mm 30mm'};
           }
           body {
             background: #FFFFFF !important;
@@ -697,7 +660,7 @@ function OneStopPrintHub() {
           .print-hub-sheet {
             box-shadow: none !important;
             margin: 0 !important;
-            padding: 2mm !important;
+            padding: 0 !important;
             max-width: 100% !important;
             width: 100% !important;
           }
@@ -737,17 +700,4 @@ const quickLinkBtn: React.CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
   gap: 4,
-};
-
-const thCell: React.CSSProperties = {
-  border: '1px solid #000000',
-  padding: '4px 3px',
-  textAlign: 'center',
-  fontWeight: 800,
-};
-
-const tdCell: React.CSSProperties = {
-  border: '1px solid #000000',
-  padding: '3.5px 3px',
-  textAlign: 'center',
 };

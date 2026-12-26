@@ -7,7 +7,9 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { doc as fbDoc } from 'firebase/firestore';
 import type { Club, ClubAttendanceDoc, ClubEvaluation, EvalLevel } from '../data/clubs';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
+import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, OFFICIAL_DOTS, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 
 export default function ClubPrintPage() {
   const auth = useTeacherAuth();
@@ -107,112 +109,103 @@ function App() {
             <option value={2}>ภาคเรียนที่ 2</option>
           </select>
           <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} style={{ ...inp, width: 80 }} />
+          <WordExportButton
+            fileName={`แบบบันทึกชุมนุม_${current.name}_เทอม${term}_${year}`}
+            style={{ background: 'white', color: '#1D4ED8', padding: '8px 14px', fontSize: '0.88rem' }}
+          />
           <button onClick={() => window.print()} style={btnPrint}><Printer size={16} /> พิมพ์</button>
         </div>
       </header>
 
-      <div className="official-doc print-area" style={{ maxWidth: '210mm', margin: '14px auto' }}>
+      <OfficialDocument style={{ margin: '14px auto', background: 'transparent', padding: 0 }}>
         {/* COVER */}
-        <div style={page}>
-          <div style={{ textAlign: 'center', marginTop: '3cm' }}>
-            <h2 style={{ fontWeight: 900, fontSize: '2rem', margin: '0 0 1rem' }}>แบบบันทึกกิจกรรมชุมนุม</h2>
-            <div style={{ fontSize: '1.5rem', fontWeight: 800, margin: '1.8rem 0', color: '#1E40AF' }}>
+        <div className="official-sheet" style={{ minHeight: '260mm' }}>
+          <div style={{ textAlign: 'center', marginTop: '2.5cm' }}>
+            <img
+              src={`${import.meta.env.BASE_URL}images/school-logo.png`}
+              alt="ตราโรงเรียน"
+              className="official-logo"
+              style={{ width: '2.6cm', height: '2.6cm', marginBottom: '12pt' }}
+            />
+            <div style={{ fontWeight: 700, fontSize: '24pt', margin: '0 0 14pt' }}>แบบบันทึกกิจกรรมชุมนุม</div>
+            <div style={{ fontSize: '20pt', fontWeight: 700, margin: '20pt 0' }}>
               กิจกรรม <u>{current.name}</u>
             </div>
-            <div style={{ fontSize: '1.05rem', margin: '0.5rem 0' }}>
-              ครูที่ปรึกษาชุมนุม: <b>{current.advisor || '........................................'}</b>
+            <div style={{ fontSize: '16pt', margin: '8pt 0' }}>
+              ครูที่ปรึกษาชุมนุม {current.advisor || OFFICIAL_DOTS}
             </div>
-            <div style={{ fontSize: '1.05rem', marginTop: '3rem' }}>
-              <div>{SCHOOL_NAME}</div>
+            <div style={{ fontSize: '16pt', marginTop: '3cm', lineHeight: 1.6 }}>
+              <div style={{ fontWeight: 700 }}>{SCHOOL_NAME}</div>
               <div>{SCHOOL_AFFILIATION}</div>
               <div>สำนักงานคณะกรรมการการศึกษาขั้นพื้นฐาน</div>
               <div>กระทรวงศึกษาธิการ</div>
             </div>
-            <div style={{ marginTop: '2.5rem', fontSize: '1.1rem', fontWeight: 700 }}>
+            <div style={{ marginTop: '2cm', fontSize: '18pt', fontWeight: 700 }}>
               ภาคเรียนที่ {term} ปีการศึกษา {year}
             </div>
           </div>
         </div>
 
         {/* SUMMARY PAGE */}
-        <div style={page}>
-          <div style={{ textAlign: 'center', marginBottom: 20 }}>
-            <h3 style={{ fontWeight: 900 }}>แบบบันทึกผลการประเมินกิจกรรมพัฒนาผู้เรียน</h3>
-            <div>{SCHOOL_NAME}</div>
-            <div style={{ margin: '14px 0', fontSize: '1.1rem' }}>กิจกรรม <b>{current.name}</b></div>
-            <div>ภาคเรียนที่ {term} ปีการศึกษา {year}</div>
-            <div>ครูประจำชุมนุม: {current.advisor}</div>
+        <div className="official-sheet">
+          <OfficialHeader
+            title="แบบบันทึกผลการประเมินกิจกรรมพัฒนาผู้เรียน"
+            lines={[
+              `กิจกรรม ${current.name}   ภาคเรียนที่ ${term} ปีการศึกษา ${year}`,
+              `ครูประจำชุมนุม ${current.advisor || OFFICIAL_DOTS}`,
+            ]}
+          />
+          <div className="official-section-title" style={{ textAlign: 'center', margin: '14pt 0 8pt' }}>
+            สรุปผลการประเมินกิจกรรมชุมนุม
           </div>
-          <h4 style={{ textAlign: 'center', margin: '20px 0' }}>สรุปผลการประเมินกิจกรรมชุมนุม</h4>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '15pt' }}>
             <thead>
-              <tr style={{ background: '#F1F5F9' }}>
-                <th style={th}>จำนวนนักเรียนทั้งหมด (คน)</th>
-                <th colSpan={2} style={th}>ผลการประเมิน</th>
-                <th style={th}>หมายเหตุ</th>
+              <tr>
+                <th style={officialTh}>จำนวนนักเรียนทั้งหมด (คน)</th>
+                <th colSpan={2} style={officialTh}>ผลการประเมิน</th>
+                <th style={officialTh}>หมายเหตุ</th>
               </tr>
-              <tr style={{ background: '#F8FAFC' }}>
-                <th style={th}></th>
-                <th style={th}>ผ่าน (คน)</th>
-                <th style={th}>ไม่ผ่าน (คน)</th>
-                <th style={th}></th>
+              <tr>
+                <th style={officialTh}></th>
+                <th style={officialTh}>ผ่าน (คน)</th>
+                <th style={officialTh}>ไม่ผ่าน (คน)</th>
+                <th style={officialTh}></th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td style={{ ...td, fontSize: '1.2rem', fontWeight: 900 }}>{totalMembers}</td>
-                <td style={{ ...td, fontSize: '1.2rem', fontWeight: 900, color: '#10B981' }}>{passed}</td>
-                <td style={{ ...td, fontSize: '1.2rem', fontWeight: 900, color: '#EF4444' }}>{failed}</td>
-                <td style={td}></td>
+                <td style={{ ...officialTd, fontSize: '16pt', fontWeight: 700 }}>{totalMembers}</td>
+                <td style={{ ...officialTd, fontSize: '16pt', fontWeight: 700 }}>{passed}</td>
+                <td style={{ ...officialTd, fontSize: '16pt', fontWeight: 700 }}>{failed}</td>
+                <td style={officialTd}></td>
               </tr>
             </tbody>
           </table>
-          <div
-            style={{
-              marginTop: 40,
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 28,
-              textAlign: 'center',
-              fontSize: '13pt',
-              pageBreakInside: 'avoid',
-              breakInside: 'avoid',
-            }}
-          >
-            <div>
-              <div style={{ marginTop: 32 }}>ลงชื่อ ........................................</div>
-              <div style={{ marginTop: 4 }}>({current.advisor || '........................................'})</div>
-              <div style={{ marginTop: 2 }}>ครูประจำชุมนุม</div>
-              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-            </div>
-            <div>
-              <div style={{ marginTop: 32 }}>ลงชื่อ ........................................</div>
-              <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
-              <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
-              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-            </div>
-          </div>
+          <SignatureBlock signers={[
+            { role: 'ครูประจำชุมนุม', name: current.advisor, position: 'ครูประจำชุมนุม' },
+            DIRECTOR_SIGNER,
+          ]} />
         </div>
 
         {/* ATTENDANCE TABLE PAGE */}
-        <div style={page}>
-          <div style={{ textAlign: 'center', marginBottom: 14 }}>
-            <h4 style={{ fontWeight: 900, margin: 0 }}>ตารางบันทึกเวลาของการเข้าร่วมกิจกรรม</h4>
-            <div style={{ fontSize: '0.95rem' }}>ภาคเรียนที่ {term} ปีการศึกษา {year} · {SCHOOL_NAME}</div>
-            <div style={{ fontSize: '0.92rem' }}>ชุมนุม <b>{current.name}</b></div>
-          </div>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+        <div className="official-sheet">
+          <OfficialHeader
+            title="ตารางบันทึกเวลาของการเข้าร่วมกิจกรรม"
+            showLogo={false}
+            lines={[`ชุมนุม ${current.name}   ภาคเรียนที่ ${term} ปีการศึกษา ${year}`]}
+          />
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13pt' }}>
             <thead>
-              <tr style={{ background: '#F1F5F9' }}>
-                <th rowSpan={2} style={{ ...th, width: '4%' }}>ลำดับ</th>
-                <th rowSpan={2} style={{ ...th, width: '32%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ-สกุล</th>
-                <th rowSpan={2} style={{ ...th, width: '6%' }}>ชั้น</th>
-                <th colSpan={10} style={th}>เวลาเข้าร่วมกิจกรรม (วัน/เดือน)</th>
-                <th rowSpan={2} style={{ ...th, width: '8%', background: '#FFEDD5' }}>รวม</th>
+              <tr>
+                <th rowSpan={2} style={{ ...officialTh, width: '5%' }}>ลำดับ</th>
+                <th rowSpan={2} style={{ ...officialTh, width: '31%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ-สกุล</th>
+                <th rowSpan={2} style={{ ...officialTh, width: '7%' }}>ชั้น</th>
+                <th colSpan={10} style={officialTh}>เวลาเข้าร่วมกิจกรรม (วัน/เดือน)</th>
+                <th rowSpan={2} className="shade" style={{ ...officialTh, width: '7%', background: SHADE }}>รวม</th>
               </tr>
-              <tr style={{ background: '#F8FAFC' }}>
+              <tr>
                 {Array.from({ length: 10 }, (_, i) => (
-                  <th key={i} style={{ ...th, fontSize: '9px' }}>
+                  <th key={i} style={{ ...officialTh, fontSize: '11.5pt', padding: '2px 1px' }}>
                     {dates[i] ? fmtDateShort(dates[i]) : i + 1}
                   </th>
                 ))}
@@ -223,44 +216,44 @@ function App() {
                 const n = presentCount(m.studentId);
                 return (
                   <tr key={m.studentId}>
-                    <td style={td}>{i + 1}</td>
-                    <td style={{ ...td, textAlign: 'left', paddingLeft: 6 }}>{m.name}</td>
-                    <td style={td}>{m.classLabel.split('/')[0]}</td>
+                    <td style={officialTd}>{i + 1}</td>
+                    <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{m.name}</td>
+                    <td style={officialTd}>{m.classLabel.split('/')[0]}</td>
                     {Array.from({ length: 10 }, (_, j) => {
                       const d = dates[j];
                       const status = d ? attMap[d]?.records?.[m.studentId]?.status : undefined;
                       const mark = status === 'present' ? '✓' : status === 'absent' ? '✗' : status === 'leave' ? 'ล' : '';
-                      const color = status === 'present' ? '#16A34A' : status === 'absent' ? '#DC2626' : status === 'leave' ? '#D97706' : '#0F172A';
-                      return <td key={j} style={{ ...td, color, fontWeight: 800 }}>{mark}</td>;
+                      return <td key={j} style={{ ...officialTd, fontWeight: 700 }}>{mark}</td>;
                     })}
-                    <td style={{ ...td, fontWeight: 900, background: '#FFFBEB' }}>{n}</td>
+                    <td className="shade" style={{ ...officialTd, fontWeight: 700, background: SHADE }}>{n}</td>
                   </tr>
                 );
               })}
-              {current.members.length === 0 && <tr><td colSpan={14} style={{ ...td, padding: 30, color: '#94A3B8' }}>ยังไม่มีสมาชิก</td></tr>}
+              {current.members.length === 0 && <tr><td colSpan={14} style={{ ...officialTd, padding: 24 }}>ยังไม่มีสมาชิก</td></tr>}
             </tbody>
           </table>
         </div>
 
         {/* EVALUATION PAGE */}
-        <div style={page}>
-          <div style={{ textAlign: 'center', marginBottom: 14 }}>
-            <h4 style={{ fontWeight: 900, margin: 0 }}>การประเมินผลการเข้าร่วมกิจกรรมของนักเรียน</h4>
-            <div style={{ fontSize: '0.95rem' }}>ชุมนุม <b>{current.name}</b> · ภาคเรียนที่ {term} ปีการศึกษา {year}</div>
-          </div>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5px' }}>
+        <div className="official-sheet">
+          <OfficialHeader
+            title="การประเมินผลการเข้าร่วมกิจกรรมของนักเรียน"
+            showLogo={false}
+            lines={[`ชุมนุม ${current.name}   ภาคเรียนที่ ${term} ปีการศึกษา ${year}`]}
+          />
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5pt' }}>
             <thead>
-              <tr style={{ background: '#F1F5F9' }}>
-                <th rowSpan={2} style={{ ...th, width: '4%' }}>ลำดับ</th>
-                <th rowSpan={2} style={{ ...th, width: '28%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ-สกุล</th>
-                <th rowSpan={2} style={{ ...th, width: '6%' }}>ชั้น</th>
-                <th colSpan={4} style={th}>การมีส่วนร่วมในกิจกรรม</th>
-                <th colSpan={4} style={th}>การทำกิจกรรมได้ตามวัตถุประสงค์</th>
-                <th rowSpan={2} style={{ ...th, width: '10%', background: '#FFEDD5' }}>ผลการประเมิน<br/>(ผ/มผ)</th>
+              <tr>
+                <th rowSpan={2} style={{ ...officialTh, width: '5%' }}>ลำดับ</th>
+                <th rowSpan={2} style={{ ...officialTh, width: '27%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ-สกุล</th>
+                <th rowSpan={2} style={{ ...officialTh, width: '6%' }}>ชั้น</th>
+                <th colSpan={4} style={officialTh}>การมีส่วนร่วมในกิจกรรม</th>
+                <th colSpan={4} style={officialTh}>การทำกิจกรรมได้ตามวัตถุประสงค์</th>
+                <th rowSpan={2} className="shade" style={{ ...officialTh, width: '10%', background: SHADE }}>ผลการประเมิน<br />(ผ/มผ)</th>
               </tr>
-              <tr style={{ background: '#F8FAFC' }}>
-                <th style={th}>ดีเยี่ยม</th><th style={th}>ดี</th><th style={th}>ผ่าน</th><th style={th}>ไม่ผ่านเกณฑ์</th>
-                <th style={th}>ดีเยี่ยม</th><th style={th}>ดี</th><th style={th}>ผ่าน</th><th style={th}>ไม่ผ่านเกณฑ์</th>
+              <tr>
+                <th style={officialTh}>ดีเยี่ยม</th><th style={officialTh}>ดี</th><th style={officialTh}>ผ่าน</th><th style={officialTh}>ไม่ผ่าน</th>
+                <th style={officialTh}>ดีเยี่ยม</th><th style={officialTh}>ดี</th><th style={officialTh}>ผ่าน</th><th style={officialTh}>ไม่ผ่าน</th>
               </tr>
             </thead>
             <tbody>
@@ -272,76 +265,41 @@ function App() {
                 const levels: EvalLevel[] = ['excellent', 'good', 'pass', 'fail'];
                 return (
                   <tr key={m.studentId}>
-                    <td style={td}>{i + 1}</td>
-                    <td style={{ ...td, textAlign: 'left', paddingLeft: 6 }}>{m.name}</td>
-                    <td style={td}>{m.classLabel.split('/')[0]}</td>
+                    <td style={officialTd}>{i + 1}</td>
+                    <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{m.name}</td>
+                    <td style={officialTd}>{m.classLabel.split('/')[0]}</td>
                     {levels.map(l => (
-                      <td key={`p${l}`} style={{ ...td, fontSize: '14px', fontWeight: 900 }}>
+                      <td key={`p${l}`} style={{ ...officialTd, fontWeight: 700 }}>
                         {ev.participation === l ? '✓' : ''}
                       </td>
                     ))}
                     {levels.map(l => (
-                      <td key={`o${l}`} style={{ ...td, fontSize: '14px', fontWeight: 900 }}>
+                      <td key={`o${l}`} style={{ ...officialTd, fontWeight: 700 }}>
                         {ev.objectives === l ? '✓' : ''}
                       </td>
                     ))}
-                    <td style={{ ...td, fontWeight: 900, color: pass === 'ผ' ? '#10B981' : '#EF4444', background: '#FFFBEB' }}>{pass}</td>
+                    <td className="shade" style={{ ...officialTd, fontWeight: 700, background: SHADE }}>{pass}</td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
-          <div
-            style={{
-              marginTop: 28,
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 28,
-              textAlign: 'center',
-              fontSize: '12.5pt',
-              pageBreakInside: 'avoid',
-              breakInside: 'avoid',
-            }}
-          >
-            <div>
-              <div style={{ marginTop: 24 }}>ลงชื่อ ........................................</div>
-              <div style={{ marginTop: 4 }}>({current.advisor || '........................................'})</div>
-              <div style={{ marginTop: 2 }}>ครูประจำชุมนุม</div>
-              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-            </div>
-            <div>
-              <div style={{ marginTop: 24 }}>ลงชื่อ ........................................</div>
-              <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
-              <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
-              <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-            </div>
-          </div>
+          <SignatureBlock signers={[
+            { role: 'ครูประจำชุมนุม', name: current.advisor, position: 'ครูประจำชุมนุม' },
+            DIRECTOR_SIGNER,
+          ]} />
         </div>
-      </div>
+      </OfficialDocument>
 
       <style>{`@media print {
-        @page { size: A4 portrait; margin: 10mm; }
+        @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
         body { background: white !important; }
         .no-print { display: none !important; }
-        .print-area > div {
-          box-shadow: none !important;
-          margin: 0 !important;
-          padding: 6mm 8mm !important;
-          min-height: 0 !important;
-          box-sizing: border-box !important;
-        }
-        .print-area > div:not(:last-child) {
-          page-break-after: always;
-          break-after: page;
-        }
       }`}</style>
     </div>
   );
 }
 
-const page: React.CSSProperties = { background: 'white', padding: '12mm 14mm', minHeight: '250mm', marginBottom: 14, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
 const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none', fontSize: '0.85rem', opacity: 0.9 };
 const inp: React.CSSProperties = { padding: '6px 10px', borderRadius: 8, border: 'none', fontSize: '0.85rem', fontWeight: 700 };
 const btnPrint: React.CSSProperties = { background: 'white', color: '#1E40AF', border: 'none', borderRadius: 8, padding: '8px 16px', fontWeight: 800, fontSize: '0.9rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
-const th: React.CSSProperties = { border: '1px solid #94A3B8', padding: '5px 4px', fontSize: '10px', textAlign: 'center', fontWeight: 800 };
-const td: React.CSSProperties = { border: '1px solid #CBD5E1', padding: '4px 3px', textAlign: 'center', fontSize: '10px' };

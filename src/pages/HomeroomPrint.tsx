@@ -8,7 +8,8 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import type { HomeroomDoc } from '../data/homeroom';
 import { termOfDate, academicYearOfDate } from '../data/homeroom';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER } from '../components/print/officialStyles';
 
 export default function HomeroomPrintPage() {
   const auth = useTeacherAuth();
@@ -95,6 +96,10 @@ function App() {
             <option value={2}>ภาคเรียนที่ 2</option>
           </select>
           <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} style={{ ...ctl, width: 86 }} />
+          <WordExportButton
+            fileName={`สรุปโฮมรูม_${current?.label || ''}_เทอม${term}_${year}`}
+            style={{ background: 'white', color: '#1D4ED8', padding: '8px 14px', fontSize: '0.88rem' }}
+          />
           <button onClick={() => window.print()} style={btnPrint}><Printer size={16} /> พิมพ์</button>
         </div>
       </header>
@@ -111,69 +116,34 @@ function App() {
         </div>
       </div>
 
-      {/* ── Printable A4 ── */}
-      <div className="official-doc print-area" style={{
-        background: 'white', maxWidth: '210mm', margin: '14px auto',
-        padding: '15mm 15mm 15mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', minHeight: '297mm',
-      }}>
-        <div style={{ textAlign: 'center', marginBottom: 18 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 52, height: 52, objectFit: 'contain', marginBottom: 6 }}
-          />
-          <div style={{ fontWeight: 900, fontSize: '1.15rem', color: '#000' }}>
-            แบบสรุปผลการดำเนินงานกิจกรรมโฮมรูม (Homeroom) และการดูแลช่วยเหลือนักเรียน
-          </div>
-          <div style={{ marginTop: 4, fontSize: '1rem', fontWeight: 800 }}>
-            {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-          </div>
-          <div style={{ marginTop: 4, fontSize: '0.98rem' }}>
-            {levelWord} {gradeNum || '.........'}{roomLabel ? `/${roomLabel}` : '/.........'} &nbsp;·&nbsp; ภาคเรียนที่ {term} ปีการศึกษา {year}
-          </div>
-        </div>
+      {/* ── Printable A4 (แนวตั้ง ขอบซ้าย 3 ซม. ขอบขวา 2 ซม. ฟอนต์ TH Sarabun New 16pt) ── */}
+      <OfficialDocument style={{ margin: '14px auto', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', minHeight: '297mm' }}>
+        <OfficialHeader
+          title="แบบสรุปผลการดำเนินงานกิจกรรมโฮมรูม (Homeroom) และการดูแลช่วยเหลือนักเรียน"
+          lines={[
+            `${levelWord} ${gradeNum || '.........'}${roomLabel ? `/${roomLabel}` : '/.........'}   ภาคเรียนที่ ${term} ปีการศึกษา ${year}`,
+          ]}
+        />
 
         <Section title="1. ปัญหาของนักเรียนในการจัดกิจกรรมโฮมรูม" items={problems} prefix="1" />
         <Section title="2. แนวทางแก้ไขปัญหาของครูที่ปรึกษา" items={solutions} prefix="2" />
 
-        <div style={{ marginTop: 18 }}>
-          <div style={{ fontWeight: 800, fontSize: '1rem', marginBottom: 8 }}>3. ข้อเสนอแนะ</div>
+        <div style={{ marginTop: 14 }}>
+          <div className="official-section-title">3. ข้อเสนอแนะ</div>
           {suggestions.length === 0 && !extra.trim() ? (
-            <div style={{ color: '#94A3B8', paddingLeft: '2rem' }}>—</div>
+            <div style={{ paddingLeft: '2.5em' }}>—</div>
           ) : (
-            <div style={{ paddingLeft: '2rem', lineHeight: 1.9, textIndent: '2rem' }}>
-              {suggestions.map((s, i) => <div key={i} style={{ marginBottom: 6 }}>{s}</div>)}
+            <div style={{ paddingLeft: '1.5em', lineHeight: 1.5, textIndent: '1.5em' }}>
+              {suggestions.map((s, i) => <div key={i} style={{ marginBottom: 4 }}>{s}</div>)}
               {extra.trim() && <div style={{ whiteSpace: 'pre-wrap' }}>{extra.trim()}</div>}
             </div>
           )}
         </div>
 
-        {/* signature — ครูประจำชั้น & ผู้อำนวยการโรงเรียน */}
-        <div
-          style={{
-            marginTop: 44,
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
-            gap: 28,
-            textAlign: 'center',
-            fontSize: '0.95rem',
-            pageBreakInside: 'avoid',
-            breakInside: 'avoid',
-          }}
-        >
-          <div>
-            <div>ลงชื่อ ........................................ ครูประจำชั้น</div>
-            <div style={{ marginTop: 6 }}>({current?.homeroomTeacher || '........................................'})</div>
-            <div style={{ marginTop: 2 }}>ครูประจำชั้น{current?.label ? ` ${current.label}` : ''}</div>
-            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-          </div>
-          <div>
-            <div>ลงชื่อ ........................................ ผู้รับรองข้อมูล</div>
-            <div style={{ marginTop: 6 }}>({DIRECTOR_NAME})</div>
-            <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
-            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ................. พ.ศ. .........</div>
-          </div>
-        </div>
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', name: current?.homeroomTeacher, position: `ครูประจำชั้น${current?.label ? ` ${current.label}` : ''}` },
+          DIRECTOR_SIGNER,
+        ]} />
 
         {termLogs.length === 0 && (
           <div className="no-print" style={{
@@ -185,10 +155,10 @@ function App() {
             แล้วข้อ 1–3 จะรวมให้อัตโนมัติ
           </div>
         )}
-      </div>
+      </OfficialDocument>
 
       <style>{`@media print {
-        @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; }
+        @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
         body { background: white !important; }
         .no-print { display: none !important; }
         .print-area { box-shadow: none !important; margin: 0 !important; padding: 0 !important; min-height: 0 !important; max-width: 100% !important; }
@@ -199,14 +169,14 @@ function App() {
 
 function Section({ title, items, prefix }: { title: string; items: string[]; prefix: string }) {
   return (
-    <div style={{ marginTop: 18 }}>
-      <div style={{ fontWeight: 800, fontSize: '1rem', marginBottom: 8 }}>{title}</div>
+    <div style={{ marginTop: 14 }}>
+      <div className="official-section-title">{title}</div>
       {items.length === 0 ? (
-        <div style={{ color: '#94A3B8', paddingLeft: '2rem' }}>—</div>
+        <div style={{ paddingLeft: '2.5em' }}>—</div>
       ) : (
-        <div style={{ paddingLeft: '2rem' }}>
+        <div style={{ paddingLeft: '1.5em' }}>
           {items.map((t, i) => (
-            <div key={i} style={{ display: 'flex', gap: 8, marginBottom: 6, lineHeight: 1.85 }}>
+            <div key={i} style={{ display: 'flex', gap: 8, marginBottom: 4, lineHeight: 1.5 }}>
               <span style={{ flexShrink: 0, fontWeight: 700 }}>{prefix}.{i + 1}</span>
               <span>{t}</span>
             </div>

@@ -46,6 +46,7 @@ const SMART_APPS: SmartAppIcon[] = [
   { id: 'porpor5', to: '/porpor5', label: 'บันทึก ปพ.5', subtitle: 'คะแนนรายตัวชี้วัด แบบ SGS', category: 'academic', emoji: '📝', gradient: 'linear-gradient(135deg,#0284C7,#0369A1)', badge: 'A4' },
   { id: 'academic-summary', to: '/academic-summary', label: 'สรุปผลสัมฤทธิ์', subtitle: 'แยก 8 กลุ่มสาระฯ', category: 'academic', emoji: '📊', gradient: 'linear-gradient(135deg,#F59E0B,#D97706)' },
   { id: 'supervision', to: '/supervision', label: 'การนิเทศภายใน', subtitle: 'ผลนิเทศ 3 ครั้ง/ปี', category: 'print_admin', emoji: '📋', gradient: 'linear-gradient(135deg,#8B5CF6,#6D28D9)', badge: 'ใหม่' },
+  { id: 'procurement', to: '/procurement', label: 'งานพัสดุ & จัดซื้อ', subtitle: '3 ช่วง · ครุภัณฑ์ QR · คลังวัสดุ', category: 'print_admin', emoji: '📦', gradient: 'linear-gradient(135deg,#0D9488,#0F766E)', badge: 'ใหม่' },
   { id: 'executive', to: '/executive', label: 'แดชบอร์ดผู้บริหาร', subtitle: 'ภาพรวมโรงเรียนรายวัน', category: 'print_admin', emoji: '🏛️', gradient: 'linear-gradient(135deg,#7C3AED,#5B21B6)' },
   { id: 'print-hub', to: '/print-hub', label: 'ศูนย์รวมการพิมพ์', subtitle: 'One-Stop Print Hub', category: 'print_admin', emoji: '🖨️', gradient: 'linear-gradient(135deg,#BE123C,#9F1239)' },
   { id: 'behavior', to: '/behavior', label: 'ความประพฤติ', subtitle: 'ตัด-เพิ่มแต้ม/ใบเตือน', category: 'student', emoji: '🛡️', gradient: 'linear-gradient(135deg,#DC2626,#991B1B)' },

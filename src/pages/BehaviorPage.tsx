@@ -13,6 +13,8 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
+import { OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, OFFICIAL_DATE_LINE, OFFICIAL_DOTS } from '../components/print/officialStyles';
 import { useStaffScope } from '../utils/staffScope';
 import { todayIso } from '../utils/dates';
 import type { Role } from '../utils/teacherAuth';
@@ -424,25 +426,39 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => window.print()}
-            style={{
-              background: '#1D4ED8',
-              color: 'white',
-              border: 'none',
-              borderRadius: 10,
-              padding: '10px 20px',
-              fontWeight: 900,
-              fontSize: '0.9rem',
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 8,
-            }}
-          >
-            <Printer size={18} /> สั่งพิมพ์เอกสาร (A4)
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <WordExportButton
+              fileName={
+                printMode === 'warning'
+                  ? `หนังสือแจ้งเตือนความประพฤติ_${printTargetStudent?.name || ''}`
+                  : printMode === 'award'
+                  ? `เกียรติบัตรคนดี_${printTargetStudent?.name || ''}`
+                  : `สรุปคะแนนความประพฤติ_${currentClass.label}`
+              }
+              selector=".beh-a4-sheet"
+              label="ดาวน์โหลด Word (.docx)"
+              style={{ borderRadius: 10, padding: '10px 18px', fontSize: '0.88rem', background: '#0369A1' }}
+            />
+            <button
+              type="button"
+              onClick={() => window.print()}
+              style={{
+                background: '#1D4ED8',
+                color: 'white',
+                border: 'none',
+                borderRadius: 10,
+                padding: '10px 20px',
+                fontWeight: 900,
+                fontSize: '0.9rem',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Printer size={18} /> สั่งพิมพ์เอกสาร (A4)
+            </button>
+          </div>
         </div>
 
         {printMode === 'warning' && printTargetStudent && (
@@ -1106,6 +1122,20 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
   );
 }
 
+interface BehaviorPrintStudent {
+  no?: number | string;
+  code: string;
+  name: string;
+  guardianName?: string;
+  guardianRelation?: string;
+  address?: string;
+  added: number;
+  deducted: number;
+  netScore: number;
+  statusLabel: string;
+  logs: BehaviorLogEntry[];
+}
+
 /* =========================================================================
    1. หนังสือแจ้งเตือนความประพฤติ / เชิญผู้ปกครองรับทราบ (Official A4 Form)
    ========================================================================= */
@@ -1113,46 +1143,37 @@ function BehaviorWarningPrintSheet({
   student,
   currentClass,
 }: {
-  student: any;
+  student: BehaviorPrintStudent;
   currentClass: UnifiedClassRoster;
 }) {
-  const deductLogs = (student.logs as BehaviorLogEntry[]).filter(l => l.type === 'deduct');
+  const deductLogs = student.logs.filter(l => l.type === 'deduct');
 
   return (
-    <div className="beh-a4-sheet">
-      <div style={{ textAlign: 'center', marginBottom: 12 }}>
-        <img
-          src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-          alt="ตราโรงเรียน"
-          style={{ width: 64, height: 64, objectFit: 'contain', margin: '0 auto 6px' }}
-        />
-        <div style={{ fontSize: '15pt', fontWeight: 800 }}>
-          หนังสือแจ้งผลการประเมินความประพฤติและขอความร่วมมือผู้ปกครองดูแลนักเรียน
-        </div>
-        <div style={{ fontSize: '12pt', fontWeight: 700 }}>
-          ฝ่ายกิจการนักเรียน {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-        </div>
-      </div>
+    <div className="beh-a4-sheet official-doc official-portrait">
+      <OfficialHeader
+        title="หนังสือแจ้งผลการประเมินความประพฤติและขอความร่วมมือผู้ปกครองดูแลนักเรียน"
+        lines={[`ฝ่ายกิจการนักเรียน ${SCHOOL_NAME}`]}
+      />
 
       <div className="beh-avoid-break">
-        <div style={{ textAlign: 'right', fontSize: '11pt', marginBottom: 12 }}>
-          วันที่พิมพ์เอกสาร: {fmtThai(todayIso())}
+        <div style={{ textAlign: 'right', fontSize: '15pt', marginBottom: 8 }}>
+          วันที่.........เดือน.........................พ.ศ.............
         </div>
 
-        <div style={{ fontSize: '11.5pt', lineHeight: 1.8, marginBottom: 12 }}>
-          <div><b>เรื่อง:</b> แจ้งคะแนนความประพฤติและขอความร่วมมือในการส่งเสริมระเบียบวินัยนักเรียน</div>
+        <div style={{ fontSize: '16pt', lineHeight: 1.45, marginBottom: 10 }}>
+          <div><b>เรื่อง</b> แจ้งคะแนนความประพฤติและขอความร่วมมือในการส่งเสริมระเบียบวินัยนักเรียน</div>
           <div>
-            <b>เรียน:</b> ท่านผู้ปกครอง <b>{student.guardianName && student.guardianName !== '-' ? `${student.guardianName} (${student.guardianRelation || 'ผู้ปกครอง'})` : ''}</b> ของ <b>{student.name}</b> (นักเรียนชั้น{currentClass.fullClassName} เลขประจำตัว {student.code})
+            <b>เรียน</b> ท่านผู้ปกครอง {student.guardianName && student.guardianName !== '-' ? `${student.guardianName} (${student.guardianRelation || 'ผู้ปกครอง'})` : ''} ของ {student.name} (นักเรียนชั้น{currentClass.fullClassName} เลขประจำตัว {student.code})
           </div>
           {student.address && (
-            <div><b>ที่อยู่ตามทะเบียน DMC:</b> {student.address}</div>
+            <div><b>ที่อยู่ตามทะเบียน DMC</b> {student.address}</div>
           )}
-          <div style={{ textIndent: '2.5em', marginTop: 8 }}>
-            ด้วยฝ่ายกิจการนักเรียนและครูประจำชั้น{currentClass.fullClassName} {SCHOOL_NAME} ได้ดำเนินการส่งเสริมระเบียบวินัยและบันทึกคะแนนความประพฤตินักเรียนประจำภาคเรียนที่ 1 ปีการศึกษา 2569 (คะแนนตั้งต้น 100 คะแนน) โดยปัจจุบัน <b>{student.name}</b> มีสรุปผลคะแนนความประพฤติดังต่อไปนี้:
+          <div style={{ textIndent: '2.5em', marginTop: 6 }}>
+            ด้วยฝ่ายกิจการนักเรียนและครูประจำชั้น{currentClass.fullClassName} {SCHOOL_NAME} ได้ดำเนินการส่งเสริมระเบียบวินัยและบันทึกคะแนนความประพฤตินักเรียนประจำปีการศึกษา 2569 (คะแนนตั้งต้น 100 คะแนน) โดยปัจจุบัน {student.name} มีสรุปผลคะแนนความประพฤติดังต่อไปนี้
           </div>
         </div>
 
-        <table className="beh-print-table" style={{ marginBottom: 14 }}>
+        <table className="beh-print-table" style={{ marginBottom: 12 }}>
         <thead>
           <tr>
             <th>คะแนนตั้งต้น</th>
@@ -1167,21 +1188,21 @@ function BehaviorWarningPrintSheet({
             <td style={{ textAlign: 'center', fontWeight: 700 }}>100 คะแนน</td>
             <td style={{ textAlign: 'center', fontWeight: 700 }}>+{student.added} คะแนน</td>
             <td style={{ textAlign: 'center', fontWeight: 700 }}>-{student.deducted} คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 800, fontSize: '12pt' }}>{student.netScore} คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 800 }}>{student.statusLabel}</td>
+            <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.netScore} คะแนน</td>
+            <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.statusLabel}</td>
           </tr>
         </tbody>
       </table>
       </div>
 
-      <div style={{ fontWeight: 800, fontSize: '11pt', marginBottom: 4 }}>
-        รายละเอียดประวัติการบันทึกพฤติกรรม:
+      <div style={{ fontWeight: 700, fontSize: '16pt', marginBottom: 4 }}>
+        รายละเอียดประวัติการบันทึกพฤติกรรม
       </div>
-      <table className="beh-print-table" style={{ marginBottom: 16 }}>
+      <table className="beh-print-table" style={{ marginBottom: 14 }}>
         <thead>
           <tr>
-            <th style={{ width: '16%' }}>วัน/เดือน/ปี</th>
-            <th style={{ width: '50%' }}>รายการพฤติกรรม</th>
+            <th style={{ width: '18%' }}>วัน/เดือน/ปี</th>
+            <th style={{ width: '48%' }}>รายการพฤติกรรม</th>
             <th style={{ width: '14%' }}>คะแนน</th>
             <th style={{ width: '20%' }}>ครูผู้บันทึก</th>
           </tr>
@@ -1198,7 +1219,7 @@ function BehaviorWarningPrintSheet({
             ))
           ) : (
             <tr>
-              <td colSpan={4} style={{ textAlign: 'center', padding: 10 }}>
+              <td colSpan={4} style={{ textAlign: 'center', padding: 8 }}>
                 ไม่มีประวัติการกระทำผิดระเบียบ (แบบแจ้งข้อมูลคะแนนความประพฤติประจำภาคเรียน)
               </td>
             </tr>
@@ -1207,37 +1228,37 @@ function BehaviorWarningPrintSheet({
       </table>
 
       <div className="beh-avoid-break">
-        <div style={{ fontSize: '11pt', lineHeight: 1.7, marginBottom: 22 }}>
+        <div style={{ fontSize: '16pt', lineHeight: 1.45, marginBottom: 8, textIndent: '2.5em' }}>
           ทางโรงเรียนจึงขอแจ้งข้อมูลมายังท่านผู้ปกครองเพื่อโปรดทราบ และขอความอนุเคราะห์ท่านได้ร่วมกวดขัน ดูแล และให้คำแนะนำแก่นักเรียนในปกครองของท่าน เพื่อให้มีระเบียบวินัยและพัฒนาตนเองให้ดียิ่งขึ้นต่อไป
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, textAlign: 'center', fontSize: '11pt', lineHeight: 1.7 }}>
-          <div>
-            <div>ลงชื่อ..........................................................ครูประจำชั้น</div>
-            <div>({currentClass.homeroomTeacher})</div>
-            <div>วันที่ ....... เดือน ............ พ.ศ. .......</div>
-          </div>
-          <div>
-            <div>ลงชื่อ..........................................................ผู้อำนวยการโรงเรียน</div>
-            <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-            <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-            <div>วันที่ ....... เดือน ............ พ.ศ. .......</div>
-          </div>
-        </div>
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', name: currentClass.homeroomTeacher, position: `ครูประจำชั้น ${currentClass.label}` },
+          DIRECTOR_SIGNER,
+        ]} />
       </div>
 
       {/* Tear-off Parent Reply Slip */}
-      <div className="beh-avoid-break" style={{ marginTop: 28, borderTop: '2px dashed #000', paddingTop: 14, fontSize: '10.5pt', lineHeight: 1.7 }}>
-        <div style={{ textAlign: 'center', fontWeight: 800, fontSize: '11.5pt', marginBottom: 6 }}>
-          ✂️ ส่วนตอบรับจากผู้ปกครอง (กรุณาส่งคืนครูประจำชั้น)
+      <div className="beh-avoid-break" style={{ marginTop: 20, borderTop: '1.5px dashed #000', paddingTop: 10, fontSize: '15pt', lineHeight: 1.45 }}>
+        <div style={{ textAlign: 'center', fontWeight: 700, fontSize: '16pt', marginBottom: 4 }}>
+          ส่วนตอบรับจากผู้ปกครอง (กรุณาส่งคืนครูประจำชั้น)
         </div>
-        <div>
-          ข้าพเจ้า <b>{student.guardianName && student.guardianName !== '-' ? student.guardianName : '........................................................................'}</b> ผู้ปกครองของ <b>{student.name}</b> ชั้น{currentClass.fullClassName}
-          ได้รับทราบผลการประเมินคะแนนความประพฤติ (คงเหลือ {student.netScore} คะแนน) เรียบร้อยแล้ว และยินดีร่วมมือกับทางโรงเรียนในการดูแลนักเรียน
+        <div style={{ textIndent: '2.5em' }}>
+          ข้าพเจ้า {student.guardianName && student.guardianName !== '-' ? student.guardianName : OFFICIAL_DOTS} ผู้ปกครองของ {student.name} ชั้น{currentClass.fullClassName}
+          {' '}ได้รับทราบผลการประเมินคะแนนความประพฤติ (คงเหลือ {student.netScore} คะแนน) เรียบร้อยแล้ว และยินดีร่วมมือกับทางโรงเรียนในการดูแลนักเรียน
         </div>
-        <div style={{ marginTop: 18, textAlign: 'right', paddingRight: 30 }}>
-          <div>ลงชื่อ..........................................................ผู้ปกครอง &nbsp;&nbsp; โทร...........................................</div>
-          <div style={{ marginTop: 4 }}>วันที่ ....... เดือน ............ พ.ศ. .......</div>
+        <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+          <div className="official-signer-inner" style={{ fontSize: '15pt' }}>
+            <div className="official-signer-head" style={{ marginTop: 0, gridTemplateColumns: 'auto max-content auto' }}>
+              <span className="official-signer-prefix">ลงชื่อ</span>
+              <span className="official-signer-dots">{OFFICIAL_DOTS}</span>
+              <span style={{ whiteSpace: 'nowrap' }}>ผู้ปกครอง &nbsp; โทร...........................</span>
+              <span aria-hidden="true" />
+              <span className="official-signer-name">({student.guardianName && student.guardianName !== '-' ? student.guardianName : OFFICIAL_DOTS.slice(3)})</span>
+              <span aria-hidden="true" />
+            </div>
+            <div className="official-signer-date">{OFFICIAL_DATE_LINE}</div>
+          </div>
         </div>
       </div>
 
@@ -1253,7 +1274,7 @@ function BehaviorAwardPrintSheet({
   student,
   currentClass,
 }: {
-  student: any;
+  student: BehaviorPrintStudent;
   currentClass: UnifiedClassRoster;
 }) {
   return (
@@ -1293,8 +1314,12 @@ function BehaviorAwardPrintSheet({
       </div>
 
       <div style={{ fontSize: '13pt', lineHeight: 1.7 }}>
-        <div>ลงชื่อ..........................................................</div>
-        <div style={{ fontWeight: 900 }}>({DIRECTOR_NAME})</div>
+        <div className="official-signer-head" style={{ marginTop: 0 }}>
+          <span className="official-signer-prefix">ลงชื่อ</span>
+          <span className="official-signer-dots">..........................................................</span>
+          <span aria-hidden="true" />
+          <span className="official-signer-name" style={{ fontWeight: 900, marginTop: 0 }}>({DIRECTOR_NAME})</span>
+        </div>
         <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
       </div>
 
@@ -1310,24 +1335,15 @@ function BehaviorClassSummaryPrintSheet({
   students,
   currentClass,
 }: {
-  students: any[];
+  students: BehaviorPrintStudent[];
   currentClass: UnifiedClassRoster;
 }) {
   return (
-    <div className="beh-a4-sheet">
-      <div style={{ textAlign: 'center', marginBottom: 10 }}>
-        <img
-          src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-          alt="ตราโรงเรียน"
-          style={{ width: 54, height: 54, objectFit: 'contain', margin: '0 auto 4px' }}
-        />
-        <div style={{ fontSize: '14pt', fontWeight: 800 }}>
-          แบบสรุปผลการประเมินคะแนนความประพฤตินักเรียนประจำชั้น (ฝ่ายกิจการนักเรียน)
-        </div>
-        <div style={{ fontSize: '11.5pt', fontWeight: 700 }}>
-          {SCHOOL_NAME} &nbsp;|&nbsp; ระดับชั้น{currentClass.fullClassName} ({currentClass.label}) &nbsp;|&nbsp; ภาคเรียนที่ 1 ปีการศึกษา 2569
-        </div>
-      </div>
+    <div className="beh-a4-sheet official-doc official-portrait">
+      <OfficialHeader
+        title="แบบสรุปผลการประเมินคะแนนความประพฤตินักเรียนประจำชั้น (ฝ่ายกิจการนักเรียน)"
+        lines={[`ระดับชั้น${currentClass.fullClassName} (${currentClass.label})   ปีการศึกษา 2569`]}
+      />
 
       <table className="beh-print-table">
         <thead>
@@ -1351,26 +1367,17 @@ function BehaviorClassSummaryPrintSheet({
               <td style={{ textAlign: 'center' }}>100</td>
               <td style={{ textAlign: 'center' }}>{st.added > 0 ? `+${st.added}` : '-'}</td>
               <td style={{ textAlign: 'center' }}>{st.deducted > 0 ? `-${st.deducted}` : '-'}</td>
-              <td style={{ textAlign: 'center', fontWeight: 800 }}>{st.netScore}</td>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>{st.netScore}</td>
               <td style={{ textAlign: 'center' }}>{st.statusLabel.split(' ')[0]}</td>
             </tr>
           ))}
         </tbody>
       </table>
 
-      <div className="beh-avoid-break" style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20, textAlign: 'center', fontSize: '10.5pt', lineHeight: 1.6 }}>
-        <div>
-          <div>ลงชื่อ..........................................................ครูประจำชั้น</div>
-          <div>({currentClass.homeroomTeacher})</div>
-          <div>วันที่ ....... เดือน ............ พ.ศ. .......</div>
-        </div>
-        <div>
-          <div>ลงชื่อ..........................................................ผู้อำนวยการโรงเรียน</div>
-          <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-          <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-          <div>วันที่ ....... เดือน ............ พ.ศ. .......</div>
-        </div>
-      </div>
+      <SignatureBlock signers={[
+        { role: 'ครูประจำชั้น', name: currentClass.homeroomTeacher, position: `ครูประจำชั้น ${currentClass.label}` },
+        DIRECTOR_SIGNER,
+      ]} />
 
       <BehaviorPrintStyles />
     </div>
@@ -1386,23 +1393,24 @@ function BehaviorPrintStyles() {
         margin: 0 auto 20px;
         background: #FFFFFF;
         color: #000000;
-        padding: 14mm 16mm;
+        padding: 20mm 20mm 20mm 30mm;
         box-sizing: border-box;
-        font-family: 'Sarabun', 'TH SarabunPSK', sans-serif;
+        font-family: 'TH Sarabun New', 'TH SarabunPSK', 'Sarabun', sans-serif;
+        font-size: 16pt;
         box-shadow: 0 10px 30px rgba(0,0,0,0.3);
       }
       .beh-print-table {
         width: 100%;
         border-collapse: collapse;
-        font-size: 10.5pt;
+        font-size: 14pt;
       }
       .beh-print-table th, .beh-print-table td {
         border: 1px solid #000;
-        padding: 5px 8px;
+        padding: 3px 6px;
       }
       .beh-print-table th {
-        background: #F1F5F9;
-        font-weight: 800;
+        background: #EFEFEF;
+        font-weight: 700;
         text-align: center;
       }
       .beh-avoid-break {
@@ -1412,7 +1420,7 @@ function BehaviorPrintStyles() {
       @media print {
         @page {
           size: A4 portrait;
-          margin: 10mm;
+          margin: 20mm 20mm 20mm 30mm;
         }
         .no-print { display: none !important; }
         .beh-print-wrapper {
@@ -1424,7 +1432,7 @@ function BehaviorPrintStyles() {
           width: 100% !important;
           min-height: auto !important;
           margin: 0 !important;
-          padding: 4mm 6mm !important;
+          padding: 0 !important;
           box-shadow: none !important;
         }
         .beh-avoid-break {

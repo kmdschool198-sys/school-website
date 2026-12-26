@@ -1030,3 +1030,371 @@ test('Suite 28: attendance hours filter closed holidays/weekends, exclude Oct br
   const keepR = autoHoursPatch({ attendedHours: 40, attendedHoursManual: true, grade: 'ร' }, { checked: 30, present: 10 }, 40, { force: true });
   assert.equal(keepR.specialGrade, undefined, 'manual sync never overwrites existing ร with มส');
 });
+
+// -------------------------------------------------------------
+// Test Suite 29: Official Document Standards & Real OOXML .docx Generator
+// -------------------------------------------------------------
+test('Suite 29: officialDocx produces valid OOXML .docx with TH Sarabun New, 3cm/2cm margins, repeat headers, mixed orientation, and aligned signatures', async () => {
+  const { buildOfficialDocxZip, PORTRAIT_MARGINS, textWidthTwips } = await import('../src/utils/officialDocx.ts');
+  const OFFICIAL_DOTS = '..................................................';
+  const OFFICIAL_DATE_LINE = 'วันที่.........เดือน.........................พ.ศ.............';
+
+  // Verify Thai Sarabun width estimation handles zero-width combining marks and narrow dots
+  assert.ok(textWidthTwips('ลงชื่อ', 15.5) > 400 && textWidthTwips('ลงชื่อ', 15.5) < 500, 'prefix width accurate');
+  assert.ok(textWidthTwips(OFFICIAL_DOTS, 15.5) > textWidthTwips('(นายปรัชญา ปรางค์ชัยภูมิ)', 15.5), '50 dots wider than director name');
+  assert.ok(textWidthTwips('(นายปรัชญา ปรางค์ชัยภูมิ)', 15.5) > textWidthTwips('(ครูทดสอบ)', 15.5), 'longer name wider than short name');
+
+  const zip = await buildOfficialDocxZip({
+    sections: [
+      {
+        landscape: false,
+        blocks: [
+          { type: 'paragraph', runs: [{ text: 'แบบรายงานสรุปผลการดำเนินงาน', bold: true, sizePt: 18 }], align: 'center', sizePt: 18 },
+          {
+            type: 'paragraph',
+            runs: [
+              { text: 'ที่ ศธ.04024.137/123', bold: false },
+              { text: '', tab: true },
+              { text: 'วันที่ 26 ธันวาคม 2569', bold: false },
+            ],
+            rightTabPos: -1,
+          },
+          {
+            type: 'table',
+            rows: [
+              {
+                isHeader: true,
+                cells: [
+                  { text: 'ที่', rowSpan: 2, align: 'center', shade: 'header' },
+                  { text: 'ชื่อ - สกุล', rowSpan: 2, align: 'left', shade: 'header' },
+                  { text: 'ผลการประเมิน', colSpan: 2, align: 'center', shade: 'header' },
+                ],
+              },
+              {
+                isHeader: true,
+                cells: [
+                  { text: 'ภาค 1', align: 'center', shade: 'header' },
+                  { text: 'ภาค 2', align: 'center', shade: 'header' },
+                ],
+              },
+              {
+                cells: [
+                  { text: '1', align: 'center' },
+                  { text: 'เด็กชายทดสอบ ตัวอย่าง', align: 'left' },
+                  { text: '✓', align: 'center' },
+                  { text: '/', align: 'center', shade: 'shade' },
+                ],
+              },
+            ],
+          },
+          {
+            type: 'signatures',
+            signers: [
+              {
+                signLine: `ลงชื่อ${OFFICIAL_DOTS}`,
+                nameLine: '(ครูทดสอบ)',
+                positionLine: 'ตำแหน่ง ครูประจำชั้น ป.1/1',
+                dateLine: OFFICIAL_DATE_LINE,
+              },
+              {
+                approvalLine: '☐ ทราบ     ☐ อนุมัติ',
+                signLine: `ลงชื่อ${OFFICIAL_DOTS}`,
+                nameLine: '(นายปรัชญา ปรางค์ชัยภูมิ)',
+                positionLine: 'ตำแหน่ง ผู้อำนวยการโรงเรียนบ้านคลองมดแดง',
+                dateLine: OFFICIAL_DATE_LINE,
+              },
+            ],
+          },
+          {
+            type: 'signatures',
+            columns: 3,
+            signers: [
+              { signLine: `ลงชื่อ${OFFICIAL_DOTS}`, nameLine: '(นายพีระ เดชะผล)', positionLine: 'ตำแหน่ง ประธานกรรมการ', dateLine: OFFICIAL_DATE_LINE },
+              { signLine: `ลงชื่อ${OFFICIAL_DOTS}`, nameLine: '(นางสาวธิดารัตน์ แรดสอน)', positionLine: 'ตำแหน่ง กรรมการ', dateLine: OFFICIAL_DATE_LINE },
+              { signLine: `ลงชื่อ${OFFICIAL_DOTS}`, nameLine: '(นางสาวชญาภรณ์ คล้ายเพ็ง)', positionLine: 'ตำแหน่ง กรรมการและเลขานุการ', dateLine: OFFICIAL_DATE_LINE },
+            ],
+          },
+        ],
+      },
+      {
+        landscape: true,
+        blocks: [
+          { type: 'paragraph', runs: [{ text: 'ส่วนที่ 2 ตารางกว้างแนวนอน', bold: true }], align: 'center' },
+        ],
+      },
+    ],
+  });
+
+  // Verify core OOXML files exist inside the zip archive
+  for (const required of ['[Content_Types].xml', '_rels/.rels', 'word/_rels/document.xml.rels', 'word/document.xml', 'word/styles.xml', 'word/fontTable.xml']) {
+    assert.ok(zip.file(required), `missing ${required} in .docx archive`);
+  }
+
+  const docXml = await zip.file('word/document.xml').async('string');
+  const stylesXml = await zip.file('word/styles.xml').async('string');
+  const fontTableXml = await zip.file('word/fontTable.xml').async('string');
+
+  // Font: TH Sarabun New with altName TH SarabunPSK & 16pt default (32 half-points)
+  assert.ok(fontTableXml.includes('w:name="TH Sarabun New"'));
+  assert.ok(fontTableXml.includes('<w:altName w:val="TH SarabunPSK"/>'));
+  assert.ok(stylesXml.includes('<w:sz w:val="32"/><w:szCs w:val="32"/>'));
+
+  // Margins: A4 Portrait left=3cm (1701 twips), right=2cm (1134 twips) + Landscape section present
+  assert.equal(PORTRAIT_MARGINS.left, 1701);
+  assert.equal(PORTRAIT_MARGINS.right, 1134);
+  assert.ok(docXml.includes('w:left="1701"'), 'portrait left margin 3cm');
+  assert.ok(docXml.includes('w:right="1134"'), 'portrait right margin 2cm');
+  assert.ok(docXml.includes('w:orient="landscape"'), 'mixed landscape section supported');
+
+  // Right-tabbed memo ref row separates ที่ and วันที่ cleanly
+  assert.ok(docXml.includes('<w:tabs><w:tab w:val="right" w:pos="9071"/></w:tabs>'), 'right tab stop at contentWidth');
+  assert.ok(docXml.includes('<w:tab/>'), 'tab run emitted between left/right spans');
+
+  // Tables: repeat header row, cantSplit, colspan/rowspan, grey shade D9D9D9
+  assert.ok(docXml.includes('<w:tblHeader/>'), 'header rows repeat across pages');
+  assert.ok(docXml.includes('<w:cantSplit/>'), 'rows do not split mid-line');
+  assert.ok(docXml.includes('<w:gridSpan w:val="2"/>'), 'colSpan exported');
+  assert.ok(docXml.includes('<w:vMerge w:val="restart"/>') && docXml.includes('<w:vMerge/>'), 'rowSpan exported');
+  assert.ok(docXml.includes('w:fill="D9D9D9"'), 'grey shading exported for .shade cells');
+
+  // Signature block: Thai official date line present & aligned; short name offset farther right under dots than longer name
+  assert.ok(docXml.includes('วันที่.........เดือน.........................พ.ศ.............'));
+  assert.ok(docXml.includes('☐ ทราบ'));
+  const pIndents = [...docXml.matchAll(/<w:p><w:pPr>(?:(?!(?:<\/w:pPr>)).)*?<w:ind w:left="(\d+)"\/>(?:(?!(?:<\/w:p>)).)*?<w:t[^>]*>([^<]+)<\/w:t><\/w:r><\/w:p>/g)]
+    .map(m => ({ left: Number(m[1]), text: m[2] }));
+  const shortNameP = pIndents.find(p => p.text === '(ครูทดสอบ)');
+  const longNameP = pIndents.find(p => p.text === '(นายปรัชญา ปรางค์ชัยภูมิ)');
+  const dirPosP = pIndents.find(p => p.text === 'ตำแหน่ง ผู้อำนวยการโรงเรียนบ้านคลองมดแดง');
+  const dirApprovalP = pIndents.find(p => p.text.includes('☐ ทราบ'));
+  assert.ok(shortNameP && longNameP && dirPosP && dirApprovalP, 'name, position, and approval indents emitted');
+  assert.equal(dirApprovalP.left, dirPosP.left, 'approvalLine and positionLine share exact flush-left indent');
+  assert.ok(shortNameP.left > longNameP.left, `shorter name (${shortNameP.left}) centered farther right under dots than longer name (${longNameP.left})`);
+  assert.ok(longNameP.left > dirPosP.left + 400, 'director name sits under the dotted portion past ลงชื่อ');
+
+  // 3-column Portrait signatures tighten to 13.5pt (sz=27) and compact date line so zero wrapping occurs
+  assert.ok(docXml.includes('<w:sz w:val="27"/>'), '3-col portrait uses 13.5pt (27 half-points)');
+  assert.ok(docXml.includes('วันที่.......เดือน...................พ.ศ.........'), '3-col portrait compacts date line to single line');
+});
+
+// -------------------------------------------------------------
+// Test Suite 30: Procurement (3 Stages / 4 Types) & Supplies Inventory
+// -------------------------------------------------------------
+test('Suite 30: Procurement formatters, 3-stage 4-type forms, inventory ledger/assets/audit utils, and Firestore rules', async () => {
+  const { toThaiBahtText, calculateVat, calculateBudgetBalance } = await import('../src/procurement/utils/thaiFormatters.ts');
+  const { DEFAULT_SCHOOL_CONFIG, emptyRecord } = await import('../src/procurement/types/procurement.ts');
+  const { buildSampleData } = await import('../src/procurement/sampleData.ts');
+  const { buildDocCtx } = await import('../src/procurement/utils/docContext.ts');
+  const { formsFor, buildPages } = await import('../src/procurement/documents/forms.ts');
+  const {
+    nextAssetCode,
+    nextMaterialCode,
+    nextRequisitionNo,
+    applyStockDelta,
+    isLowStock,
+    summarizeAssets,
+    summarizeAudit,
+    buildAssetQrPayload,
+    buildSampleInventory,
+  } = await import('../src/procurement/inventory/inventoryUtils.ts');
+
+  // 1. Thai baht text, VAT, and real-world budget balance check (4,000 - 1,920 = 2,080)
+  assert.equal(toThaiBahtText(1920), 'หนึ่งพันเก้าร้อยยี่สิบบาทถ้วน');
+  assert.equal(toThaiBahtText(100.5), 'หนึ่งร้อยบาทห้าสิบสตางค์');
+  assert.equal(calculateVat(1070, 'INCLUDED').subtotal, 1000);
+  assert.equal(calculateVat(1070, 'INCLUDED').vat, 70);
+  assert.equal(calculateVat(1000, 'EXCLUDED').grandTotal, 1070);
+
+  const bal = calculateBudgetBalance(4000, 0, 1920);
+  assert.equal(bal.remaining, 2080);
+  assert.equal(bal.overBudget, false);
+  assert.equal(calculateBudgetBalance(1000, 800, 500).overBudget, true);
+
+  // 2. All 4 procurement types generate valid 3-stage document lists & renderable pages
+  const sample = buildSampleData(DEFAULT_SCHOOL_CONFIG);
+  for (const pType of ['BUY', 'HIRE', 'CONTRACT_HIRE', 'ADVANCE_BUY']) {
+    const rec = { ...emptyRecord(DEFAULT_SCHOOL_CONFIG, pType), ...sample.record, type: pType };
+    const ctx = buildDocCtx(rec, DEFAULT_SCHOOL_CONFIG, sample.vendors[0], sample.project, bal, 1920);
+    const list = formsFor(ctx);
+    assert.ok(list.some(f => f.stage === 'before'), `${pType} must have before stage`);
+    assert.ok(list.some(f => f.stage === 'procure'), `${pType} must have procure stage`);
+    assert.ok(list.some(f => f.stage === 'after'), `${pType} must have after stage`);
+    const pages = buildPages(ctx, list.map(f => f.id));
+    assert.ok(pages.length >= 6, `${pType} builds multiple A4 pages`);
+  }
+
+  // 3. Asset codes, material codes, requisition numbers
+  assert.equal(nextAssetCode([], '7440', '2569'), '7440-001-0001/2569');
+  assert.equal(nextAssetCode(['7440-001-0001/2569', '7440-001-0009/2569'], '7440', '2569'), '7440-001-0010/2569');
+  assert.equal(nextMaterialCode(['วสด-001', 'วสด-014']), 'วสด-015');
+  assert.equal(nextRequisitionNo(['บก-2569-001'], 'material', '2569'), 'บก-2569-002');
+  assert.equal(nextRequisitionNo([], 'repair', '2569'), 'ซม-2569-001');
+  assert.equal(nextRequisitionNo([], 'purchase_request', '2569'), 'ซอ-2569-001');
+
+  // 4. Stock ledger arithmetic prevents negative balance on issue
+  assert.deepEqual(applyStockDelta(10, 'receive', 5), { valid: true, nextQty: 15 });
+  assert.deepEqual(applyStockDelta(10, 'issue', 4), { valid: true, nextQty: 6 });
+  assert.equal(applyStockDelta(3, 'issue', 5).valid, false, 'cannot issue more than available stock');
+  assert.deepEqual(applyStockDelta(3, 'adjust', 7), { valid: true, nextQty: 7 });
+  assert.equal(isLowStock({ archived: false, minStock: 10, quantityOnHand: 8 }), true);
+  assert.equal(isLowStock({ archived: false, minStock: 10, quantityOnHand: 15 }), false);
+
+  // 5. Asset summary, audit summary, and QR payload
+  const inv = buildSampleInventory('2569', 'ครูทดสอบ');
+  const assetStats = summarizeAssets(inv.assets);
+  assert.equal(assetStats.totalItems, 3);
+  assert.equal(assetStats.activeCount, 2);
+  assert.equal(assetStats.repairingCount, 1);
+
+  const auditStats = summarizeAudit(inv.assets, inv.materials, {
+    id: 'audit_2569',
+    fiscalYear: '2569',
+    auditDate: '2026-09-30',
+    orderNo: '100/2569',
+    orderDate: '2026-09-20',
+    committee: [],
+    assetChecks: { [inv.assets[0].id]: { condition: 'good' }, [inv.assets[1].id]: { condition: 'damaged' } },
+    materialChecks: { [inv.materials[0].id]: { countedQty: inv.materials[0].quantityOnHand - 2 } },
+    summaryNote: '',
+    status: 'in_progress',
+    updatedAt: '',
+  });
+  assert.equal(auditStats.assetsChecked, 2);
+  assert.equal(auditStats.goodCount, 1);
+  assert.equal(auditStats.damagedCount, 1);
+  assert.equal(auditStats.materialsDiscrepancy, 1);
+
+  const qrText = buildAssetQrPayload(inv.assets[0], DEFAULT_SCHOOL_CONFIG.schoolName);
+  assert.ok(qrText.includes(inv.assets[0].assetCode) && qrText.includes(DEFAULT_SCHOOL_CONFIG.schoolName));
+
+  // 6. Firestore rules declare all 8 new procurement & inventory collections explicitly
+  const rulesText = fs.readFileSync(path.join(rootDir, 'firestore.rules'), 'utf8');
+  assert.ok(rulesText.includes('function isSuppliesManager()'), 'firestore.rules defines isSuppliesManager()');
+  for (const col of [
+    'procurement_records',
+    'procurement_projects',
+    'procurement_vendors',
+    'inventory_assets',
+    'inventory_materials',
+    'inventory_stock_logs',
+    'inventory_requisitions',
+    'inventory_audits',
+    'inventory_monthly_counts',
+    'inventory_borrows',
+    'inventory_repairs',
+    'inventory_fy_closures',
+  ]) {
+    assert.ok(rulesText.includes(`match /${col}/{documentId}`), `firestore.rules matches ${col}`);
+  }
+});
+
+// -------------------------------------------------------------
+// Test Suite 31: Supplies Lifecycle (Fiscal Ledger, Depreciation, Borrow/Overdue, Audit 5-Step, Rollover)
+// -------------------------------------------------------------
+test('Suite 31: Material opening/receive/issue ledger, straight-line depreciation, borrow overdue, 5-step audit progress, and FY rollover', async () => {
+  const {
+    fiscalYearOfDate,
+    nextStockDocNo,
+    nextBorrowNo,
+    nextRepairNo,
+    computeMaterialFiscalSummary,
+    calculateAssetDepreciation,
+    isBorrowOverdue,
+    computeAuditProgress,
+    buildFiscalYearRolloverSnapshots,
+    buildMonthlyReceiveIssueChart,
+    buildSampleInventory,
+  } = await import('../src/procurement/inventory/inventoryUtils.ts');
+
+  // 1. Thai fiscal year boundaries (Oct 1 starts next fiscal year)
+  assert.equal(fiscalYearOfDate('2026-09-30'), '2569');
+  assert.equal(fiscalYearOfDate('2026-10-01'), '2570');
+
+  // 2. Auto document numbering for stock, borrow, repair
+  assert.equal(nextStockDocNo([], 'receive', '2570'), 'ร.1/2570');
+  assert.equal(nextStockDocNo(['ร.1/2570', 'ร.4/2570'], 'receive', '2570'), 'ร.5/2570');
+  assert.equal(nextStockDocNo(['จ.2/2570'], 'issue', '2570'), 'จ.3/2570');
+  assert.equal(nextBorrowNo(['ยม-2570-001'], '2570'), 'ยม-2570-002');
+  assert.equal(nextRepairNo(['ซม-2570-003'], '2570'), 'ซม-2570-004');
+
+  // 3. Exact video scenario: A4 paper opening 28 + receive 116 - issue 133 = 11 reams @ 160 = 1,760.00
+  const paper = {
+    id: 'mat-a4',
+    code: 'V001',
+    name: 'กระดาษถ่ายเอกสาร A4',
+    spec: 'A4 80 แกรม',
+    category: 'วัสดุสำนักงาน',
+    unit: 'รีม',
+    unitPrice: 160,
+    quantityOnHand: 11,
+    minStock: 12,
+    maxStock: 100,
+    openingBalances: { '2570': 28 },
+    location: 'คลังพัสดุกลาง',
+    notes: '',
+    createdAt: '',
+    updatedAt: '',
+  };
+  const paperLogs = [
+    { id: '1', materialId: 'mat-a4', materialCode: 'V001', materialName: 'A4', unit: 'รีม', type: 'receive', date: '2026-10-05', fiscalYear: '2570', docNo: 'ร.1/2570', referenceText: 'ร้านสมาร์ท', quantity: 116, unitPrice: 160, totalPrice: 18560, balanceAfter: 144, actorName: 'ครู', notes: '', createdAt: '2026-10-05T08:00:00Z' },
+    { id: '2', materialId: 'mat-a4', materialCode: 'V001', materialName: 'A4', unit: 'รีม', type: 'issue', date: '2026-11-10', fiscalYear: '2570', docNo: 'จ.1/2570', referenceText: 'ครูสมชาย', quantity: 133, unitPrice: 160, totalPrice: 21280, balanceAfter: 11, actorName: 'ครู', notes: '', createdAt: '2026-11-10T08:00:00Z' },
+  ];
+  const ledger = computeMaterialFiscalSummary(paper, paperLogs, '2570');
+  assert.equal(ledger.openingQty, 28);
+  assert.equal(ledger.receivedQty, 116);
+  assert.equal(ledger.issuedQty, 133);
+  assert.equal(ledger.closingQty, 11);
+  assert.equal(ledger.closingValue, 1760);
+
+  // 4. Monthly chart covers 12 fiscal months (Oct..Sep)
+  const chart = buildMonthlyReceiveIssueChart(paperLogs, '2570');
+  assert.equal(chart.length, 12);
+  assert.equal(chart[0].label, 'ต.ค.');
+  assert.equal(chart[0].receivedValue, 18560);
+  assert.equal(chart[1].label, 'พ.ย.');
+  assert.equal(chart[1].issuedValue, 21280);
+
+  // 5. Straight-line depreciation (caps accumulated so netBookValue >= 1 baht)
+  const oldPc = { quantity: 1, unitPrice: 20001, acquiredDate: '2018-10-01', usefulLifeYears: 5, salvageValue: 1, status: 'active' };
+  const depOld = calculateAssetDepreciation(oldPc, '2570');
+  assert.equal(depOld.cost, 20001);
+  assert.equal(depOld.accumulatedDepreciation, 20000);
+  assert.equal(depOld.netBookValue, 1);
+  assert.equal(depOld.isFullyDepreciated, true);
+
+  const midPc = { quantity: 1, unitPrice: 10001, acquiredDate: '2025-10-01', usefulLifeYears: 5, salvageValue: 1, status: 'active' };
+  const depMid = calculateAssetDepreciation(midPc, '2570');
+  assert.equal(depMid.yearlyDepreciation, 2000);
+  assert.equal(depMid.accumulatedDepreciation, 4000);
+  assert.equal(depMid.netBookValue, 6001);
+  assert.equal(depMid.isFullyDepreciated, false);
+
+  // 6. Borrow overdue detection
+  assert.equal(isBorrowOverdue({ status: 'borrowed', dueDate: '2026-12-20' }, '2026-12-26'), true);
+  assert.equal(isBorrowOverdue({ status: 'returned', dueDate: '2026-12-20' }, '2026-12-26'), false);
+  assert.equal(isBorrowOverdue({ status: 'borrowed', dueDate: '2026-12-30' }, '2026-12-26'), false);
+
+  // 7. 5-step annual audit progress (3 of 5 = 60%) & FY rollover snapshot
+  const inv = buildSampleInventory('2570', 'ครูทดสอบ');
+  const audit3of5 = {
+    id: 'audit_2570',
+    fiscalYear: '2570',
+    auditDate: '2027-09-25',
+    orderNo: '125/2570',
+    orderDate: '2027-09-10',
+    committee: [{ name: 'ครู ก', position: 'ครู', role: 'ประธานกรรมการ' }],
+    assetChecks: Object.fromEntries(inv.assets.map((a) => [a.id, { condition: 'good' }])),
+    materialChecks: Object.fromEntries(inv.materials.map((m) => [m.id, { countedQty: m.quantityOnHand }])),
+    summaryNote: '',
+    status: 'in_progress',
+    updatedAt: '',
+  };
+  const prog = computeAuditProgress(audit3of5, inv.assets, inv.materials);
+  assert.equal(prog.completedSteps, 3);
+  assert.equal(prog.totalSteps, 5);
+  assert.equal(prog.percent, 60);
+
+  const rollover = buildFiscalYearRolloverSnapshots([paper], paperLogs, '2570');
+  assert.equal(rollover.snapshots.length, 1);
+  assert.equal(rollover.snapshots[0].closingQty, 11);
+  assert.equal(rollover.totalCarriedValue, 1760);
+});

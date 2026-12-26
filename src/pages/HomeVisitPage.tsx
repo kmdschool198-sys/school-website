@@ -9,7 +9,8 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
-import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft } from '../components/print/officialStyles';
 import { useStaffScope } from '../utils/staffScope';
 import type { Role } from '../utils/teacherAuth';
 import { todayIso } from '../utils/dates';
@@ -225,6 +226,12 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                 <CheckCircle2 size={14} /> {savedToast}
               </span>
             )}
+            <WordExportButton
+              fileName={`สรุปเยี่ยมบ้าน_${currentClass.label}`}
+              selector=".only-print-visit"
+              label="ดาวน์โหลด Word (.docx)"
+              style={{ borderRadius: 999, padding: '9px 18px', fontSize: '0.84rem', background: '#0369A1' }}
+            />
             <button onClick={() => window.print()} style={{ background: '#1E293B', color: 'white', border: 'none', borderRadius: 999, padding: '9px 18px', fontWeight: 800, fontSize: '0.84rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Printer size={15} /> พิมพ์สรุปเยี่ยมบ้าน (A4)
             </button>
@@ -396,25 +403,21 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
       </div>
 
       {/* Print A4 Sheet */}
-      <div className="only-print-visit print-area">
-        <div style={{ textAlign: 'center', marginBottom: 10 }}>
-          <div style={{ fontSize: '14pt', fontWeight: 800 }}>
-            แบบสรุปรายงานการเยี่ยมบ้านนักเรียนและคัดกรองความยากจน (ระบบดูแลช่วยเหลือนักเรียน)
-          </div>
-          <div style={{ fontSize: '11pt', fontWeight: 700 }}>
-            {SCHOOL_NAME} &nbsp;|&nbsp; ชั้น {currentClass.fullClassName} ({currentClass.label}) &nbsp;|&nbsp; ครูประจำชั้น: {currentClass.homeroomTeacher}
-          </div>
-        </div>
-        <table className="visit-print-table">
+      <OfficialDocument className="only-print-visit">
+        <OfficialHeader
+          title="แบบสรุปรายงานการเยี่ยมบ้านนักเรียนและคัดกรองความยากจน (ระบบดูแลช่วยเหลือนักเรียน)"
+          lines={[`ชั้น ${currentClass.fullClassName} (${currentClass.label})   ครูประจำชั้น ${currentClass.homeroomTeacher || '........................................'}`]}
+        />
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt' }}>
           <thead>
             <tr>
-              <th style={{ width: '5%' }}>ที่</th>
-              <th style={{ width: '22%' }}>ชื่อ-สกุล</th>
-              <th style={{ width: '18%' }}>ชื่อผู้ปกครอง</th>
-              <th style={{ width: '14%' }}>สถานะเศรษฐกิจ</th>
-              <th style={{ width: '15%' }}>อาศัยอยู่กับ</th>
-              <th style={{ width: '10%' }}>ขอรับทุน</th>
-              <th style={{ width: '16%' }}>ผลการเยี่ยมบ้าน</th>
+              <th style={{ ...officialTh, width: '5%' }}>ที่</th>
+              <th style={{ ...officialTh, width: '22%' }}>ชื่อ-สกุล</th>
+              <th style={{ ...officialTh, width: '18%' }}>ชื่อผู้ปกครอง</th>
+              <th style={{ ...officialTh, width: '14%' }}>สถานะเศรษฐกิจ</th>
+              <th style={{ ...officialTh, width: '15%' }}>อาศัยอยู่กับ</th>
+              <th style={{ ...officialTh, width: '10%' }}>ขอรับทุน</th>
+              <th style={{ ...officialTh, width: '16%' }}>ผลการเยี่ยมบ้าน</th>
             </tr>
           </thead>
           <tbody>
@@ -422,41 +425,31 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
               const r = records[st.code];
               return (
                 <tr key={st.code}>
-                  <td style={{ textAlign: 'center' }}>{st.no}</td>
-                  <td>{st.name}</td>
-                  <td>{st.guardianName || '-'}</td>
-                  <td style={{ textAlign: 'center' }}>{r?.economicStatus || '-'}</td>
-                  <td style={{ textAlign: 'center' }}>{r?.livingWith || '-'}</td>
-                  <td style={{ textAlign: 'center', fontWeight: 700 }}>{r?.scholarshipNeed ? '✓' : '-'}</td>
+                  <td style={officialTd}>{st.no}</td>
+                  <td style={officialTdLeft}>{st.name}</td>
+                  <td style={officialTdLeft}>{st.guardianName || '-'}</td>
+                  <td style={officialTd}>{r?.economicStatus || '-'}</td>
+                  <td style={officialTd}>{r?.livingWith || '-'}</td>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>{r?.scholarshipNeed ? '✓' : '-'}</td>
                   {/* a student nobody visited yet must not print as visited with a fine result */}
-                  <td>{r?.visited ? (r.note || '-') : 'ยังไม่เยี่ยม'}</td>
+                  <td style={officialTdLeft}>{r?.visited ? (r.note || '-') : 'ยังไม่เยี่ยม'}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
-        <div style={{ marginTop: 22, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, textAlign: 'center', fontSize: '10.5pt' }}>
-          <div>
-            <div>ลงชื่อ .......................................................... ครูประจำชั้น</div>
-            <div>({currentClass.homeroomTeacher})</div>
-          </div>
-          <div>
-            <div>ลงชื่อ .......................................................... ผู้อำนวยการโรงเรียน</div>
-            <div style={{ fontWeight: 800 }}>({DIRECTOR_NAME})</div>
-            <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
-          </div>
-        </div>
-      </div>
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', name: currentClass.homeroomTeacher, position: `ครูประจำชั้น ${currentClass.label}` },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
 
       <style>{`
         .only-print-visit { display: none; }
-        .visit-print-table { width: 100%; border-collapse: collapse; font-size: 9.5pt; }
-        .visit-print-table th, .visit-print-table td { border: 1px solid #000; padding: 4px 6px; }
-        .visit-print-table th { background: #F1F5F9; font-weight: 800; text-align: center; }
         @media print {
-          @page { size: A4 portrait; margin: 10mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           .no-print { display: none !important; }
-          .only-print-visit { display: block !important; font-family: 'Sarabun', sans-serif; color: #000; }
+          .only-print-visit { display: block !important; }
         }
       `}</style>
     </SmartSchoolLayout>

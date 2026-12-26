@@ -75,6 +75,23 @@ service cloud.firestore {
         );
     }
 
+    // เจ้าหน้าที่พัสดุ / หัวหน้าเจ้าหน้าที่ / ผอ. ที่กำหนดใน config/procurement_settings.officerEmails
+    // หรือ flag suppliesOfficer บน staff_users
+    function isSuppliesManager() {
+      return isStaffAdmin()
+        || (
+          isListedStaff()
+          && (
+            get(/databases/$(database)/documents/staff_users/$(authEmail())).data.suppliesOfficer == true
+            || (
+              exists(/databases/$(database)/documents/config/procurement_settings)
+              && get(/databases/$(database)/documents/config/procurement_settings).data.officerEmails is list
+              && authEmail() in get(/databases/$(database)/documents/config/procurement_settings).data.officerEmails
+            )
+          )
+        );
+    }
+
     // SGS grading switch: teachers may write academic scores only while entry is open.
     function isGradingEntryOpen() {
       return !exists(/databases/$(database)/documents/config/grading_status_2569)
@@ -181,6 +198,15 @@ service cloud.firestore {
         || (
           isWebsiteEditor()
           && documentId in ['school_info', 'home_assets', 'students_count']
+        )
+        || (
+          documentId == 'procurement_settings'
+          && isSuppliesManager()
+          && (
+            !exists(/databases/$(database)/documents/config/procurement_settings)
+            ? !('officerEmails' in request.resource.data)
+            : !request.resource.data.diff(resource.data).affectedKeys().hasAny(['officerEmails'])
+          )
         )
         || (
           isStaff()
@@ -333,6 +359,123 @@ service cloud.firestore {
 
     match /pdpa_retention_reviews/{documentId} {
       allow read, write: if isStaffAdmin();
+    }
+
+    // ระบบงานพัสดุและจัดซื้อจัดจ้างครบวงจร (ครูอ่านและสร้างคำขอ/ฉบับร่างได้ เจ้าหน้าที่พัสดุและแอดมินจัดการทั้งหมด)
+    // หมายเหตุ: คง allow read: if isStaff() เพื่อให้ onSnapshot(collection(...)) ฝั่งครูไม่พังด้วย permission-denied
+    // การซ่อนข้อมูลอ่อนไหวของผู้ขาย (เช่น idCardImage) สำหรับผู้ที่ไม่ใช่เจ้าของ/เจ้าหน้าที่ทำที่ UI
+    match /procurement_records/{documentId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && (
+          isSuppliesManager()
+          || (
+            hasVerifiedAuthEmail()
+            && request.resource.data.createdByEmail == authEmail()
+            && (!('approvalStatus' in request.resource.data) || request.resource.data.approvalStatus in ['draft', 'pending'])
+            && (!('approvedBy' in request.resource.data) || request.resource.data.approvedBy == '')
+            && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == '')
+            && (!('approvalNote' in request.resource.data) || request.resource.data.approvalNote == '')
+            && (!('syncedToInventory' in request.resource.data) || request.resource.data.syncedToInventory == false)
+          )
+        );
+      allow update: if isSuppliesManager()
+        || (
+          isStaff()
+          && hasVerifiedAuthEmail()
+          && resource.data.createdByEmail == authEmail()
+          && request.resource.data.createdByEmail == authEmail()
+          && (!('approvalStatus' in resource.data) || resource.data.approvalStatus in ['draft', 'rejected'])
+          && (!('approvalStatus' in request.resource.data) || request.resource.data.approvalStatus in ['draft', 'pending'])
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'approvedBy',
+            'approvedAt',
+            'approvalNote',
+            'syncedToInventory'
+          ])
+        );
+      allow delete: if isSuppliesManager()
+        || (
+          isStaff()
+          && hasVerifiedAuthEmail()
+          && resource.data.createdByEmail == authEmail()
+          && (!('approvalStatus' in resource.data) || resource.data.approvalStatus in ['draft', 'rejected'])
+        );
+    }
+
+    match /procurement_projects/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /procurement_vendors/{documentId} {
+      allow read: if isStaff();
+      allow create, update, delete: if isSuppliesManager();
+    }
+
+    match /inventory_assets/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_materials/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_stock_logs/{documentId} {
+      allow read: if isStaff();
+      allow create: if isSuppliesManager();
+      allow update, delete: if isStaffAdmin();
+    }
+
+    match /inventory_requisitions/{documentId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && (
+          isSuppliesManager()
+          || (
+            hasVerifiedAuthEmail()
+            && request.resource.data.requesterEmail == authEmail()
+            && request.resource.data.status == 'pending'
+            && (!('approvedBy' in request.resource.data) || request.resource.data.approvedBy == '')
+            && (!('deliveredBy' in request.resource.data) || request.resource.data.deliveredBy == '')
+            && (!('deliveryDocNo' in request.resource.data) || request.resource.data.deliveryDocNo == '')
+          )
+        );
+      allow update: if isSuppliesManager();
+      allow delete: if isSuppliesManager()
+        || (
+          isStaff()
+          && hasVerifiedAuthEmail()
+          && resource.data.requesterEmail == authEmail()
+          && resource.data.status == 'pending'
+        );
+    }
+
+    match /inventory_audits/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_monthly_counts/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_borrows/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_repairs/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
+    }
+
+    match /inventory_fy_closures/{documentId} {
+      allow read: if isStaff();
+      allow write: if isSuppliesManager();
     }
 
     // Default deny: any collection not explicitly matched above is blocked.

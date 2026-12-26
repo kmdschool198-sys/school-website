@@ -49,6 +49,7 @@ const JanitorTaskPage = lazy(() => import('./pages/JanitorTaskPage'));
 const JanitorDutyPage = lazy(() => import('./pages/JanitorDutyPage'));
 const ExecutiveDashboard = lazy(() => import('./pages/ExecutiveDashboard'));
 const HomeVisitPage = lazy(() => import('./pages/HomeVisitPage'));
+const ProcurementPage = lazy(() => import('./pages/ProcurementPage'));
 
 function App() {
   return (
@@ -115,6 +116,8 @@ function App() {
           <Route path="/executive" element={<ExecutiveDashboard />} />
           <Route path="/home-visit" element={<HomeVisitPage />} />
           <Route path="/supervision" element={<SupervisionPage />} />
+          <Route path="/procurement" element={<ProcurementPage />} />
+          <Route path="/supplies" element={<ProcurementPage />} />
           <Route path="/page/:slug" element={<ContentPage />} />
           <Route path="/personnel/:slug" element={<ContentPage />} />
           <Route path="*" element={<NotFound />} />

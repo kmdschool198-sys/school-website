@@ -17,7 +17,7 @@ import {
   type DutyShift, type DutySlot, type JanitorRoster,
 } from '../data/janitor';
 import type { JanitorDailyRecord } from './JanitorTaskPage';
-import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { thaiWeekLabel, todayIso, weekDates } from '../utils/dates';
 
@@ -143,7 +143,13 @@ function JanitorDuty({ userName }: { userName: string }) {
           </span>
         )}
         {tab !== 'roster' && (
-          <button onClick={() => window.print()} style={primaryBtn}><Printer size={16} /> พิมพ์</button>
+          <>
+            <WordExportButton
+              fileName={tab === 'week' ? `ตารางเวรนักการภารโรง_${weekOf}` : `รายงานการปฏิบัติงานนักการภารโรง_${reportStaff || 'รายสัปดาห์'}_${weekOf}`}
+              selector=".official-doc"
+            />
+            <button onClick={() => window.print()} style={primaryBtn}><Printer size={16} /> พิมพ์</button>
+          </>
         )}
         <Link to="/janitor-tasks" style={{ ...tabBtn(false), textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Wrench size={15} /> บันทึกงานเช้า-บ่าย
@@ -238,7 +244,7 @@ function JanitorDuty({ userName }: { userName: string }) {
         </>
       )}
 
-      <style>{`@media print { @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; } .print-area { padding: 0 !important; } }`}</style>
+      <style>{`@media print { @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; } .print-area { padding: 0 !important; } }`}</style>
     </SmartSchoolLayout>
   );
 }
@@ -352,7 +358,7 @@ function SlotRow({ title, slots, staffList, onAdd, onRemove }: {
   );
 }
 
-const paper: React.CSSProperties = { background: 'white', maxWidth: '210mm', margin: '0 auto', padding: '15mm 15mm 15mm 20mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
+const paper: React.CSSProperties = { background: 'white', maxWidth: '210mm', margin: '0 auto', padding: '20mm 20mm 20mm 30mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' };
 const card: React.CSSProperties = { background: 'white', borderRadius: 12, padding: '1rem', boxShadow: '0 1px 4px rgba(0,0,0,0.06)' };
 const h3: React.CSSProperties = { margin: '0 0 8px', display: 'flex', alignItems: 'center', gap: 6, fontSize: '1.05rem' };
 const notice: React.CSSProperties = { background: '#FEF3C7', color: '#92400E', padding: '10px 14px', borderRadius: 10, fontWeight: 700 };

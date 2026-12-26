@@ -12,6 +12,8 @@ import { calculateStudentGPA, calculateClassRanks } from '../data/academicData';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
 import { useSignedIn } from '../utils/useSignedIn';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
+import { SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER } from '../components/print/officialStyles';
 
 const BRAND = '#FF6A01';
 
@@ -424,18 +426,25 @@ function ReportCard({ announcement, row, onBack }: {
   return (
     <div style={{ padding: '1.5rem' }}>
       {/* Toolbar (no-print) */}
-      <div className="no-print" style={{ display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center' }}>
+      <div className="no-print" style={{ display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center', flexWrap: 'wrap' }}>
         <button onClick={onBack} style={{
           background: 'white', color: '#475569', border: '1px solid #E2E8F0',
           borderRadius: 8, padding: '8px 14px', fontWeight: 700, cursor: 'pointer',
         }}>← ย้อนกลับ</button>
-        <button onClick={print} style={{
-          marginLeft: 'auto', background: BRAND, color: 'white', border: 'none',
-          borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer',
-          display: 'inline-flex', alignItems: 'center', gap: 6,
-        }}>
-          <Printer size={14} /> พิมพ์ใบรายงานผล
-        </button>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <WordExportButton
+            fileName={`ใบรายงานผลการเรียน_${row.code}_${row.name}`}
+            selector=".report-print"
+            label="ดาวน์โหลด Word (.docx)"
+          />
+          <button onClick={print} style={{
+            background: BRAND, color: 'white', border: 'none',
+            borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer',
+            display: 'inline-flex', alignItems: 'center', gap: 6,
+          }}>
+            <Printer size={14} /> พิมพ์ใบรายงานผล
+          </button>
+        </div>
       </div>
 
       {/* Print area */}
@@ -532,22 +541,11 @@ function ReportCard({ announcement, row, onBack }: {
           </div>
         )}
 
-        {/* Signature block */}
-        <div style={{
-          marginTop: 30, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 40,
-          textAlign: 'center', fontSize: '0.85rem',
-        }}>
-          <div>
-            <div style={{ borderTop: '1px dashed #94A3B8', marginTop: 50, paddingTop: 6, color: '#475569' }}>
-              ลงชื่อ ........................ ครูประจำชั้น
-            </div>
-          </div>
-          <div>
-            <div style={{ borderTop: '1px dashed #94A3B8', marginTop: 50, paddingTop: 6, color: '#475569' }}>
-              ลงชื่อ ........................ ผู้อำนวยการสถานศึกษา
-            </div>
-          </div>
-        </div>
+        {/* Signature block (มาตรฐานราชการ: ลงชื่อ / ตำแหน่ง / วันที่ ตรงแนวเดียวกัน) */}
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', position: `ครูประจำชั้น ${announcement.className}` },
+          DIRECTOR_SIGNER,
+        ]} />
 
         <div style={{
           marginTop: 20, padding: '8px 12px', background: '#F1F5F9', borderRadius: 8,

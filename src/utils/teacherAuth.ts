@@ -23,6 +23,7 @@ export interface AuthState {
   role: Role;
   name: string;
   email: string;
+  suppliesOfficer?: boolean;
 }
 
 export type StaffProfile = {
@@ -30,6 +31,7 @@ export type StaffProfile = {
   role: Role;
   name: string;
   active?: boolean;
+  suppliesOfficer?: boolean;
 };
 
 export const STAFF_USERS_COLLECTION = 'staff_users';
@@ -60,6 +62,7 @@ const DEFAULT_AUTH_STATE: AuthState = {
   role: 'teacher',
   name: 'ครู',
   email: '',
+  suppliesOfficer: false,
 };
 
 const LEGACY_SYNTHETIC_DOMAIN = '@web-site-kmd.firebaseapp.com';
@@ -141,7 +144,7 @@ async function listedStaffProfile(user: User): Promise<StaffProfile | null> {
     }
     if (!snap.exists()) return null;
 
-    const data = snap.data() as Partial<StaffProfile> & { displayName?: string };
+    const data = snap.data() as Partial<StaffProfile> & { displayName?: string; suppliesOfficer?: boolean };
     if (data.active === false) return null;
 
     return {
@@ -149,6 +152,7 @@ async function listedStaffProfile(user: User): Promise<StaffProfile | null> {
       role: roleFromClaim(data.role) || 'teacher',
       name: data.name || data.displayName || user.displayName || email,
       active: data.active,
+      suppliesOfficer: Boolean(data.suppliesOfficer),
     };
   } catch (error) {
     console.error('Unable to read staff allowlist profile', error);
@@ -174,6 +178,7 @@ export async function getAuthorizedStaffProfile(user: User): Promise<StaffProfil
     role,
     name: listed?.name || user.displayName || fallback?.name || user.email || 'ครู',
     active: listed?.active,
+    suppliesOfficer: Boolean(listed?.suppliesOfficer),
   };
 }
 
@@ -189,6 +194,7 @@ async function stateFromUser(user: User | null): Promise<AuthState> {
     role: profile.role,
     name: profile.name,
     email: profile.email,
+    suppliesOfficer: Boolean(profile.suppliesOfficer),
   };
 }
 
@@ -251,6 +257,7 @@ function readDevSession(): AuthState | null {
         role: parsed.role || 'teacher',
         name: parsed.name || 'ครู',
         email: parsed.email || '',
+        suppliesOfficer: Boolean(parsed.suppliesOfficer),
       };
     }
   } catch { /* ignore */ }

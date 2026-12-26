@@ -9,7 +9,9 @@ import { sameStudent } from '../utils/studentKey';
 import { ChevronLeft, Printer } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
-import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME, DIRECTOR_POSITION } from '../config/siteLinks';
+import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft } from '../components/print/officialStyles';
 
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
 
@@ -87,51 +89,39 @@ function App() {
             <option value={2}>ภาคเรียนที่ 2</option>
           </select>
           <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} style={{ ...inp, width: 86 }} />
+          <WordExportButton
+            fileName={`แบบบันทึกน้ำหนักส่วนสูง_${current?.label || ''}_เทอม${term}_${year}`}
+            landscape
+            style={{ background: 'white', color: '#1D4ED8', padding: '8px 14px', fontSize: '0.88rem' }}
+          />
           <button onClick={() => window.print()} style={btnPrint}><Printer size={16} /> สั่งพิมพ์ A4</button>
         </div>
       </header>
 
-      <div className="official-doc official-landscape print-area" style={{
-        background: 'white', maxWidth: '297mm', margin: '14px auto',
-        padding: '10mm 12mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)',
-        color: '#000',
-      }}>
-        {/* Official Header */}
-        <div style={{ textAlign: 'center', marginBottom: 10 }}>
-          <img
-            src={`${import.meta.env.BASE_URL}images/school-logo.png`}
-            alt="ตราโรงเรียน"
-            style={{ width: 46, height: 46, objectFit: 'contain', marginBottom: 2 }}
-          />
-          <div style={{ fontWeight: 900, fontSize: '13.5pt', lineHeight: 1.25 }}>
-            แบบบันทึกน้ำหนัก - ส่วนสูง และเฝ้าระวังภาวะโภชนาการนักเรียน
-          </div>
-          <div style={{ fontWeight: 800, fontSize: '11pt', lineHeight: 1.3 }}>
-            {SCHOOL_NAME} &nbsp; {SCHOOL_AFFILIATION}
-          </div>
-          <div style={{ fontSize: '10.5pt', marginTop: 2 }}>
-            ระดับชั้น <b>{current?.fullClassName || current?.label || '-'}</b> &nbsp;·&nbsp;
-            ภาคเรียนที่ <b>{term}</b> ปีการศึกษา <b>{year}</b> &nbsp;·&nbsp;
-            จำนวนนักเรียน <b>{students.length}</b> คน (ชาย {current?.maleCount || 0} / หญิง {current?.femaleCount || 0})
-          </div>
-        </div>
+      <OfficialDocument landscape style={{ margin: '14px auto', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }}>
+        <OfficialHeader
+          title="แบบบันทึกน้ำหนัก - ส่วนสูง และเฝ้าระวังภาวะโภชนาการนักเรียน"
+          lines={[
+            <>ระดับชั้น {current?.fullClassName || current?.label || '-'} &nbsp; ภาคเรียนที่ {term} ปีการศึกษา {year} &nbsp; จำนวนนักเรียน {students.length} คน (ชาย {current?.maleCount || 0} คน หญิง {current?.femaleCount || 0} คน)</>,
+          ]}
+        />
 
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9.5pt' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13pt' }}>
           <thead>
-            <tr style={{ background: '#F1F5F9' }}>
-              <th rowSpan={2} style={{ ...th, width: '3.5%' }}>เลขที่</th>
-              <th rowSpan={2} style={{ ...th, width: '7.5%' }}>รหัสประจำตัว</th>
-              <th rowSpan={2} style={{ ...th, width: '21%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
+            <tr>
+              <th rowSpan={2} style={{ ...officialTh, width: '3.5%' }}>เลขที่</th>
+              <th rowSpan={2} style={{ ...officialTh, width: '7.5%' }}>รหัสประจำตัว</th>
+              <th rowSpan={2} style={{ ...officialTh, width: '21%', textAlign: 'left', paddingLeft: 6 }}>ชื่อ - นามสกุล</th>
               {termMonths.map(m => (
-                <th key={m} colSpan={2} style={th}>{THAI_MONTHS[m - 1]}</th>
+                <th key={m} colSpan={2} style={officialTh}>{THAI_MONTHS[m - 1]}</th>
               ))}
-              <th rowSpan={2} style={{ ...th, width: '6%' }}>BMI</th>
-              <th rowSpan={2} style={{ ...th, width: '9%' }}>แปลผลภาวะ<br />โภชนาการ</th>
+              <th rowSpan={2} style={{ ...officialTh, width: '6%' }}>BMI</th>
+              <th rowSpan={2} style={{ ...officialTh, width: '9%' }}>แปลผลภาวะ<br />โภชนาการ</th>
             </tr>
-            <tr style={{ background: '#F8FAFC' }}>
+            <tr>
               {termMonths.map(m => [
-                <th key={`w${m}`} style={{ ...th, fontSize: '8pt' }}>นน.<br />(กก.)</th>,
-                <th key={`h${m}`} style={{ ...th, fontSize: '8pt' }}>สส.<br />(ซม.)</th>,
+                <th key={`w${m}`} style={{ ...officialTh, fontSize: '11.5pt' }}>นน.<br />(กก.)</th>,
+                <th key={`h${m}`} style={{ ...officialTh, fontSize: '11.5pt' }}>สส.<br />(ซม.)</th>,
               ])}
             </tr>
           </thead>
@@ -150,24 +140,24 @@ function App() {
 
               return (
                 <tr key={s.id}>
-                  <td style={td}>{i + 1}</td>
-                  <td style={td}>{s.code || '-'}</td>
-                  <td style={{ ...td, textAlign: 'left', paddingLeft: 6 }}>{s.name}</td>
+                  <td style={officialTd}>{i + 1}</td>
+                  <td style={officialTd}>{s.code || '-'}</td>
+                  <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{s.name}</td>
                   {termMonths.map(m => {
                     const mes = getMeasurement(s, current?.label || '', m);
                     return [
-                      <td key={`w${m}`} style={td}>{mes.weight || ''}</td>,
-                      <td key={`h${m}`} style={td}>{mes.height || ''}</td>,
+                      <td key={`w${m}`} style={officialTd}>{mes.weight || ''}</td>,
+                      <td key={`h${m}`} style={officialTd}>{mes.height || ''}</td>,
                     ];
                   })}
-                  <td style={{ ...td, fontWeight: 700 }}>{latestBmi || '-'}</td>
-                  <td style={td}>{bmiInterpretation(latestBmi)}</td>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>{latestBmi || '-'}</td>
+                  <td style={officialTd}>{bmiInterpretation(latestBmi)}</td>
                 </tr>
               );
             })}
             {students.length === 0 && (
               <tr>
-                <td colSpan={termMonths.length * 2 + 5} style={{ ...td, padding: 24, color: '#94A3B8' }}>
+                <td colSpan={termMonths.length * 2 + 5} style={{ ...officialTd, padding: 24 }}>
                   ยังไม่มีรายชื่อนักเรียน
                 </td>
               </tr>
@@ -175,38 +165,17 @@ function App() {
           </tbody>
         </table>
 
-        <div
-          style={{
-            marginTop: 22,
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
-            gap: 30,
-            textAlign: 'center',
-            fontSize: '11.5pt',
-            pageBreakInside: 'avoid',
-            breakInside: 'avoid',
-          }}
-        >
-          <div>
-            <div>ลงชื่อ ........................................ ครูประจำชั้น/ผู้บันทึก</div>
-            <div style={{ marginTop: 4 }}>({current?.homeroomTeacher || '........................................'})</div>
-            <div style={{ marginTop: 2 }}>ครูประจำชั้น{current?.label ? ` ${current.label}` : ''}</div>
-            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน .................... พ.ศ. .........</div>
-          </div>
-          <div>
-            <div>ลงชื่อ ........................................ ผู้รับรองข้อมูล</div>
-            <div style={{ marginTop: 4 }}>({DIRECTOR_NAME})</div>
-            <div style={{ marginTop: 2 }}>{DIRECTOR_POSITION}</div>
-            <div style={{ marginTop: 4 }}>วันที่ ....... เดือน .................... พ.ศ. .........</div>
-          </div>
-        </div>
-      </div>
+        <SignatureBlock signers={[
+          { role: 'ครูประจำชั้น', name: current?.homeroomTeacher, position: `ครูประจำชั้น${current?.label ? ` ${current.label}` : ''}` },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
 
       <style>{`@media print {
-        @page { size: A4 landscape; margin: 8mm; }
+        @page { size: A4 landscape; margin: 10mm 12mm 10mm 15mm; }
         body { background: white !important; }
         .no-print { display: none !important; }
-        .print-area { box-shadow: none !important; margin: 0 !important; padding: 2mm !important; max-width: 100% !important; }
+        .print-area { box-shadow: none !important; margin: 0 !important; padding: 0 !important; max-width: 100% !important; }
       }`}</style>
     </div>
   );
@@ -215,5 +184,3 @@ function App() {
 const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none', fontSize: '0.85rem', opacity: 0.9 };
 const inp: React.CSSProperties = { padding: '6px 10px', borderRadius: 8, border: 'none', fontSize: '0.85rem', fontWeight: 700 };
 const btnPrint: React.CSSProperties = { background: 'white', color: '#7C2D12', border: 'none', borderRadius: 8, padding: '8px 16px', fontWeight: 800, fontSize: '0.9rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
-const th: React.CSSProperties = { border: '1px solid #000', padding: '4px 2px', fontSize: '9pt', textAlign: 'center', fontWeight: 800 };
-const td: React.CSSProperties = { border: '1px solid #000', padding: '3px 2px', textAlign: 'center', fontSize: '9.5pt' };

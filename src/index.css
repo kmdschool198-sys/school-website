@@ -133,8 +133,13 @@ body::before {
 
 /* ═══════════════════════════════════════════════════════
    Official printed documents (.official-doc / .print-area)
-   Black text on white, TH Sarabun New, black-ruled tables. Grey is the only
-   shade allowed and only on cells marked .shade (holidays, totals).
+   Thai official school document standard (สกิลเอกสารราชการโรงเรียน):
+   - A4 Portrait default: margins top 2cm, right 2cm, bottom 2cm, left 3cm
+   - A4 Landscape only for wide tables (.official-landscape -> page: official-landscape)
+   - TH Sarabun New (fallback TH SarabunPSK / Sarabun), 16pt body
+   - Pure black & white, black-ruled tables, grey .shade only for holidays/totals
+   - Repeat table headers across pages (thead display: table-header-group)
+   - Signature block: ลงชื่อ / ตำแหน่ง / วันที่ aligned flush-left on the same vertical line
    Components: src/components/print/Official.tsx
    ═══════════════════════════════════════════════════════ */
 .official-doc,
@@ -147,26 +152,146 @@ body::before {
   color: #000;
   background: #fff;
   font-size: 16pt;
-  line-height: 1.25;
+  line-height: 1.3;
+  box-sizing: border-box;
+}
+.official-doc.official-portrait {
+  max-width: 210mm;
+  padding: 20mm 20mm 20mm 30mm;
+}
+.official-doc.official-landscape {
+  max-width: 297mm;
+  padding: 10mm 12mm 10mm 15mm;
 }
 .official-doc table { border-collapse: collapse; width: 100%; }
 .official-doc th, .official-doc td { border: 1px solid #000; }
-.official-header { text-align: center; margin-bottom: 8pt; }
-.official-logo { width: 2.2cm; height: 2.2cm; object-fit: contain; display: block; margin: 0 auto 2pt; }
-.official-title { font-size: 20pt; font-weight: 700; }
-.official-subtitle { font-size: 16pt; font-weight: 700; }
-.official-line { font-size: 16pt; }
-.official-signatures { display: grid; gap: 18pt; margin-top: 24pt; text-align: center; page-break-inside: avoid; break-inside: avoid; }
-.official-signer > div { margin-top: 3pt; }
-.official-signer > div:first-child { margin-top: 16pt; }
+.official-doc th { background: #EFEFEF; font-weight: 700; }
+.official-doc .shade { background: #D9D9D9; }
+.official-header { text-align: center; margin-bottom: 10pt; }
+.official-logo { width: 2.0cm; height: 2.0cm; object-fit: contain; display: block; margin: 0 auto 4pt; }
+.official-title { font-size: 18pt; font-weight: 700; line-height: 1.25; }
+.official-subtitle { font-size: 16pt; font-weight: 700; line-height: 1.3; }
+.official-line { font-size: 16pt; line-height: 1.3; }
+.official-section-title { font-size: 16pt; font-weight: 700; margin: 12pt 0 4pt; page-break-after: avoid; break-after: avoid; }
+.official-signatures {
+  display: grid;
+  gap: 18pt 24pt;
+  margin-top: 24pt;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+.official-signatures-3 {
+  gap: 16pt 18pt;
+}
+.official-portrait .official-signatures-3 {
+  gap: 12pt 8pt;
+  margin-top: 18pt;
+}
+.official-signer {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+.official-signer-inner {
+  display: inline-block;
+  text-align: left;
+  font-size: 15.5pt;
+  line-height: 1.45;
+  max-width: 100%;
+}
+.official-portrait .official-signatures-3 .official-signer-inner {
+  font-size: 13.5pt;
+  line-height: 1.4;
+}
+.official-signer-approval {
+  margin-bottom: 6pt;
+  min-height: 1.45em;
+  white-space: nowrap;
+}
+.official-signer-head {
+  display: inline-grid;
+  grid-template-columns: auto max-content;
+  align-items: baseline;
+  vertical-align: top;
+  margin-top: 12pt;
+}
+.official-signer-prefix {
+  white-space: nowrap;
+}
+.official-signer-dots {
+  white-space: nowrap;
+}
+.official-signer-line {
+  margin-top: 12pt;
+  white-space: nowrap;
+}
+.official-signer-name {
+  text-align: center;
+  padding-left: 0;
+  margin-top: 2pt;
+  white-space: nowrap;
+}
+.official-signer-pos {
+  text-align: left;
+  margin-top: 2pt;
+}
+.official-signer-date {
+  text-align: left;
+  margin-top: 2pt;
+  white-space: nowrap;
+}
+.official-sheet {
+  background: #fff;
+  padding: 20mm 20mm 20mm 30mm;
+  margin-bottom: 16px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  page-break-after: always;
+  break-after: page;
+}
+.official-sheet:last-child {
+  page-break-after: auto;
+  break-after: auto;
+}
+.official-avoid-break {
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
 
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 20mm 20mm 20mm 30mm;
+  }
+  @page official-portrait {
+    size: A4 portrait;
+    margin: 20mm 20mm 20mm 30mm;
+  }
+  @page official-landscape {
+    size: A4 landscape;
+    margin: 10mm 12mm 10mm 15mm;
+  }
+  .official-doc.official-portrait {
+    page: official-portrait;
+  }
+  .official-doc.official-landscape {
+    page: official-landscape;
+  }
   .official-doc, .print-area {
     box-shadow: none !important;
     margin: 0 !important;
+    padding: 0 !important;
     max-width: 100% !important;
+    min-height: 0 !important;
     border-radius: 0 !important;
     overflow: visible !important;
+  }
+  .official-sheet {
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    min-height: 0 !important;
   }
   /* Colour-coded screen styling becomes plain black and white on paper */
   .official-doc, .official-doc *, .print-area, .print-area * {
@@ -179,11 +304,16 @@ body::before {
     text-shadow: none !important;
     border-color: #000 !important;
   }
-  .official-doc .shade, .print-area .shade { background: #D9D9D9 !important; }
-  .official-doc th, .print-area th { font-weight: 700 !important; }
+  .official-doc th, .print-area th {
+    font-weight: 700 !important;
+    background: #EFEFEF !important;
+  }
+  .official-doc .shade, .print-area .shade {
+    background: #D9D9D9 !important;
+  }
   .official-doc img, .print-area img { filter: grayscale(1); }
-  .official-doc thead, .print-area thead { display: table-header-group; }
-  .official-doc tr, .print-area tr { page-break-inside: avoid; break-inside: avoid; }
+  .official-doc thead, .print-area thead { display: table-header-group !important; }
+  .official-doc tr, .print-area tr { page-break-inside: avoid !important; break-inside: avoid !important; }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   /* Page wrappers carry screen background colours; paper stays white */
   #root > div, #root > div > div { background: #fff !important; min-height: 0 !important; }

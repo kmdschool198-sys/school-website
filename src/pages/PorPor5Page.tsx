@@ -44,6 +44,7 @@ import { toast } from '../components/GlobalToast';
 import { normalizeResultCode, resultLookupDocId } from '../data/results';
 import type { BehaviorLogEntry } from './BehaviorPage';
 import SgsPorPor5PrintBook from '../components/SgsPorPor5PrintBook';
+import { WordExportButton } from '../components/print/Official';
 import { DIRECTOR_NAME } from '../config/siteLinks';
 
 const DEPUTY_DIRECTOR_NAME = 'นางสาวเจนจีรา บุญเกตุ';
@@ -771,6 +772,12 @@ function PorPor5Content() {
           </div>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <WordExportButton
+              fileName={`ปพ5_${currentSubject.code}_${currentClass.shortName}`}
+              selector=".sgs-book"
+              label="ดาวน์โหลด Word (.docx)"
+              style={{ borderRadius: 10, padding: '10px 18px', fontSize: '0.88rem', background: '#0369A1' }}
+            />
             <button
               type="button"
               onClick={() => window.print()}

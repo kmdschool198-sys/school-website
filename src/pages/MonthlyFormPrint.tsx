@@ -11,7 +11,7 @@ import { useTeacherAuth } from '../utils/teacherAuth';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
 import { SCHOOL_NAME } from '../config/siteLinks';
-import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { resolveSchoolDay } from '../data/schoolCalendar';
 
@@ -243,6 +243,11 @@ function App() {
           <button onClick={exportCsv} style={btnCsv}>
             <Download size={16} /> โหลด CSV
           </button>
+          <WordExportButton
+            fileName={`${info.title}_${current?.label || ''}_${month}`}
+            landscape
+            style={{ background: 'white', color: '#1D4ED8', padding: '8px 14px', fontSize: '0.88rem' }}
+          />
           <button onClick={() => window.print()} style={btnPrint}>
             <Printer size={16} /> พิมพ์
           </button>
@@ -250,7 +255,7 @@ function App() {
       </header>
 
       {/* Print area */}
-      <OfficialDocument landscape style={{ maxWidth: '297mm', margin: '14px auto', padding: '10mm 12mm', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }}>
+      <OfficialDocument landscape style={{ margin: '14px auto', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }}>
         <OfficialHeader
           title={info.title}
           lines={[
@@ -258,7 +263,7 @@ function App() {
           ]}
         />
 
-        <table style={{ tableLayout: 'fixed', fontSize: '12pt' }}>
+        <table style={{ tableLayout: 'fixed', fontSize: '13pt' }}>
           <thead>
             <tr>
               <th style={{ ...officialTh, width: '4%' }}>ที่</th>
@@ -359,7 +364,7 @@ function App() {
 
       <style>{`
         @media print {
-          @page { size: A4 landscape; margin: 10mm; }
+          @page { size: A4 landscape; margin: 10mm 12mm 10mm 15mm; }
           body { background: white !important; }
           .no-print { display: none !important; }
           .print-area { padding: 0 !important; }

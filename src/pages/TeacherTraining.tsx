@@ -8,6 +8,8 @@ import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacher
 import { namesInclude } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { SCHOOL_NAME } from '../config/siteLinks';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
+import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 
 const BRAND = '#FF6A01';
 
@@ -135,7 +137,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF7ED' }}>
-      <header style={{ background: 'linear-gradient(135deg,#FF6A01,#FB923C)', color: 'white', padding: '1.2rem 1.25rem' }}>
+      <header className="no-print" style={{ background: 'linear-gradient(135deg,#FF6A01,#FB923C)', color: 'white', padding: '1.2rem 1.25rem' }}>
         <div style={{ maxWidth: 1200, margin: '0 auto', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <Link to="/" style={lnk}><ChevronLeft size={16} />หน้าหลัก</Link>
           <div style={{ flex: 1, minWidth: 200 }}>
@@ -146,7 +148,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         </div>
       </header>
 
-      <main style={{ maxWidth: 1200, margin: '0 auto', padding: '1.25rem' }}>
+      <main className="no-print" style={{ maxWidth: 1200, margin: '0 auto', padding: '1.25rem' }}>
         {/* Filters + actions */}
         <div style={{ background: 'white', borderRadius: 12, padding: '1rem', marginBottom: 14,
           display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(200px,1fr))', gap: 10 }}>
@@ -184,7 +186,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
               <h6 style={{ margin: 0, fontWeight: 900, color: '#0F172A' }}>
                 🏆 สรุปชั่วโมงการพัฒนาตนเองตามเกณฑ์ วPA (เป้าหมาย ≥ 20 ชั่วโมง/ปีการศึกษา)
               </h6>
-              <button onClick={() => window.print()} style={btnSecondary}>🖨️ พิมพ์สรุปเสนอ ผอ. (A4)</button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <WordExportButton
+                  fileName={`สรุปการอบรมครู_${filter || 'ทั้งหมด'}_${yearFilter || 'ทุกปี'}`}
+                  selector=".training-print-doc"
+                />
+                <button onClick={() => window.print()} style={btnSecondary}>🖨️ พิมพ์สรุปเสนอ ผอ. (A4)</button>
+              </div>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 }}>
               {teacherSummary.map(t => {
@@ -256,6 +264,88 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         </datalist>
         {editing && <Editor item={editing} onSave={save} onCancel={() => setEditing(null)} />}
       </main>
+
+      {/* Official A4 Print & Word Export Sheet (TH Sarabun New 16pt, left 3cm right 2cm) */}
+      <OfficialDocument className="training-print-doc" style={{ display: 'none' }}>
+        <OfficialHeader
+          title="แบบรายงานสรุปการอบรมและพัฒนาตนเองของข้าราชการครูและบุคลากรทางการศึกษา (วPA)"
+          lines={[
+            `${filter ? `ครูผู้เข้าอบรม ${filter}` : 'บุคลากรทุกคน'}${yearFilter ? `   ปีการศึกษา ${yearFilter}` : ''}   รวม ${filtered.length} รายการ (${totalHours} ชั่วโมง)`,
+          ]}
+        />
+
+        {teacherSummary.length > 0 && (
+          <>
+            <div className="official-section-title">1. สรุปชั่วโมงการพัฒนาตนเองรายบุคคล (เกณฑ์ วPA ไม่น้อยกว่า 20 ชั่วโมง/ปี)</div>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14pt', marginBottom: 12 }}>
+              <thead>
+                <tr>
+                  <th style={{ ...officialTh, width: '7%' }}>ที่</th>
+                  <th style={{ ...officialTh, width: '38%' }}>ชื่อ - นามสกุล</th>
+                  <th style={{ ...officialTh, width: '15%' }}>จำนวนครั้ง</th>
+                  <th style={{ ...officialTh, width: '18%' }}>ชั่วโมงสะสม</th>
+                  <th style={{ ...officialTh, width: '22%' }}>ผลการประเมินเกณฑ์ วPA</th>
+                </tr>
+              </thead>
+              <tbody>
+                {teacherSummary.map((t, i) => (
+                  <tr key={t.name}>
+                    <td style={officialTd}>{i + 1}</td>
+                    <td style={officialTdLeft}>{t.name}</td>
+                    <td style={officialTd}>{t.count}</td>
+                    <td style={{ ...officialTd, fontWeight: 700 }}>{t.totalHours} ชม.</td>
+                    <td className={t.totalHours >= 20 ? 'shade' : undefined} style={{ ...officialTd, background: t.totalHours >= 20 ? SHADE : undefined }}>
+                      {t.totalHours >= 20 ? 'ผ่านเกณฑ์ (≥ 20 ชม.)' : `ขาดอีก ${20 - t.totalHours} ชม.`}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+
+        <div className="official-section-title">2. รายละเอียดการเข้ารับการอบรม / พัฒนาตนเอง</div>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt' }}>
+          <thead>
+            <tr>
+              <th style={{ ...officialTh, width: '6%' }}>ที่</th>
+              <th style={{ ...officialTh, width: '18%' }}>วัน/เดือน/ปี</th>
+              <th style={{ ...officialTh, width: '20%' }}>ชื่อครู</th>
+              <th style={{ ...officialTh, width: '28%' }}>หลักสูตร / หัวข้ออบรม</th>
+              <th style={{ ...officialTh, width: '18%' }}>หน่วยงานที่จัด</th>
+              <th style={{ ...officialTh, width: '10%' }}>ชั่วโมง</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.length === 0 ? (
+              <tr><td colSpan={6} style={{ ...officialTd, padding: 14 }}>ยังไม่มีข้อมูลการอบรม</td></tr>
+            ) : filtered.map((t, i) => (
+              <tr key={t.id}>
+                <td style={officialTd}>{i + 1}</td>
+                <td style={officialTd}>{fmtThai(t.startDate)}{t.endDate && t.endDate !== t.startDate ? ` - ${fmtThai(t.endDate)}` : ''}</td>
+                <td style={officialTdLeft}>{t.teacherName}</td>
+                <td style={officialTdLeft}>{t.topic}</td>
+                <td style={officialTdLeft}>{t.organizer || '-'}</td>
+                <td style={officialTd}>{t.hours}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        <SignatureBlock signers={[
+          { role: 'ผู้รายงาน', name: userName || '', position: 'ผู้สรุปรายงาน' },
+          DIRECTOR_SIGNER,
+        ]} />
+      </OfficialDocument>
+
+      <style>{`
+        @media print {
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
+          body { background: white !important; }
+          .no-print { display: none !important; }
+          .training-print-doc { display: block !important; }
+        }
+      `}</style>
     </div>
   );
 }

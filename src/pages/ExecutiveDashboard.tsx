@@ -19,7 +19,7 @@ import { bmiInterpretation } from '../utils/bmi';
 import { sameStudent } from '../utils/studentKey';
 import type { BehaviorLogEntry } from './BehaviorPage';
 import type { HomeVisitRecord } from './HomeVisitPage';
-import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft, SHADE } from '../components/print/officialStyles';
 import { thaiDateLong, todayIso } from '../utils/dates';
 import { ChartCard, HBars, SERIES, StackedBars, TrendLine } from '../components/charts/DashboardCharts';
@@ -170,6 +170,10 @@ function Dashboard() {
       <div className="no-print" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 14 }}>
         <input type="date" value={date} onChange={e => setDate(e.target.value)} style={inputStyle} />
         <span style={{ fontWeight: 800, color: day.open ? '#047857' : '#B45309' }}>{day.open ? 'วันเปิดเรียน' : `วันหยุด: ${day.label}`}</span>
+        <WordExportButton
+          fileName={`รายงานผู้บริหาร_${date}`}
+          selector=".exec-paper-wrap .official-doc"
+        />
         <button onClick={() => window.print()} style={printBtn}><Printer size={16} /> พิมพ์รายงานสรุป</button>
       </div>
 
@@ -307,7 +311,7 @@ function Dashboard() {
           .exec-paper-wrap > div { padding: 14px 12px !important; }
         }
         @media print {
-          @page { size: A4 portrait; margin: 15mm 15mm 15mm 20mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           .print-area { padding: 0 !important; }
           .exec-table-scroll { overflow: visible !important; }
         }

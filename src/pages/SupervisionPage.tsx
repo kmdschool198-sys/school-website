@@ -7,7 +7,7 @@ import { db } from '../firebase';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
-import { OfficialDocument, OfficialHeader, SignatureBlock } from '../components/print/Official';
+import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTd, officialTdLeft, officialTh } from '../components/print/officialStyles';
 import { OFFICIAL_PERSONNEL, normalizePersonName } from '../data/personnelRoster';
 import { usePersonnel, type PersonnelRef } from '../utils/usePersonnel';
@@ -118,7 +118,7 @@ export default function SupervisionPage() {
       <style>{`
         .sup-print { display: none; }
         @media print {
-          @page { size: A4; margin: 15mm 15mm 15mm 20mm; }
+          @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           .sup-screen, .no-print, nav, aside, header, .sup-print button { display: none !important; }
           .sup-print { display: block !important; }
           main { padding: 0 !important; max-width: 100% !important; margin: 0 !important; }
@@ -376,20 +376,15 @@ function PrintRecord({ record }: { record: SupervisionRecord }) {
           return <span key={l.label} style={{ marginRight: '10pt' }}>{record.level === l.label ? '☑' : '☐'} {l.min}-{max} {l.label}</span>;
         })}
       </div>
-      <div className="official-signatures" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
-        {[
-          { role: 'ผู้รับการนิเทศ', name: record.teacherName },
-          { role: 'ประธานกรรมการ', name: record.committee?.chair },
-          { role: 'กรรมการ', name: record.committee?.member },
-          { role: 'กรรมการและเลขานุการ', name: record.committee?.secretary },
-        ].map(s => (
-          <div key={s.role} className="official-signer">
-            <div>ลงชื่อ ........................................</div>
-            <div>({s.name || '........................................'})</div>
-            <div>{s.role}</div>
-          </div>
-        ))}
-      </div>
+      <SignatureBlock
+        columns={2}
+        signers={[
+          { role: 'ผู้รับการนิเทศ', name: record.teacherName, position: 'ผู้รับการนิเทศ' },
+          { role: 'ประธานกรรมการ', name: record.committee?.chair, position: 'ประธานกรรมการ' },
+          { role: 'กรรมการ', name: record.committee?.member, position: 'กรรมการ' },
+          { role: 'กรรมการและเลขานุการ', name: record.committee?.secretary, position: 'กรรมการและเลขานุการ' },
+        ]}
+      />
     </OfficialDocument>
   );
 }
@@ -583,7 +578,10 @@ function TeacherView({ email, name }: { email: string; name: string }) {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: 17 }}>สรุปผลการนิเทศ ปีการศึกษา {year}</div>
                 {!selected && (
-                  <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์สรุปผลการนิเทศ</button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <WordExportButton fileName={`สรุปการนิเทศ_${name}_${year}`} selector=".sup-print .official-doc" />
+                    <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์สรุปผลการนิเทศ</button>
+                  </div>
                 )}
               </div>
               <SummaryTable records={yearRecords} year={year} onOpen={setRound} selectedRound={round} />
@@ -613,7 +611,8 @@ function TeacherView({ email, name }: { email: string; name: string }) {
             </div>
             {selected ? (
               <div style={card}>
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+                  <WordExportButton fileName={`แบบนิเทศ_${selected.teacherName}_ครั้งที่${selected.round}_${year}`} selector=".sup-print .official-doc" />
                   <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์แบบนิเทศครั้งนี้</button>
                 </div>
                 <RecordDetail record={selected} />
@@ -769,6 +768,12 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
             <div style={{ fontWeight: 800, fontSize: 17 }}>ภาพรวมผลการนิเทศรายบุคคล ปีการศึกษา {year}</div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <WordExportButton
+                fileName={`สรุปภาพรวมการนิเทศ_${year}`}
+                selector=".sup-print .official-doc"
+                label="ดาวน์โหลด Word"
+                onBeforeExport={() => { setViewing(null); setDraft(null); }}
+              />
               <button
                 onClick={() => {
                   setViewing(null);
@@ -853,6 +858,7 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
                 <div style={{ fontWeight: 800, fontSize: 17 }}>{viewing.teacherName}</div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <WordExportButton fileName={`แบบนิเทศ_${viewing.teacherName}_ครั้งที่${viewing.round}_${year}`} selector=".sup-print .official-doc" label="Word" />
                   <button onClick={() => window.print()} style={btn('#0F172A')}><Printer size={16} /> พิมพ์</button>
                   {viewingIsSelf ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', padding: '7px 12px', borderRadius: 10, background: '#FEF3C7', color: '#92400E', fontSize: 13, fontWeight: 700 }}>

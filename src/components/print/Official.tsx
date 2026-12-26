@@ -1,21 +1,36 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
+import { FileText } from 'lucide-react';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../../config/siteLinks';
-import type { Signer } from './officialStyles';
+import { exportElementToOfficialDocx } from '../../utils/officialDocx';
+import { toast } from '../GlobalToast';
+import {
+  OFFICIAL_DATE_LINE,
+  OFFICIAL_DATE_LINE_COMPACT,
+  OFFICIAL_DOTS,
+  OFFICIAL_DOTS_COMPACT,
+  type Signer,
+} from './officialStyles';
 
-// Shared building blocks for printed school documents. Printed output follows Thai official
-// document conventions: black text on white, TH Sarabun New, black-ruled tables, grey shading
-// only where a cell must stand out (holidays, totals), signature blocks at the end.
-// Global print rules for `.official-doc` live in src/index.css; shared table styles and
-// signers live in ./officialStyles.ts.
+// Shared building blocks for printed & Word-exported official school documents.
+// Standards (สกิลเอกสารราชการโรงเรียน):
+// - A4 Portrait default (left 3cm, right 2cm, top/bottom 2cm), A4 Landscape only for wide tables
+// - TH Sarabun New (fallback TH SarabunPSK / Sarabun), 16pt body
+// - Black & white, black-ruled tables, grey shading (.shade) only for holidays/totals
+// - Signature block: ลงชื่อ / ตำแหน่ง / วันที่ aligned flush-left on the exact same vertical line
 
-
-export function OfficialDocument({ children, landscape = false, style }: {
+export function OfficialDocument({ children, landscape = false, style, className = '', id }: {
   children: ReactNode;
   landscape?: boolean;
   style?: CSSProperties;
+  className?: string;
+  id?: string;
 }) {
   return (
-    <div className={`official-doc print-area${landscape ? ' official-landscape' : ''}`} style={style}>
+    <div
+      id={id}
+      className={`official-doc print-area ${landscape ? 'official-landscape' : 'official-portrait'}${className ? ` ${className}` : ''}`}
+      style={style}
+    >
       {children}
     </div>
   );
@@ -43,18 +58,128 @@ export function OfficialHeader({ title, lines = [], showLogo = true }: {
   );
 }
 
-/** Signature lines in up to three columns; the last signer is usually the director. */
-export function SignatureBlock({ signers }: { signers: Signer[] }) {
+/**
+ * Thai official signature block (สกิลเอกสารราชการโรงเรียน ข้อ 3):
+ *   ลงชื่อ........................................
+ *         (........................................)
+ *   ตำแหน่ง........................................
+ *   วันที่.........เดือน.........................พ.ศ.............
+ * All left edges of ลงชื่อ / ตำแหน่ง / วันที่ align cleanly on the same vertical line.
+ */
+export function SignatureBlock({ signers, columns }: { signers: Signer[]; columns?: number }) {
+  const cols = columns ?? (signers.length === 4 ? 2 : Math.min(Math.max(1, signers.length), 3));
+  const anyApproval = signers.some(s => !!s.approvalLine);
+  const compact = cols >= 3;
+  const dots = compact ? OFFICIAL_DOTS_COMPACT : OFFICIAL_DOTS;
+  // '(' + ')' ≈ 2.35 dots in TH Sarabun New, so trim 3 dots for blank parenthesized placeholder
+  const blankNameDots = dots.slice(3);
+  const defaultDateLine = compact ? OFFICIAL_DATE_LINE_COMPACT : OFFICIAL_DATE_LINE;
   return (
-    <div className="official-signatures" style={{ gridTemplateColumns: `repeat(${Math.min(signers.length, 3)}, 1fr)` }}>
-      {signers.map((s, i) => (
-        <div key={i} className="official-signer">
-          <div>ลงชื่อ ........................................ {s.role}</div>
-          <div>({s.name || '........................................'})</div>
-          {s.position && <div>{s.position}</div>}
-          <div>วันที่ ........ /................../..........</div>
-        </div>
-      ))}
+    <div
+      className={`official-signatures${compact ? ' official-signatures-3' : ''}`}
+      style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}
+    >
+      {signers.map((s, i) => {
+        const cleanName = (s.name || '').trim();
+        const posLabel = (s.position || s.role || '').trim();
+        const posLine = posLabel
+          ? (posLabel.startsWith('ตำแหน่ง') ? posLabel : `ตำแหน่ง ${posLabel}`)
+          : `ตำแหน่ง${dots}`;
+        const showDate = s.showDate !== false;
+        return (
+          <div key={i} className="official-signer">
+            <div className="official-signer-inner">
+              {anyApproval && (
+                <div className="official-signer-approval">{s.approvalLine || '\u00A0'}</div>
+              )}
+              <div className="official-signer-head">
+                <span className="official-signer-prefix">ลงชื่อ</span>
+                <span className="official-signer-dots">{dots}</span>
+                <span aria-hidden="true" />
+                <span className="official-signer-name">({cleanName || blankNameDots})</span>
+              </div>
+              <div className="official-signer-pos">{posLine}</div>
+              {showDate && (
+                <div className="official-signer-date">
+                  {s.dateText || defaultDateLine}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
+  );
+}
+
+/** Reusable Word (.docx) download button paired alongside every official Print button. */
+export function WordExportButton({
+  fileName,
+  selector = '.official-doc, .print-area',
+  landscape,
+  label = 'ดาวน์โหลด Word',
+  style,
+  className = '',
+  disabled = false,
+  onBeforeExport,
+}: {
+  fileName: string;
+  selector?: string;
+  landscape?: boolean;
+  label?: string;
+  style?: CSSProperties;
+  className?: string;
+  disabled?: boolean;
+  onBeforeExport?: () => Promise<void> | void;
+}) {
+  const [busy, setBusy] = useState(false);
+
+  const handleClick = async () => {
+    if (busy || disabled) return;
+    setBusy(true);
+    try {
+      if (onBeforeExport) {
+        await onBeforeExport();
+        await new Promise(r => setTimeout(r, 80));
+      }
+      const ok = await exportElementToOfficialDocx(selector, { fileName, landscape });
+      if (ok) {
+        toast.success(`ดาวน์โหลด ${fileName}.docx เรียบร้อย`);
+      } else {
+        toast.warn('ไม่พบพื้นที่เอกสารสำหรับส่งออก Word');
+      }
+    } catch (err) {
+      console.error('Word export error:', err);
+      toast.error('สร้างไฟล์ Word ไม่สำเร็จ กรุณาลองใหม่');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      disabled={busy || disabled}
+      className={className}
+      style={{
+        background: '#1D4ED8',
+        color: '#FFFFFF',
+        border: 'none',
+        borderRadius: 8,
+        padding: '8px 14px',
+        fontWeight: 800,
+        fontSize: '0.85rem',
+        cursor: busy || disabled ? 'wait' : 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        opacity: busy || disabled ? 0.7 : 1,
+        ...style,
+      }}
+    >
+      <FileText size={15} />
+      {busy ? 'กำลังสร้าง Word…' : label}
+    </button>
   );
 }

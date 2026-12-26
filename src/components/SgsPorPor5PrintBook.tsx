@@ -13,10 +13,9 @@ import { SHADE } from './print/officialStyles';
 
 /** Paper rules for this book: A4 portrait, one section per page, wide tables on a landscape page. */
 export const SGS_PP5_PRINT_STYLES = `
-  /* Sarabun is the open edition of TH Sarabun New and is loaded as a web font, so the book prints
-     the same on every computer; its sizes here match TH Sarabun New 16pt (body) and 20pt (title). */
-  .sgs-book, .sgs-book * { font-family: 'Sarabun', 'TH Sarabun New', 'TH SarabunPSK', sans-serif !important; color: #000; }
-  .sgs-book { font-size: 12pt; line-height: 1.3; }
+  /* TH Sarabun New (with TH SarabunPSK / Sarabun webfont fallback) per Thai official doc standard */
+  .sgs-book, .sgs-book * { font-family: 'TH Sarabun New', 'TH SarabunPSK', 'Sarabun', sans-serif !important; color: #000; }
+  .sgs-book { font-size: 13pt; line-height: 1.3; }
   .sgs-sheet {
     width: 210mm;
     min-height: 296mm;
@@ -189,18 +188,26 @@ export default function SgsPorPor5PrintBook({
         </table>
 
         <div style={{ fontSize: '12pt', fontWeight: 700, marginTop: '10pt', textAlign: 'center' }}>การอนุมัติผลการเรียน</div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10pt 18pt', fontSize: '11.5pt', marginTop: '6pt', breakInside: 'avoid' }}>
+        <div className="official-signatures" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8pt 18pt', fontSize: '11.5pt', marginTop: '6pt', breakInside: 'avoid' }}>
           <Sign role="ครูผู้สอน" name={currentSubject.teacher} />
           <Sign role="หัวหน้ากลุ่มสาระการเรียนรู้" />
           <Sign role="หัวหน้างานวัดผลและประเมินผล" name={measurementHeadName} />
-          <Sign role="รองผู้อำนวยการฝ่ายวิชาการ" name={deputyDirectorName} note="[  ] เห็นควรอนุมัติ   [  ] ไม่เห็นควรอนุมัติ" />
+          <Sign role="รองผู้อำนวยการฝ่ายวิชาการ" name={deputyDirectorName} note="☐ เห็นควรอนุมัติ   ☐ ไม่เห็นควรอนุมัติ" />
         </div>
-        <div style={{ textAlign: 'center', fontSize: '11.5pt', marginTop: '12pt', breakInside: 'avoid' }}>
-          <div>[  ] อนุมัติ &nbsp;&nbsp;&nbsp;&nbsp; [  ] ไม่อนุมัติ</div>
-          <div style={{ marginTop: '14pt' }}>ลงชื่อ ................................................................</div>
-          <div>({DIRECTOR_NAME})</div>
-          <div>{DIRECTOR_POSITION}</div>
-          <div>วันที่ ........ เดือน .............................. พ.ศ. ..........</div>
+        <div className="official-signatures" style={{ display: 'grid', gridTemplateColumns: '1fr', fontSize: '12pt', marginTop: '8pt', breakInside: 'avoid' }}>
+          <div className="official-signer">
+            <div className="official-signer-inner" style={{ fontSize: '12pt', lineHeight: 1.4 }}>
+              <div className="official-signer-approval" style={{ marginBottom: 0 }}>☐ อนุมัติ &nbsp;&nbsp;&nbsp;&nbsp; ☐ ไม่อนุมัติ</div>
+              <div className="official-signer-head" style={{ marginTop: '10pt' }}>
+                <span className="official-signer-prefix">ลงชื่อ</span>
+                <span className="official-signer-dots">..........................................................</span>
+                <span aria-hidden="true" />
+                <span className="official-signer-name" style={{ marginTop: 0 }}>({DIRECTOR_NAME})</span>
+              </div>
+              <div className="official-signer-pos" style={{ marginTop: 0 }}>ตำแหน่ง {DIRECTOR_POSITION}</div>
+              <div className="official-signer-date" style={{ marginTop: 0 }}>วันที่.........เดือน.........................พ.ศ.............</div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -340,12 +347,18 @@ function InfoRow({ label, value }: { label: string; value: ReactNode }) {
 
 function Sign({ role, name, note }: { role: string; name?: string; note?: string }) {
   return (
-    <div style={{ textAlign: 'center' }}>
-      {note && <div>{note}</div>}
-      <div style={{ marginTop: '10pt' }}>ลงชื่อ ................................................</div>
-      <div>({name || '................................................'})</div>
-      <div>{role}</div>
-      <div style={{ fontSize: '10pt', marginTop: '2pt' }}>วันที่ ....... เดือน ........................ พ.ศ. .......</div>
+    <div className="official-signer">
+      <div className="official-signer-inner" style={{ fontSize: '11.5pt', lineHeight: 1.38 }}>
+        {note && <div className="official-signer-approval" style={{ marginBottom: 0 }}>{note}</div>}
+        <div className="official-signer-head" style={{ marginTop: '8pt' }}>
+          <span className="official-signer-prefix">ลงชื่อ</span>
+          <span className="official-signer-dots">................................................</span>
+          <span aria-hidden="true" />
+          <span className="official-signer-name" style={{ marginTop: 0 }}>({name || '.............................................'})</span>
+        </div>
+        <div className="official-signer-pos" style={{ marginTop: 0 }}>ตำแหน่ง {role}</div>
+        <div className="official-signer-date" style={{ fontSize: '10.5pt', marginTop: '2pt' }}>วันที่.........เดือน.........................พ.ศ.............</div>
+      </div>
     </div>
   );
 }

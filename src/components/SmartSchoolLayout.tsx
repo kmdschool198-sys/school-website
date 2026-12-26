@@ -4,7 +4,7 @@ import {
   Home, Printer, CheckSquare, School, Users, Coffee, Smile, Wallet,
   BookOpen, BarChart2, FileText, Heart, Calendar, Settings, LogOut,
   Menu, X, Clock, ChevronRight, Globe, FileCheck, Utensils, ClipboardCheck, ShieldAlert, ShieldCheck,
-  Gauge, House, Wrench, CalendarClock, ClipboardList,
+  Gauge, House, Wrench, CalendarClock, ClipboardList, Package,
 } from 'lucide-react';
 import { canManageStaffUsers, canUseWebsiteAdmin, useTeacherAuth, type Role } from '../utils/teacherAuth';
 import { SCHOOL_NAME } from '../config/siteLinks';
@@ -77,6 +77,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     title: 'งานวิชาการ & บริหาร',
     items: [
+      { to: '/procurement', label: 'งานพัสดุ & จัดซื้อจัดจ้าง', icon: <Package size={17} />, highlightColor: '#0F766E', badge: 'ใหม่' },
       { to: '/timetable', label: 'ตารางสอน & จัดสอนแทน', icon: <Calendar size={17} />, highlightColor: '#4F46E5', badge: 'อัจฉริยะ' },
       { to: '/supervision', label: 'การนิเทศภายใน (ผลของฉัน)', icon: <ClipboardList size={17} />, highlightColor: '#7C3AED', badge: 'ใหม่' },
       { to: '/school-calendar', label: 'ปฏิทินการศึกษา', icon: <Calendar size={17} />, access: 'admin' },
