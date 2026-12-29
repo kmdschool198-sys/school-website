@@ -428,7 +428,10 @@ function ScoreSheet({ term, terms, tp, currentClass, currentSubject, semesterLab
             const cw = sc?.[cwKey] as number | undefined;
             const fin = sc?.[finKey] as number | undefined;
             const entered = typeof cw === 'number' || typeof fin === 'number';
-            const sum = entered ? (cw ?? 0) + (fin ?? 0) : undefined;
+            const hasMarks = scheme.yearly
+              ? entered
+              : (entered && (Boolean(sc?.grade) || (cw ?? 0) > 0 || (fin ?? 0) > 0));
+            const sum = hasMarks ? (cw ?? 0) + (fin ?? 0) : undefined;
             // มัธยม grades each semester; ประถม grades the year, shown on the year summary page
             const grade = scheme.yearly ? '' : (sc?.grade || '');
             return (
@@ -442,8 +445,8 @@ function ScoreSheet({ term, terms, tp, currentClass, currentSubject, semesterLab
                       : (c.key[0] === 'b' ? d.before : d.after)[Number(c.key.slice(1))];
                   return <td key={c.key}>{dash(v)}</td>;
                 })}
-                <td>{dash(cw)}</td>
-                <td>{dash(fin)}</td>
+                <td>{dash(hasMarks ? cw : undefined)}</td>
+                <td>{dash(hasMarks ? fin : undefined)}</td>
                 <td style={{ fontWeight: 700 }}>{dash(sum)}</td>
                 <td style={{ fontWeight: 700 }}>{scheme.yearly ? '-' : (grade || '-')}</td>
                 <td>{sc?.remedial ? `${sc.remedial.grade} (${sc.remedial.type})` : ''}</td>

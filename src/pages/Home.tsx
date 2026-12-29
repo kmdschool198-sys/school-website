@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   ArrowRight, Video, Globe, FileText, Image as ImageIcon,
-  ClipboardList, CalendarDays, FolderOpen, School,
+  ClipboardList, CalendarDays, FolderOpen, LogIn, School,
   ChevronRight, Phone, Mail, MapPin, Images, Newspaper
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -266,9 +266,13 @@ function Home() {
               <Link to="/calendar" style={{ background: 'rgba(15,23,42,0.35)', color: 'white', padding: '1rem 2.25rem', border: '2px solid rgba(255,255,255,0.7)', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 700, textDecoration: 'none' }}>
                 ปฏิทินกิจกรรม
               </Link>
-              {signedIn && (
+              {signedIn ? (
                 <Link to="/teacher-hub" style={{ background: 'rgba(255,255,255,0.94)', color: '#7C2D12', padding: '1rem 2rem', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 800, textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                   <School size={20} /> ระบบครู
+                </Link>
+              ) : (
+                <Link to="/teacher-hub" style={{ background: 'rgba(255,255,255,0.94)', color: '#7C2D12', padding: '1rem 2rem', borderRadius: '14px', fontSize: '1.05rem', fontWeight: 800, textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <LogIn size={20} /> เข้าสู่ระบบครู
                 </Link>
               )}
             </div>

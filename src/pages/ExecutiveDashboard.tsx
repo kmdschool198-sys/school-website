@@ -6,9 +6,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { collection, doc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
-import { Printer } from 'lucide-react';
+import { Copy, Printer } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
+import { toast } from '../components/GlobalToast';
+import { SCHOOL_NAME } from '../config/siteLinks';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useSchoolDays } from '../utils/useSchoolDays';
@@ -37,10 +39,10 @@ const shortThai = (iso: string) => { const [, m, d] = iso.split('-').map(Number)
 export default function ExecutiveDashboard() {
   const auth = useTeacherAuth();
   if (!auth.authed) return <TeacherLoginGate title="📊 แดชบอร์ดผู้บริหาร" subtitle="ภาพรวมนักเรียนรายวัน การดูแลช่วยเหลือ และวิชาการ" />;
-  return <Dashboard />;
+  return <Dashboard userName={auth.name} />;
 }
 
-function Dashboard() {
+function Dashboard({ userName }: { userName: string }) {
   const [date, setDate] = useState(todayIso());
   const { classes } = useSchoolRoster();
   const { holidays, schoolDays } = useSchoolDays();
@@ -87,20 +89,23 @@ function Dashboard() {
   const daily = useMemo(() => classes.map(c => {
     const att = attDocs.find(a => a.classId === c.id);
     const recs = att?.records || {};
+    const checked = !!(att && att.records && Object.keys(att.records).length > 0);
     let present = 0, absent = 0, leave = 0, lunch = 0, milk = 0, brush = 0;
-    c.students.forEach(s => {
-      const r = recs[s.id];
-      const st = r?.status || 'present';
-      if (st === 'absent') absent++;
-      else if (st === 'leave') leave++;
-      else {
-        present++;
-        if (!r?.noLunch) lunch++;
-        if (!r?.noMilk) milk++;
-        if (!r?.noBrush) brush++;
-      }
-    });
-    return { id: c.id, label: c.label, total: c.totalCount, checked: !!att, present, absent, leave, lunch, milk, brush };
+    if (checked) {
+      c.students.forEach(s => {
+        const r = recs[s.id];
+        const st = r?.status || 'present';
+        if (st === 'absent') absent++;
+        else if (st === 'leave') leave++;
+        else {
+          present++;
+          if (!r?.noLunch) lunch++;
+          if (!r?.noMilk) milk++;
+          if (!r?.noBrush) brush++;
+        }
+      });
+    }
+    return { id: c.id, label: c.label, total: c.totalCount, checked, present, absent, leave, lunch, milk, brush };
   }), [classes, attDocs]);
   const dailyTotal = daily.reduce((t, r) => ({
     total: t.total + r.total, checkedTotal: t.checkedTotal + (r.checked ? r.total : 0), present: t.present + (r.checked ? r.present : 0), absent: t.absent + r.absent, leave: t.leave + r.leave,
@@ -151,11 +156,13 @@ function Dashboard() {
 
   const pct = (a: number, b: number) => (b ? `${Math.round((a / b) * 100)}%` : '-');
 
-  // ร้อยละมาเรียนของทั้งโรงเรียนในแต่ละวันที่มีการเช็คชื่อ (นับเฉพาะชั้นที่เช็คแล้ว)
+  // ร้อยละมาเรียนของทั้งโรงเรียนในแต่ละวันเปิดเรียนที่มีการเช็คชื่อ (ตัดวันหยุด/เสาร์-อาทิตย์)
   const trend = useMemo(() => {
     const byDate = new Map<string, { present: number; total: number }>();
     for (const d of trendDocs) {
+      if (!d.date || !resolveSchoolDay(d.date, schoolDays, holidays).open) continue;
       const recs = Object.values(d.records || {});
+      if (recs.length === 0) continue;
       const t = byDate.get(d.date) || { present: 0, total: 0 };
       t.total += recs.length;
       t.present += recs.filter(r => (r.status || 'present') === 'present').length;
@@ -163,13 +170,49 @@ function Dashboard() {
     }
     return [...byDate].filter(([, t]) => t.total > 0).sort(([a], [b]) => a.localeCompare(b)).slice(-TREND_DAYS)
       .map(([key, t]) => ({ key, label: shortThai(key), value: (t.present / t.total) * 100, detail: `มา ${t.present}/${t.total} คน` }));
-  }, [trendDocs]);
+  }, [trendDocs, schoolDays, holidays]);
+
+  const copyMorningLineSummary = async () => {
+    const checkedRoomCount = daily.length - notChecked.length;
+    const lines = [
+      `📊 สรุปยอดมาเรียน ${SCHOOL_NAME}`,
+      `📅 วันที่ ${thaiDateLong(date)}${day.open ? '' : ` (${day.label})`}`,
+      `✅ เช็คชื่อแล้ว ${checkedRoomCount}/${daily.length} ห้อง`,
+      `👨‍🎓 มาเรียน: ${dailyTotal.present}/${dailyTotal.checkedTotal} คน (${pct(dailyTotal.present, dailyTotal.checkedTotal)})`,
+      `❌ ขาด: ${dailyTotal.absent} คน | 📝 ลา: ${dailyTotal.leave} คน`,
+      `🍱 อาหารกลางวัน: ${dailyTotal.lunch} | 🥛 นม: ${dailyTotal.milk} | 🦷 แปรงฟัน: ${dailyTotal.brush}`,
+      notChecked.length > 0
+        ? `⚠️ ห้องที่ยังไม่เช็คชื่อ (${notChecked.length} ห้อง): ${notChecked.join(', ')}`
+        : '🎉 เช็คชื่อครบทุกห้องเรียนแล้ว',
+    ];
+    const text = lines.join('\n');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      toast.success('คัดลอกสรุปยอดเช้าพร้อมวางส่ง LINE กลุ่มครูแล้ว');
+    } catch {
+      toast.error('ไม่สามารถคัดลอกข้อความได้ กรุณาลองใหม่');
+    }
+  };
 
   return (
     <SmartSchoolLayout pageTitle="แดชบอร์ดผู้บริหาร">
       <div className="no-print" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 14 }}>
-        <input type="date" value={date} onChange={e => setDate(e.target.value)} style={inputStyle} />
+        <input type="date" value={date} onChange={e => e.target.value && setDate(e.target.value)} style={inputStyle} />
         <span style={{ fontWeight: 800, color: day.open ? '#047857' : '#B45309' }}>{day.open ? 'วันเปิดเรียน' : `วันหยุด: ${day.label}`}</span>
+        <button type="button" onClick={() => void copyMorningLineSummary()} style={lineBtn}>
+          <Copy size={15} /> คัดลอกสรุปยอดเช้าส่ง LINE กลุ่มครู
+        </button>
         <WordExportButton
           fileName={`รายงานผู้บริหาร_${date}`}
           selector=".exec-paper-wrap .official-doc"
@@ -301,7 +344,7 @@ function Dashboard() {
           วิเคราะห์รายกลุ่มสาระและรายวิชาเพิ่มเติม: <Link to="/academic-summary">สรุปผลสัมฤทธิ์ 8 กลุ่มสาระ</Link>
         </div>
 
-        <SignatureBlock signers={[{ role: 'ผู้รายงาน' }, DIRECTOR_SIGNER]} />
+        <SignatureBlock signers={[{ role: 'ผู้รายงาน', name: userName || '' }, DIRECTOR_SIGNER]} />
       </OfficialDocument>
       </div>
 
@@ -334,3 +377,4 @@ const paper: React.CSSProperties = { background: 'white', maxWidth: '210mm', wid
 const sectionTitle: React.CSSProperties = { fontSize: '16pt', fontWeight: 700, margin: '12pt 0 4pt' };
 const inputStyle: React.CSSProperties = { padding: '7px 10px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.9rem' };
 const printBtn: React.CSSProperties = { background: '#7C3AED', color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
+const lineBtn: React.CSSProperties = { background: '#16A34A', color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px', fontWeight: 800, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };

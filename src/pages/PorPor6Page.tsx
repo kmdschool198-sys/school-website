@@ -1,9 +1,9 @@
-import { useState, useMemo, useEffect } from 'react';
-import { collection, getDocs } from 'firebase/firestore';
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { collection, doc, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { toast } from '../components/GlobalToast';
 import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
-import { Printer, Search, Eye, FileText, ArrowLeft, Edit3, Check, RotateCcw } from 'lucide-react';
+import { Printer, Search, Eye, FileText, ArrowLeft, Edit3, Check, RotateCcw, Sparkles, ClipboardCheck, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
@@ -11,23 +11,127 @@ import { useStaffScope } from '../utils/staffScope';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useAssessmentPlans, useGradingStatus } from '../utils/assessmentStorage';
 import ActivityGrid from '../components/sgs/ActivityGrid';
-import { useAcademicData, type ScorePatch } from '../utils/academicStorage';
+import { useAcademicData, type EvaluationPatch, type ScorePatch } from '../utils/academicStorage';
 import {
+  COMPETENCY_ITEMS,
+  PORPOR6_EXCLUDED_TECH_CODES,
   calculateStudentGPA,
   calculateClassRanks,
   defaultSemesterForDate,
+  effectiveCompetencyResult,
   scoreScheme,
   subjectsForSemester,
   effectiveGrade,
   type ClassAcademicData,
   type AcademicStudentRecord,
 } from '../data/academicData';
+import { activityOverall, itemsLevel, type ActivityMark } from '../utils/assessment';
+import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
 import { sameStudent, studentCodeOf } from '../utils/studentKey';
+import type { BehaviorLogEntry } from './BehaviorPage';
 import SssPorPor6PrintBook, { type SssPp6SheetKey } from '../components/SssPorPor6PrintBook';
 import { WordExportButton } from '../components/print/Official';
 
 type PrintMode = 'none' | 'single' | 'batch';
 type FormTemplate = 'sss_excel' | 'smartschool' | 'kmd_excel' | 'elective';
+const MODAL_DEBOUNCE_MS = 500;
+const COMPETENCY_SHORT = ['สื่อสาร', 'คิด', 'แก้ปัญหา', 'ทักษะชีวิต', 'เทคโนโลยี'] as const;
+
+function summarizeLevelsMode(values: number[]): 'ดีเยี่ยม' | 'ดี' | 'ผ่าน' | 'ไม่ผ่าน' | null {
+  if (!values.length) return null;
+  const freq = [0, 0, 0, 0];
+  for (const v of values) freq[Math.max(0, Math.min(3, Math.round(v)))] += 1;
+  let bestLevel = 0;
+  let bestCount = -1;
+  for (let lvl = 0; lvl <= 3; lvl++) {
+    if (freq[lvl] > bestCount || (freq[lvl] === bestCount && lvl > bestLevel)) {
+      bestCount = freq[lvl];
+      bestLevel = lvl;
+    }
+  }
+  if (bestCount === 1 && values.length > 1) {
+    const sorted = [...values].sort((a, b) => a - b);
+    bestLevel = Math.max(0, Math.min(3, Math.round(sorted[Math.floor(sorted.length / 2)])));
+  }
+  return (['ไม่ผ่าน', 'ผ่าน', 'ดี', 'ดีเยี่ยม'] as const)[bestLevel];
+}
+
+function generateHomeroomComment(
+  st: AcademicStudentRecord,
+  classData: ClassAcademicData,
+  gpaInfo: ReturnType<typeof calculateStudentGPA>,
+  behaviorNet: number,
+): string {
+  const scheme = scoreScheme(classData.level);
+  const enteredSubjs = classData.subjects.filter(s => st.scores[s.code] !== undefined);
+  const attRatios = enteredSubjs
+    .filter(s => s.hours > 0 && typeof st.scores[s.code]?.attendedHours === 'number')
+    .map(s => (st.scores[s.code]!.attendedHours / s.hours) * 100);
+  const avgAttPct = attRatios.length ? attRatios.reduce((a, b) => a + b, 0) / attRatios.length : 100;
+
+  // Estimate performance score for primary Term 1 (when GPA isn't decided yet)
+  const term1PctList = enteredSubjs.map(s => {
+    const sc = st.scores[s.code]!;
+    const maxTot = scheme.yearly && sc.term2Coursework === undefined && sc.term2FinalExam === undefined ? 50 : 100;
+    return maxTot > 0 ? (sc.total / maxTot) * 100 : 0;
+  });
+  const avgScorePct = term1PctList.length ? term1PctList.reduce((a, b) => a + b, 0) / term1PctList.length : null;
+
+  const hasFailOrInc = classData.subjects.some(s => {
+    const g = effectiveGrade(st.scores[s.code]);
+    return g === '0' || g === 'ร' || g === 'มส';
+  });
+
+  const variant = st.no % 3;
+  let academicPart = '';
+  if (hasFailOrInc) {
+    academicPart = variant === 0
+      ? 'ยังมีบางรายวิชาที่ต้องติดตามส่งงานและสอบแก้ตัวให้ครบถ้วน ขอความร่วมมือผู้ปกครองช่วยกำกับดูแลการทบทวนบทเรียนเพิ่มเติม'
+      : variant === 1
+        ? 'ควรเร่งปรับปรุงการส่งงานและทบทวนเนื้อหาในรายวิชาที่ยังไม่ผ่านเกณฑ์ หากตั้งใจฝึกฝนอย่างสม่ำเสมอจะสามารถพัฒนาได้ดีขึ้น'
+        : 'ต้องได้รับการดูแลและเสริมทักษะในบางรายวิชาอย่างใกล้ชิด ครูพร้อมช่วยเหลือนักเรียนควบคู่กับการสนับสนุนจากผู้ปกครอง';
+  } else if (gpaInfo.totalCredits > 0) {
+    if (gpaInfo.gpa >= 3.5) {
+      academicPart = variant === 0
+        ? 'มีผลการเรียนอยู่ในระดับดีเยี่ยม มีความรับผิดชอบและตั้งใจเรียนสม่ำเสมอ ขอให้รักษามาตรฐานที่ดีนี้ต่อไป'
+        : variant === 1
+          ? 'ตั้งใจเรียนและส่งงานครบถ้วน ผลการเรียนยอดเยี่ยมมาก เป็นแบบอย่างที่ดีแก่เพื่อนร่วมชั้น'
+          : 'มีพัฒนาการด้านการเรียนโดดเด่น ใฝ่เรียนรู้และมุ่งมั่นในการทำงาน ขอชื่นชมและเป็นกำลังใจให้ก้าวหน้ายิ่งขึ้น';
+    } else if (gpaInfo.gpa >= 2.5) {
+      academicPart = variant === 0
+        ? 'มีผลการเรียนอยู่ในระดับดี มีความตั้งใจในการเรียนรู้ หากเพิ่มการทบทวนบทเรียนอย่างสม่ำเสมอจะพัฒนาได้ดียิ่งขึ้น'
+        : variant === 1
+          ? 'มีความรับผิดชอบและร่วมกิจกรรมในชั้นเรียนได้ดี สามารถพัฒนาศักยภาพในรายวิชาหลักให้สูงขึ้นได้อีก'
+          : 'ผลการเรียนอยู่ในเกณฑ์ดี มีความพยายามในการทำงาน ควรฝึกทบทวนเนื้อหาก่อนสอบเพิ่มเติมเพื่อต่อยอดความสำเร็จ';
+    } else {
+      academicPart = variant === 0
+        ? 'มีความตั้งใจแต่ควรเพิ่มความสม่ำเสมอในการอ่านทบทวนและทำการบ้าน ครูและผู้ปกครองร่วมกันส่งเสริมจะช่วยให้ผลการเรียนดีขึ้น'
+        : variant === 1
+          ? 'ควรเพิ่มสมาธิในการเรียนและฝึกทบทวนบทเรียนพื้นฐานอย่างต่อเนื่อง ขอเป็นกำลังใจให้พัฒนาตนเองในภาคเรียนถัดไป'
+          : 'สามารถเรียนรู้ได้ตามลำดับ ควรฝึกฝนการทำแบบฝึกหัดและส่งงานให้ตรงเวลาอย่างสม่ำเสมอ';
+    }
+  } else if (avgScorePct !== null) {
+    if (avgScorePct >= 80) {
+      academicPart = 'มีผลการเรียนรู้ภาคเรียนที่ 1 อยู่ในระดับดีมาก ตั้งใจเรียนและส่งงานสม่ำเสมอ ขอให้รักษาความขยันหมั่นเพียรต่อไป';
+    } else if (avgScorePct >= 65) {
+      academicPart = 'มีพัฒนาการเรียนรู้ภาคเรียนที่ 1 อยู่ในเกณฑ์ดี มีความรับผิดชอบ ควรทบทวนบทเรียนอย่างต่อเนื่องเพื่อเตรียมพร้อมภาคเรียนที่ 2';
+    } else {
+      academicPart = 'ควรเพิ่มการทบทวนบทเรียนและฝึกอ่านเขียน-คำนวณอย่างสม่ำเสมอ เพื่อพัฒนาผลการเรียนรู้ให้ดียิ่งขึ้นในภาคเรียนที่ 2';
+    }
+  } else {
+    academicPart = 'เข้าร่วมกิจกรรมการเรียนรู้ในชั้นเรียนได้ตามเกณฑ์ ขอให้ตั้งใจฝึกฝนและทบทวนบทเรียนอย่างสม่ำเสมอ';
+  }
+
+  const conductPart = avgAttPct < 85
+    ? 'ควรมาเรียนให้สม่ำเสมอมากขึ้นเพื่อไม่ให้พลาดเนื้อหาสำคัญ'
+    : behaviorNet >= 95
+      ? 'มีความประพฤติเรียบร้อย มีวินัย และอยู่ร่วมกับเพื่อนได้ดี'
+      : behaviorNet >= 85
+        ? 'มีความประพฤติอยู่ในเกณฑ์ดี ปฏิบัติตามข้อตกลงของห้องเรียนได้'
+        : 'ควรปรับปรุงด้านระเบียบวินัยและการปฏิบัติตามข้อตกลงของห้องเรียน';
+
+  return `${academicPart} ${conductPart}`;
+}
 
 export default function PorPor6Page() {
   const auth = useTeacherAuth();
@@ -38,8 +142,19 @@ export default function PorPor6Page() {
 }
 
 function PorPor6Content() {
-  const { classesData, loaded: scoresLoaded, updateStudentScore: writeStudentScore, updateStudentEvaluation: writeStudentEvaluation, updateStudentActivities: writeStudentActivities, resetToDefault } = useAcademicData();
+  const {
+    classesData,
+    loaded: scoresLoaded,
+    updateStudentScore: writeStudentScore,
+    updateStudentScores: writeStudentScores,
+    updateStudentEvaluation: writeStudentEvaluation,
+    updateStudentEvaluationsBatch: writeStudentEvaluationsBatch,
+    updateStudentActivities: writeStudentActivities,
+    updateStudentActivitiesBatch: writeStudentActivitiesBatch,
+    resetToDefault,
+  } = useAcademicData();
   const { classes: rosterClasses } = useSchoolRoster();
+  const studentDetails = useStudentDetails();
   const auth = useTeacherAuth();
   // A teacher changes only the subjects they teach, and the class record (traits, reading,
   // activities) only of the classes they are homeroom teacher of. Admins change everything.
@@ -65,6 +180,14 @@ function PorPor6Content() {
     if (canEditSubjectIn(classId, subjectCode)) return writeStudentScore(classId, code, subjectCode, patch);
     toast.warn('แก้ไขคะแนนได้เฉพาะวิชาที่ท่านสอน');
   };
+  const updateStudentScores: typeof writeStudentScores = cells => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    const allowed = cells.filter(c => canEditSubjectIn(c.classId, c.subjectCode));
+    if (allowed.length) writeStudentScores(allowed);
+  };
   const updateStudentEvaluation: typeof writeStudentEvaluation = (classId, ...rest) => {
     if (entryLocked) {
       toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
@@ -73,6 +196,15 @@ function PorPor6Content() {
     if (canEditClassRecord(classId)) return writeStudentEvaluation(classId, ...rest);
     toast.warn('แก้ไขผลประเมินได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น');
   };
+  const updateStudentEvaluationsBatch: typeof writeStudentEvaluationsBatch = items => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    const allowed = items.filter(it => canEditClassRecord(it.classId));
+    if (allowed.length) writeStudentEvaluationsBatch(allowed);
+    else toast.warn('แก้ไขผลประเมินได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น');
+  };
   const updateStudentActivities: typeof writeStudentActivities = (classId, ...rest) => {
     if (entryLocked) {
       toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
@@ -80,13 +212,37 @@ function PorPor6Content() {
     }
     if (canEditClassRecord(classId)) return writeStudentActivities(classId, ...rest);
   };
+  const updateStudentActivitiesBatch: typeof writeStudentActivitiesBatch = items => {
+    if (entryLocked) {
+      toast.warn(closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : 'กำลังโหลดคะแนนจากระบบ — รอสักครู่');
+      return;
+    }
+    const allowed = items.filter(it => canEditClassRecord(it.classId));
+    if (allowed.length) writeStudentActivitiesBatch(allowed);
+    else toast.warn('แก้ไขกิจกรรมได้เฉพาะห้องที่ท่านเป็นครูประจำชั้น');
+  };
   const [showActivities, setShowActivities] = useState(false);
+  const [showPrePrintCheck, setShowPrePrintCheck] = useState(false);
+  const [showCommentsPanel, setShowCommentsPanel] = useState(false);
+  const [bulkCompLevel, setBulkCompLevel] = useState<'ดีเยี่ยม' | 'ดี' | 'ผ่าน'>('ดีเยี่ยม');
+  const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLogEntry[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string>('m1');
   const [semesterLabel, setSemesterLabel] = useState<string>(() =>
     defaultSemesterForDate() === '2' ? 'เทอม 2/2569' : 'เทอม 1/2569 (ปัจจุบัน)'
   );
   const [search, setSearch] = useState<string>('');
   const [rowsLimit, setRowsLimit] = useState<number>(50);
+
+  // Read behavior_logs for Smart Homeroom Comments (read-only)
+  useEffect(() => {
+    return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
+      if (snap.exists() && Array.isArray(snap.data()?.logs)) {
+        setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
+      }
+    }, err => {
+      console.error('Failed to load behavior_logs for PorPor6:', err);
+    });
+  }, []);
 
   // Modal / Print states
   const [inspectStudentCode, setInspectStudentCode] = useState<string | null>(null);
@@ -109,8 +265,8 @@ function PorPor6Content() {
   }, [printMode]);
 
   const rawCurrentClass = useMemo(
-    () => classesData.find(c => c.classId === selectedClassId) || classesData[0],
-    [classesData, selectedClassId]
+    () => myClasses.find(c => c.classId === selectedClassId) || myClasses[0] || classesData[0],
+    [myClasses, classesData, selectedClassId]
   );
 
   const selectedTerm: '1' | '2' | 'all' = semesterLabel.includes('ตลอดปี')
@@ -133,11 +289,6 @@ function PorPor6Content() {
     };
   }, [rawCurrentClass, selectedTerm]);
 
-  // open on a class this teacher works with
-  useEffect(() => {
-    if (!staffScope.isAdmin && myClasses.length && !myClasses.some(c => c.classId === selectedClassId)) setSelectedClassId(myClasses[0].classId);
-  }, [staffScope, myClasses, selectedClassId]);
-
   const ranksMap = useMemo(
     () => calculateClassRanks(currentClass.students, currentClass.subjects),
     [currentClass]
@@ -155,6 +306,170 @@ function PorPor6Content() {
     () => currentClass.students.find(s => s.code === inspectStudentCode) || null,
     [currentClass.students, inspectStudentCode]
   );
+
+  // Pre-Print Completeness Checker summary
+  const completeness = useMemo(() => {
+    const scheme = scoreScheme(currentClass.level);
+    const actCodes = currentClass.activities.map(a => a.code);
+    const missingScoreSubjects: Array<{ code: string; name: string; teacher: string; missingCount: number }> = [];
+    const missingTraitSubjects: Array<{ code: string; name: string; missingCount: number }> = [];
+
+    for (const subj of currentClass.subjects) {
+      let missScore = 0;
+      let missTrait = 0;
+      for (const st of currentClass.students) {
+        const sc = st.scores[subj.code];
+        const hasScore = scheme.yearly
+          ? !!sc && (sc.coursework > 0 || sc.finalExam > 0 || sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined || sc.grade !== '')
+          : !!sc && sc.grade !== '';
+        if (!hasScore) missScore += 1;
+        if (!sc || sc.traitScore === undefined || sc.readThinkScore === undefined) missTrait += 1;
+      }
+      if (missScore > 0) missingScoreSubjects.push({ code: subj.code, name: subj.name, teacher: subj.teacher, missingCount: missScore });
+      if (missTrait > 0) missingTraitSubjects.push({ code: subj.code, name: subj.name, missingCount: missTrait });
+    }
+
+    const missingActivityStudents: string[] = [];
+    const failedActivityStudents: string[] = [];
+    const missingBirthDateStudents: string[] = [];
+    const missingCommentStudents: string[] = [];
+    const missingCompetencyStudents: string[] = [];
+    const commentField = selectedTerm === '2' ? 'homeroomComment2' : 'homeroomComment1';
+
+    for (const st of currentClass.students) {
+      const ov = activityOverall(st.activities, actCodes);
+      if (ov === null) missingActivityStudents.push(st.name);
+      else if (ov === 'ไม่ผ่าน') failedActivityStudents.push(st.name);
+
+      const bio = findStudentDetails(studentDetails, st.code, st.name);
+      if (!bio?.birthDate) missingBirthDateStudents.push(st.name);
+      if (!st[commentField]?.trim()) missingCommentStudents.push(st.name);
+      if (!effectiveCompetencyResult(st)) missingCompetencyStudents.push(st.name);
+    }
+
+    const issueCount =
+      missingScoreSubjects.length +
+      (missingActivityStudents.length > 0 ? 1 : 0) +
+      (missingBirthDateStudents.length > 0 ? 1 : 0) +
+      (missingCompetencyStudents.length > 0 ? 1 : 0);
+
+    return {
+      missingScoreSubjects,
+      missingTraitSubjects,
+      missingActivityStudents,
+      failedActivityStudents,
+      missingBirthDateStudents,
+      missingCommentStudents,
+      missingCompetencyStudents,
+      issueCount,
+    };
+  }, [currentClass, studentDetails, selectedTerm]);
+
+  // 1-Click: Summarize Trait & ReadThink from PorPor5 subjects (mode/median across subjects)
+  const summarizeTraitsFromPorPor5 = () => {
+    if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
+    if (!window.confirm(`สรุปผล "คุณลักษณะอันพึงประสงค์" และ "การอ่าน คิด วิเคราะห์ เขียน" จากคะแนนรายวิชาใน ปพ.5 ด้วยค่าฐานนิยม/มัธยฐานให้ทั้งห้อง (${currentClass.students.length} คน)?`)) return;
+    const batch: Array<{ classId: string; studentCode: string; patch: EvaluationPatch }> = [];
+    for (const st of currentClass.students) {
+      const traitNums: number[] = [];
+      const readNums: number[] = [];
+      for (const subj of currentClass.subjects) {
+        const sc = st.scores[subj.code];
+        if (!sc) continue;
+        const t = itemsLevel(sc.traitItems) ?? sc.traitScore;
+        const r = itemsLevel(sc.readItems) ?? sc.readThinkScore;
+        if (typeof t === 'number') traitNums.push(t);
+        if (typeof r === 'number') readNums.push(r);
+      }
+      const nextTrait = summarizeLevelsMode(traitNums);
+      const nextRead = summarizeLevelsMode(readNums);
+      if (nextTrait || nextRead) {
+        batch.push({
+          classId: currentClass.classId,
+          studentCode: st.code,
+          patch: {
+            ...(nextTrait ? { traitResult: nextTrait } : {}),
+            ...(nextRead ? { readThinkResult: nextRead } : {}),
+          },
+        });
+      }
+    }
+    if (!batch.length) {
+      toast.info('ยังไม่พบคะแนนคุณลักษณะฯ / อ่านคิดฯ รายวิชาใน ปพ.5 ของห้องนี้');
+      return;
+    }
+    updateStudentEvaluationsBatch(batch);
+    toast.success(`สรุปคุณลักษณะฯ & อ่านคิดฯ จาก ปพ.5 เข้า ปพ.6 แล้ว ${batch.length} คน`);
+  };
+
+  // 1-Click: Auto-fill Homeroom Teacher Comments for the whole class
+  const autoFillHomeroomComments = (overwriteAll: boolean) => {
+    if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
+    const termKey: 'homeroomComment1' | 'homeroomComment2' = selectedTerm === '2' ? 'homeroomComment2' : 'homeroomComment1';
+    const termTxt = selectedTerm === '2' ? 'ระหว่างเรียน 2' : 'ระหว่างเรียน 1';
+    const targets = overwriteAll
+      ? currentClass.students
+      : currentClass.students.filter(st => !st[termKey]?.trim());
+    if (!targets.length) {
+      toast.info(`นักเรียนทุกคนมีความคิดเห็นครูประจำชั้น (${termTxt}) ครบแล้ว`);
+      return;
+    }
+    if (!window.confirm(`${overwriteAll ? 'สร้างใหม่ทับทั้งห้อง' : 'เติมเฉพาะคนที่ยังว่าง'} ความคิดเห็นครูประจำชั้น (${termTxt}) จาก GPA + เวลาเรียน + ความประพฤติ จำนวน ${targets.length} คน?`)) return;
+
+    const batch: Array<{ classId: string; studentCode: string; patch: EvaluationPatch }> = targets.map(st => {
+      const gpaInfo = calculateStudentGPA(st, currentClass.subjects, true);
+      const stLogs = behaviorLogs.filter(l => l.studentCode === st.code);
+      const net = 100
+        + stLogs.filter(l => l.type === 'add').reduce((s, l) => s + l.points, 0)
+        - stLogs.filter(l => l.type === 'deduct').reduce((s, l) => s + l.points, 0);
+      const comment = generateHomeroomComment(st, currentClass, gpaInfo, net);
+      return {
+        classId: currentClass.classId,
+        studentCode: st.code,
+        patch: { [termKey]: comment },
+      };
+    });
+    updateStudentEvaluationsBatch(batch);
+    setShowCommentsPanel(true);
+    toast.success(`เติมความคิดเห็นครูประจำชั้น (${termTxt}) อัตโนมัติแล้ว ${batch.length} คน — แก้ไขรายคนได้ด้านล่าง`);
+  };
+
+  // 1-Click: Bulk fill 5 Competencies for the whole class
+  const bulkFillCompetencies = () => {
+    if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
+    if (!window.confirm(`ติ๊กผ่านครบทั้ง 5 สมรรถนะสำคัญ (ระดับ "${bulkCompLevel}") ให้นักเรียนทั้งห้อง (${currentClass.students.length} คน)?`)) return;
+    const batch = currentClass.students.map(st => ({
+      classId: currentClass.classId,
+      studentCode: st.code,
+      patch: {
+        competencies: COMPETENCY_ITEMS.map(() => true),
+        competencyResult: bulkCompLevel,
+      } as EvaluationPatch,
+    }));
+    updateStudentEvaluationsBatch(batch);
+    toast.success(`บันทึกสมรรถนะสำคัญ 5 ด้าน (${bulkCompLevel}) ทั้งห้องแล้ว`);
+  };
+
+  if (!staffScope.isAdmin && myClasses.length === 0) {
+    return (
+      <SmartSchoolLayout pageTitle="ระบบบริหารจัดการโรงเรียน">
+        <div style={{
+          background: '#FFFFFF', borderRadius: 16, border: '1px solid #E2E8F0',
+          maxWidth: 560, margin: '28px auto', padding: '32px 24px', textAlign: 'center',
+          boxShadow: '0 4px 16px rgba(15,23,42,0.04)',
+        }}>
+          <div style={{ fontSize: '2.2rem', marginBottom: 8 }}>📄</div>
+          <h2 style={{ margin: '0 0 8px', fontSize: '1.12rem', fontWeight: 900, color: '#0F172A' }}>
+            ยังไม่มีห้องเรียน ป.1–ม.3 ที่ท่านรับผิดชอบ
+          </h2>
+          <p style={{ margin: 0, fontSize: '0.88rem', color: '#475569', lineHeight: 1.65 }}>
+            หน้านี้แสดงเฉพาะชั้นเรียน ป.1–ม.3 ที่ท่านเป็นครูประจำชั้นหรือมีรายวิชาที่สอน
+            สำหรับครูปฐมวัย (อ.2–อ.3) ไม่ได้ใช้แบบรายงาน ปพ.6 หากท่านเป็นครูประจำชั้น ป.1–ม.3 แต่ยังไม่เห็นห้องเรียน กรุณาแจ้งผู้ดูแลระบบตรวจสอบรายชื่อครูประจำชั้น
+          </p>
+        </div>
+      </SmartSchoolLayout>
+    );
+  }
 
   const triggerSinglePrint = (code: string) => {
     setPrintStudentCode(code);
@@ -299,7 +614,7 @@ function PorPor6Content() {
                   key={st.code}
                   classData={currentClass}
                   student={st}
-                  rankInfo={ranksMap[st.code] || { rank: idx + 1, total: currentClass.students.length, gpa: 0 }}
+                  rankInfo={ranksMap[st.code] || { rank: idx + 1, total: currentClass.students.length, gpa: 0, hasGrades: false }}
                   isLast={idx === targetStudents.length - 1}
                 />
               ) : (
@@ -307,7 +622,7 @@ function PorPor6Content() {
                   key={st.code}
                   classData={currentClass}
                   student={st}
-                  rankInfo={ranksMap[st.code] || { rank: idx + 1, total: currentClass.students.length, gpa: 0 }}
+                  rankInfo={ranksMap[st.code] || { rank: idx + 1, total: currentClass.students.length, gpa: 0, hasGrades: false }}
                   variant={formTemplate === 'elective' ? 'elective' : 'core'}
                   isLast={idx === targetStudents.length - 1}
                 />
@@ -355,9 +670,13 @@ function PorPor6Content() {
                       }
                     }
                   });
-                  let updated = 0;
                   let failCount = 0;
                   const clubActCode = currentClass.activities.find(a => a.name.includes('ชุมนุม'))?.code;
+                  if (!clubActCode) {
+                    toast.warn(`ไม่พบรหัสกิจกรรมชุมนุมในโครงสร้างชั้น ${currentClass.shortName}`);
+                    return;
+                  }
+                  const batchItems: Array<{ classId: string; studentCode: string; activities: Record<string, ActivityMark> }> = [];
                   for (const st of currentClass.students) {
                     const rs = rosterClass?.students.find(r => r.code === st.code || r.name.trim() === st.name.trim());
                     const studentRef = { id: rs?.id || st.code, code: st.code, name: st.name };
@@ -368,34 +687,29 @@ function PorPor6Content() {
                       (!!st.code && e.codeSuffix === studentCodeOf(st.code))
                     );
                     if (!matched.length) continue;
-                    // If any club evaluation marks มผ, the student fails that activity
-                    const res: 'ผ' | 'มผ' = matched.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
+                    // If any club evaluation marks มผ, the student fails that activity; overall activityResult follows activityOverall()
+                    const res: ActivityMark = matched.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
                     if (res === 'มผ') failCount += 1;
-                    if (clubActCode) {
-                      updateStudentActivities(currentClass.classId, st.code, {
+                    batchItems.push({
+                      classId: currentClass.classId,
+                      studentCode: st.code,
+                      activities: {
                         ...(st.activities || {}),
                         [clubActCode]: res,
-                      });
-                    }
-                    updateStudentEvaluation(
-                      currentClass.classId,
-                      st.code,
-                      st.traitResult,
-                      st.readThinkResult,
-                      res === 'มผ' ? 'ไม่ผ่าน' : 'ผ่าน'
-                    );
-                    updated += 1;
+                      },
+                    });
                   }
-                  if (updated > 0) {
+                  if (batchItems.length > 0) {
+                    updateStudentActivitiesBatch(batchItems);
                     toast.success(
-                      `ซิงค์ผลกิจกรรมชุมนุมเข้าใบ ปพ.6 สำเร็จ ${updated} คน` +
-                      (failCount > 0 ? ` (ไม่ผ่าน/มผ ${failCount} คน)` : ' (ผ่านทั้งหมด)')
+                      `ซิงค์ผลกิจกรรมชุมนุมเข้าใบ ปพ.6 สำเร็จ ${batchItems.length} คน (บันทึกครั้งเดียว)` +
+                      (failCount > 0 ? ` · ไม่ผ่าน/มผ ${failCount} คน` : ' · ผ่านทั้งหมด')
                     );
                   } else {
                     toast.info(`ยังไม่มีผลการประเมินชุมนุมที่ตรงกับนักเรียนชั้น ${currentClass.shortName}/1`);
                   }
-                } catch (err: any) {
-                  toast.error('ซิงค์ผลชุมนุมไม่สำเร็จ: ' + (err?.message || err));
+                } catch (err: unknown) {
+                  toast.error('ซิงค์ผลชุมนุมไม่สำเร็จ: ' + (err instanceof Error ? err.message : String(err)));
                 }
               }}
               style={{
@@ -458,7 +772,7 @@ function PorPor6Content() {
               🏫 เลือกห้องเรียน
             </label>
             <select
-              value={selectedClassId}
+              value={rawCurrentClass.classId}
               onChange={e => setSelectedClassId(e.target.value)}
               style={selectStyle}
             >
@@ -471,10 +785,130 @@ function PorPor6Content() {
           </div>
         </div>
 
+        {/* Pre-Print Completeness Checker & Workload Shortcuts */}
+        <div style={{
+          background: '#F0F9FF', border: '1px solid #BAE6FD', borderRadius: 14,
+          padding: '12px 16px', marginBottom: 14,
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 800, color: '#0369A1', fontSize: '0.84rem' }}>
+            <Sparkles size={16} /> ⚡ เครื่องมือลดภาระงานครูประจำชั้น (ปพ.6):
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setShowPrePrintCheck(v => !v)}
+              aria-expanded={showPrePrintCheck}
+              style={{
+                background: completeness.issueCount > 0 ? '#FFFBEB' : '#ECFDF5',
+                color: completeness.issueCount > 0 ? '#92400E' : '#047857',
+                border: `1.5px solid ${completeness.issueCount > 0 ? '#F59E0B' : '#34D399'}`,
+                borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                display: 'inline-flex', alignItems: 'center', gap: 6,
+              }}
+            >
+              <ClipboardCheck size={14} /> 🔍 ตรวจความครบถ้วนก่อนพิมพ์ ปพ.6
+              <span style={{
+                background: completeness.issueCount > 0 ? '#D97706' : '#059669',
+                color: 'white', borderRadius: 99, padding: '1px 7px', fontSize: '0.72rem',
+              }}>
+                {completeness.issueCount > 0 ? `พบ ${completeness.issueCount} จุด` : 'ครบ'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+              onClick={summarizeTraitsFromPorPor5}
+              style={{
+                background: '#0284C7', color: 'white', border: 'none',
+                borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.8rem',
+                cursor: entryLocked || !canEditClassRecord(currentClass.classId) ? 'not-allowed' : 'pointer',
+                opacity: entryLocked || !canEditClassRecord(currentClass.classId) ? 0.5 : 1,
+              }}
+            >
+              📊 สรุปคุณลักษณะฯ & อ่านคิดฯ จาก ปพ.5 ทั้งห้อง
+            </button>
+            <button
+              type="button"
+              disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+              onClick={() => autoFillHomeroomComments(false)}
+              style={{
+                background: '#7C3AED', color: 'white', border: 'none',
+                borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.8rem',
+                cursor: entryLocked || !canEditClassRecord(currentClass.classId) ? 'not-allowed' : 'pointer',
+                opacity: entryLocked || !canEditClassRecord(currentClass.classId) ? 0.5 : 1,
+              }}
+            >
+              ✨ เติมความเห็นครูอัตโนมัติทั้งห้อง
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Pre-Print Completeness Checker Panel */}
+        {showPrePrintCheck && (
+          <div style={{
+            background: '#FFFFFF', borderRadius: 14, border: '1.5px solid #F59E0B',
+            padding: '14px 18px', marginBottom: 16, boxShadow: '0 4px 14px rgba(245,158,11,0.08)',
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div style={{ fontWeight: 900, fontSize: '0.96rem', color: '#0F172A', display: 'flex', alignItems: 'center', gap: 6 }}>
+                {completeness.issueCount > 0 ? <AlertTriangle size={18} color="#D97706" /> : <CheckCircle2 size={18} color="#059669" />}
+                ผลการตรวจความครบถ้วนก่อนพิมพ์ ปพ.6 — ชั้น {currentClass.shortName}/1 ({semesterLabel})
+              </div>
+              <button type="button" onClick={() => setShowPrePrintCheck(false)} style={{ background: 'none', border: 'none', color: '#64748B', fontWeight: 800, cursor: 'pointer' }}>ปิด ✕</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, fontSize: '0.82rem' }}>
+              <div style={{ background: '#F8FAFC', borderRadius: 10, padding: 12, border: '1px solid #E2E8F0' }}>
+                <div style={{ fontWeight: 900, color: completeness.missingScoreSubjects.length ? '#B45309' : '#15803D', marginBottom: 6 }}>
+                  1. คะแนนรายวิชา ({completeness.missingScoreSubjects.length === 0 ? 'ครบทุกวิชา ✓' : `ยังไม่ครบ ${completeness.missingScoreSubjects.length} วิชา`})
+                </div>
+                {completeness.missingScoreSubjects.length === 0 ? (
+                  <div style={{ color: '#475569' }}>บันทึกคะแนนครบทุกวิชาแล้ว</div>
+                ) : (
+                  <ul style={{ margin: 0, paddingLeft: 16, color: '#334155', lineHeight: 1.55 }}>
+                    {completeness.missingScoreSubjects.slice(0, 6).map(s => (
+                      <li key={s.code}><b>{s.code}</b> {s.name} — ขาด {s.missingCount} คน ({s.teacher})</li>
+                    ))}
+                    {completeness.missingScoreSubjects.length > 6 && <li>และอีก {completeness.missingScoreSubjects.length - 6} วิชา…</li>}
+                  </ul>
+                )}
+              </div>
+
+              <div style={{ background: '#F8FAFC', borderRadius: 10, padding: 12, border: '1px solid #E2E8F0' }}>
+                <div style={{ fontWeight: 900, color: completeness.missingActivityStudents.length || completeness.failedActivityStudents.length ? '#B45309' : '#15803D', marginBottom: 6 }}>
+                  2. กิจกรรมพัฒนาผู้เรียน & สมรรถนะ 5 ด้าน
+                </div>
+                <div style={{ color: '#334155', lineHeight: 1.6 }}>
+                  <div>• กิจกรรมยังไม่ครบ 4 กิจกรรม: <b>{completeness.missingActivityStudents.length}</b> คน</div>
+                  {completeness.failedActivityStudents.length > 0 && (
+                    <div style={{ color: '#DC2626' }}>• กิจกรรมไม่ผ่าน (มผ): <b>{completeness.failedActivityStudents.length}</b> คน</div>
+                  )}
+                  <div>• สมรรถนะ 5 ด้านยังไม่บันทึก: <b>{completeness.missingCompetencyStudents.length}</b> คน</div>
+                  <div>• ความคิดเห็นครูยังไม่กรอก: <b>{completeness.missingCommentStudents.length}</b> คน</div>
+                </div>
+              </div>
+
+              <div style={{ background: '#F8FAFC', borderRadius: 10, padding: 12, border: '1px solid #E2E8F0' }}>
+                <div style={{ fontWeight: 900, color: completeness.missingBirthDateStudents.length ? '#DC2626' : '#15803D', marginBottom: 6 }}>
+                  3. วันเดือนปีเกิดนักเรียน ({completeness.missingBirthDateStudents.length === 0 ? 'ครบทุกคน ✓' : `ขาด ${completeness.missingBirthDateStudents.length} คน`})
+                </div>
+                {completeness.missingBirthDateStudents.length === 0 ? (
+                  <div style={{ color: '#475569' }}>มีข้อมูลวันเกิดครบทุกคน พร้อมพิมพ์และประกาศผล /results</div>
+                ) : (
+                  <div style={{ color: '#991B1B', lineHeight: 1.55 }}>
+                    ยังไม่พบวันเกิดในทะเบียน: {completeness.missingBirthDateStudents.slice(0, 5).join(', ')}
+                    {completeness.missingBirthDateStudents.length > 5 && ` และอีก ${completeness.missingBirthDateStudents.length - 5} คน`}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* กิจกรรมพัฒนาผู้เรียน ผ / มผ (SGS) */}
-        <div style={{ background: 'white', borderRadius: 14, border: '1px solid #E2E8F0', marginBottom: 16, overflow: 'hidden' }}>
+        <div style={{ background: 'white', borderRadius: 14, border: '1px solid #E2E8F0', marginBottom: 14, overflow: 'hidden' }}>
           <button type="button" onClick={() => setShowActivities(v => !v)} aria-expanded={showActivities}
-            style={{ width: '100%', textAlign: 'left', border: 'none', background: 'white', padding: '12px 16px', fontWeight: 900, fontSize: '1rem', cursor: 'pointer', color: '#0F172A' }}>
+            style={{ width: '100%', textAlign: 'left', border: 'none', background: 'white', padding: '12px 16px', fontWeight: 900, fontSize: '0.98rem', cursor: 'pointer', color: '#0F172A' }}>
             {showActivities ? '▾' : '▸'} บันทึกผลกิจกรรมพัฒนาผู้เรียน (ผ / มผ) — ชั้น {currentClass.shortName}
           </button>
           {showActivities && (
@@ -482,8 +916,67 @@ function PorPor6Content() {
               {!scoresLoaded && <div role="status" style={{ background: '#E0F2FE', color: '#075985', borderRadius: 8, padding: '8px 12px', marginBottom: 8, fontWeight: 700 }}>กำลังโหลดคะแนนจากระบบ… กรอกได้เมื่อโหลดเสร็จ</div>}
               {closedByRegistrar && <div role="status" style={{ background: '#FEF3C7', color: '#78350F', borderRadius: 8, padding: '8px 12px', marginBottom: 8, fontWeight: 700 }}>งานทะเบียนปิดการบันทึกผลแล้ว — แก้ไขไม่ได้</div>}
               {!canEditClassRecord(currentClass.classId) && <div role="status" style={{ background: '#FEF3C7', color: '#78350F', borderRadius: 8, padding: '8px 12px', marginBottom: 8, fontWeight: 700 }}>🔒 บันทึกได้เฉพาะครูประจำชั้น {currentClass.shortName}</div>}
-              <ActivityGrid classData={currentClass} locked={entryLocked || !canEditClassRecord(currentClass.classId)}
-                onSave={(code, activities) => updateStudentActivities(currentClass.classId, code, activities)} />
+              <ActivityGrid
+                classData={currentClass}
+                locked={entryLocked || !canEditClassRecord(currentClass.classId)}
+                onSave={(code, activities) => updateStudentActivities(currentClass.classId, code, activities)}
+                onBatchSave={items => updateStudentActivitiesBatch(items.map(it => ({ classId: currentClass.classId, studentCode: it.studentCode, activities: it.activities })))}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* ความคิดเห็นครูประจำชั้น & สมรรถนะสำคัญ 5 ด้าน (สำหรับพิมพ์แผ่นที่ 1–2 ปพ.6) */}
+        <div style={{ background: 'white', borderRadius: 14, border: '1px solid #E2E8F0', marginBottom: 16, overflow: 'hidden' }}>
+          <button type="button" onClick={() => setShowCommentsPanel(v => !v)} aria-expanded={showCommentsPanel}
+            style={{ width: '100%', textAlign: 'left', border: 'none', background: 'white', padding: '12px 16px', fontWeight: 900, fontSize: '0.98rem', cursor: 'pointer', color: '#0F172A' }}>
+            {showCommentsPanel ? '▾' : '▸'} ความคิดเห็นครูประจำชั้น & สมรรถนะสำคัญ 5 ด้าน (พิมพ์ลงแผ่นที่ 1–2 ปพ.6) — ชั้น {currentClass.shortName}
+          </button>
+          {showCommentsPanel && (
+            <div style={{ padding: '0 14px 14px' }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10, padding: '8px 12px', background: '#F8FAFC', borderRadius: 10, border: '1px solid #E2E8F0' }}>
+                <button
+                  type="button"
+                  disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+                  onClick={() => autoFillHomeroomComments(false)}
+                  style={{ background: '#7C3AED', color: 'white', border: 'none', borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  ✨ เติมความเห็นอัตโนมัติ (เฉพาะที่ว่าง)
+                </button>
+                <button
+                  type="button"
+                  disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+                  onClick={() => autoFillHomeroomComments(true)}
+                  style={{ background: 'white', color: '#6D28D9', border: '1px solid #C4B5FD', borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  ↻ สร้างความเห็นใหม่ทั้งห้อง
+                </button>
+                <span style={{ borderLeft: '1px solid #CBD5E1', height: 22 }} />
+                <select
+                  value={bulkCompLevel}
+                  onChange={e => setBulkCompLevel(e.target.value as 'ดีเยี่ยม' | 'ดี' | 'ผ่าน')}
+                  disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+                  style={{ padding: '5px 8px', borderRadius: 8, border: '1px solid #CBD5E1', fontWeight: 800, fontSize: '0.78rem' }}
+                >
+                  <option value="ดีเยี่ยม">สมรรถนะ: ดีเยี่ยม</option>
+                  <option value="ดี">สมรรถนะ: ดี</option>
+                  <option value="ผ่าน">สมรรถนะ: ผ่าน</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={entryLocked || !canEditClassRecord(currentClass.classId)}
+                  onClick={bulkFillCompetencies}
+                  style={{ background: '#059669', color: 'white', border: 'none', borderRadius: 8, padding: '6px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  ✓ ติ๊กสมรรถนะ 5 ด้านผ่านครบทั้งห้อง
+                </button>
+              </div>
+              <HomeroomExtrasTable
+                classData={currentClass}
+                term={selectedTerm === '2' ? 2 : 1}
+                locked={entryLocked || !canEditClassRecord(currentClass.classId)}
+                onSaveStudent={(studentCode, patch) => updateStudentEvaluationsBatch([{ classId: currentClass.classId, studentCode, patch }])}
+              />
             </div>
           )}
         </div>
@@ -752,8 +1245,14 @@ function PorPor6Content() {
           onUpdateScore={(subjCode, patch) =>
             updateStudentScore(currentClass.classId, inspectStudent.code, subjCode, patch)
           }
+          onBatchUpdateScores={items =>
+            updateStudentScores(items.map(it => ({ classId: currentClass.classId, studentCode: inspectStudent.code, subjectCode: it.subjectCode, patch: it.patch })))
+          }
           onUpdateEval={(tr, rt, act) =>
             updateStudentEvaluation(currentClass.classId, inspectStudent.code, tr, rt, act)
+          }
+          onUpdateEvalPatch={patch =>
+            updateStudentEvaluationsBatch([{ classId: currentClass.classId, studentCode: inspectStudent.code, patch }])
           }
         />
       )}
@@ -775,18 +1274,18 @@ export function OfficialPorPor6Form({
 }: {
   classData: ClassAcademicData;
   student: AcademicStudentRecord;
-  rankInfo: { rank: number; total: number; gpa: number };
+  rankInfo: { rank: number; total: number; gpa: number; hasGrades?: boolean };
   variant: 'core' | 'elective';
   isLast: boolean;
 }) {
   const subjectsToShow = useMemo(() => {
     if (variant === 'elective') {
       return classData.subjects.filter(
-        s => s.type === 'เพิ่มเติม' || ['ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104'].includes(s.code)
+        s => s.type === 'เพิ่มเติม' || PORPOR6_EXCLUDED_TECH_CODES.includes(s.code)
       );
     }
     return classData.subjects.filter(
-      s => !['ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104'].includes(s.code)
+      s => !PORPOR6_EXCLUDED_TECH_CODES.includes(s.code)
     );
   }, [classData.subjects, variant]);
 
@@ -984,13 +1483,13 @@ export function OfficialPorPor6Form({
               <tr>
                 <td style={pSubTd}>ลำดับที่ในห้องเรียน</td>
                 <td colSpan={2} style={{ ...pSubTd, textAlign: 'center', fontWeight: 800 }}>
-                  {rankInfo.rank} / {rankInfo.total}
+                  {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
                 </td>
               </tr>
               <tr>
                 <td style={pSubTd}>ลำดับที่ในระดับชั้นเรียน</td>
                 <td colSpan={2} style={{ ...pSubTd, textAlign: 'center', fontWeight: 800 }}>
-                  {rankInfo.rank} / {rankInfo.total}
+                  {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
                 </td>
               </tr>
               <tr>
@@ -1083,12 +1582,12 @@ function KmdExcelPorPor6Form({
 }: {
   classData: ClassAcademicData;
   student: AcademicStudentRecord;
-  rankInfo: { rank: number; total: number; gpa: number };
+  rankInfo: { rank: number; total: number; gpa: number; hasGrades?: boolean };
   isLast: boolean;
 }) {
   const core12Subjects = useMemo(
     () => classData.subjects.filter(
-      s => !['ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104'].includes(s.code)
+      s => !PORPOR6_EXCLUDED_TECH_CODES.includes(s.code)
     ),
     [classData.subjects]
   );
@@ -1265,6 +1764,113 @@ function KmdExcelPorPor6Form({
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// Homeroom Comments & 5 Competencies Editor Table
+// ════════════════════════════════════════════════════════════════════════════
+function HomeroomExtrasTable({
+  classData,
+  term,
+  locked,
+  onSaveStudent,
+}: {
+  classData: ClassAcademicData;
+  term: 1 | 2;
+  locked: boolean;
+  onSaveStudent: (studentCode: string, patch: EvaluationPatch) => void;
+}) {
+  const commentKey: 'homeroomComment1' | 'homeroomComment2' = term === 2 ? 'homeroomComment2' : 'homeroomComment1';
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
+        <thead>
+          <tr style={{ background: '#1E293B', color: 'white' }}>
+            <th style={{ padding: '8px 6px', width: 44 }}>เลขที่</th>
+            <th style={{ padding: '8px 8px', textAlign: 'left', minWidth: 155 }}>ชื่อ-นามสกุล</th>
+            {COMPETENCY_SHORT.map((lbl, i) => (
+              <th key={lbl} style={{ padding: '8px 4px', width: 58 }} title={COMPETENCY_ITEMS[i]}>{lbl}</th>
+            ))}
+            <th style={{ padding: '8px 6px', width: 92 }}>สรุปสมรรถนะ</th>
+            <th style={{ padding: '8px 8px', textAlign: 'left', minWidth: 260 }}>ความคิดเห็นครูประจำชั้น (ระหว่างเรียน {term})</th>
+          </tr>
+        </thead>
+        <tbody>
+          {classData.students.map(st => {
+            const comps = Array.from({ length: COMPETENCY_ITEMS.length }, (_, i) => Boolean(st.competencies?.[i]));
+            const compRes = effectiveCompetencyResult(st) || '';
+            const draftKey = `${st.code}|${commentKey}`;
+            const commentVal = draftKey in commentDrafts ? commentDrafts[draftKey] : (st[commentKey] || '');
+            return (
+              <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
+                <td style={{ padding: '6px', textAlign: 'center', fontWeight: 800 }}>{st.no}</td>
+                <td style={{ padding: '6px 8px', fontWeight: 700, color: '#0F172A' }}>{st.name}</td>
+                {COMPETENCY_ITEMS.map((itemLabel, idx) => (
+                  <td key={itemLabel} style={{ padding: '6px 4px', textAlign: 'center' }}>
+                    <input
+                      type="checkbox"
+                      disabled={locked}
+                      checked={comps[idx]}
+                      aria-label={`${st.name} ${itemLabel}`}
+                      onChange={e => {
+                        const next = [...comps];
+                        next[idx] = e.target.checked;
+                        const passed = next.filter(Boolean).length;
+                        const autoRes: AcademicStudentRecord['competencyResult'] =
+                          passed >= 5 ? 'ดีเยี่ยม' : passed === 4 ? 'ดี' : passed === 3 ? 'ผ่าน' : 'ไม่ผ่าน';
+                        onSaveStudent(st.code, { competencies: next, competencyResult: autoRes });
+                      }}
+                    />
+                  </td>
+                ))}
+                <td style={{ padding: '6px 4px', textAlign: 'center' }}>
+                  <select
+                    disabled={locked}
+                    value={compRes}
+                    aria-label={`${st.name} ระดับสมรรถนะสำคัญ`}
+                    onChange={e => {
+                      if (!e.target.value) return;
+                      onSaveStudent(st.code, { competencyResult: e.target.value as AcademicStudentRecord['competencyResult'] });
+                    }}
+                    style={{ padding: '4px 6px', borderRadius: 6, border: '1px solid #CBD5E1', fontWeight: 800, fontSize: '0.78rem' }}
+                  >
+                    <option value="">-</option>
+                    <option value="ดีเยี่ยม">ดีเยี่ยม</option>
+                    <option value="ดี">ดี</option>
+                    <option value="ผ่าน">ผ่าน</option>
+                    <option value="ไม่ผ่าน">ไม่ผ่าน</option>
+                  </select>
+                </td>
+                <td style={{ padding: '6px 8px' }}>
+                  <textarea
+                    rows={2}
+                    disabled={locked}
+                    value={commentVal}
+                    placeholder="พิมพ์ความคิดเห็นครูประจำชั้น หรือกดปุ่มเติมอัตโนมัติด้านบน..."
+                    onChange={e => setCommentDrafts(prev => ({ ...prev, [draftKey]: e.target.value }))}
+                    onBlur={e => {
+                      const trimmed = e.target.value.trim();
+                      if (trimmed !== (st[commentKey] || '').trim()) {
+                        onSaveStudent(st.code, { [commentKey]: trimmed });
+                      }
+                      setCommentDrafts(prev => {
+                        const next = { ...prev };
+                        delete next[draftKey];
+                        return next;
+                      });
+                    }}
+                    style={{ width: '100%', padding: '5px 8px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.8rem', fontFamily: 'inherit', resize: 'vertical' }}
+                  />
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // Modal to Inspect & Edit Student Grades
 // ════════════════════════════════════════════════════════════════════════════
 function StudentGradeInspectModal({
@@ -1278,11 +1884,13 @@ function StudentGradeInspectModal({
   onClose,
   onPrint,
   onUpdateScore,
+  onBatchUpdateScores,
   onUpdateEval,
+  onUpdateEvalPatch,
 }: {
   classData: ClassAcademicData;
   student: AcademicStudentRecord;
-  rankInfo?: { rank: number; total: number; gpa: number };
+  rankInfo?: { rank: number; total: number; gpa: number; hasGrades?: boolean };
   entryLocked: boolean;
   closedByRegistrar: boolean;
   canEditEval: boolean;
@@ -1290,11 +1898,13 @@ function StudentGradeInspectModal({
   onClose: () => void;
   onPrint: () => void;
   onUpdateScore: (subjectCode: string, patch: ScorePatch) => void;
+  onBatchUpdateScores: (items: Array<{ subjectCode: string; patch: ScorePatch }>) => void;
   onUpdateEval: (
     traitResult: AcademicStudentRecord['traitResult'],
     readThinkResult: AcademicStudentRecord['readThinkResult'],
     activityResult: AcademicStudentRecord['activityResult']
   ) => void;
+  onUpdateEvalPatch: (patch: EvaluationPatch) => void;
 }) {
   const scheme = scoreScheme(classData.level);
   const [editMode, setEditMode] = useState(false);
@@ -1302,10 +1912,65 @@ function StudentGradeInspectModal({
   const gpaInfo = calculateStudentGPA(student, classData.subjects, true);
   const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
 
+  // Debounced input drafts (M6) so typing does not fire Firestore write on every keystroke
+  type ModalNumCol = 'attendedHours' | 'coursework' | 'finalExam' | 'term2Coursework' | 'term2FinalExam';
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const pendingRef = useRef<Map<string, ScorePatch>>(new Map());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushDrafts = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const entries = [...pendingRef.current.entries()];
+    if (!entries.length) return;
+    pendingRef.current.clear();
+    onBatchUpdateScores(entries.map(([subjectCode, patch]) => ({ subjectCode, patch })));
+    setDrafts({});
+  }, [onBatchUpdateScores]);
+
+  useEffect(() => () => { flushDrafts(); }, [flushDrafts]);
+
+  const queueNumEdit = (subjectCode: string, col: ModalNumCol, raw: string, max: number) => {
+    if (entryLocked) return;
+    const key = `${subjectCode}|${col}`;
+    setDrafts(prev => ({ ...prev, [key]: raw }));
+    const isTerm2 = col === 'term2Coursework' || col === 'term2FinalExam';
+    let parsed: number | null;
+    if (raw.trim() === '') {
+      parsed = isTerm2 ? null : 0;
+    } else {
+      const n = Number(raw);
+      if (Number.isNaN(n)) return;
+      parsed = clamp(n, max);
+    }
+    const cur = pendingRef.current.get(subjectCode) || {};
+    if (isTerm2) {
+      cur[col] = parsed;
+    } else if (parsed !== null) {
+      cur[col] = parsed;
+      if (col === 'attendedHours') cur.attendedHoursManual = true;
+    }
+    pendingRef.current.set(subjectCode, cur);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => { flushDrafts(); }, MODAL_DEBOUNCE_MS);
+  };
+
+  const handleClose = () => {
+    flushDrafts();
+    onClose();
+  };
+
+  const handlePrint = () => {
+    flushDrafts();
+    onPrint();
+  };
+
   return (
     <div
       className="no-print"
-      onClick={onClose}
+      onClick={handleClose}
       style={{
         position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.6)',
         backdropFilter: 'blur(4px)', zIndex: 999,
@@ -1316,7 +1981,7 @@ function StudentGradeInspectModal({
       <div
         onClick={e => e.stopPropagation()}
         style={{
-          background: '#FFFFFF', borderRadius: 18, maxWidth: 1040, width: '100%',
+          background: '#FFFFFF', borderRadius: 18, maxWidth: 1080, width: '100%',
           maxHeight: '90vh', display: 'flex', flexDirection: 'column',
           boxShadow: '0 25px 60px rgba(0,0,0,0.3)', overflow: 'hidden',
         }}
@@ -1338,7 +2003,11 @@ function StudentGradeInspectModal({
               type="button"
               disabled={entryLocked}
               title={closedByRegistrar ? 'งานทะเบียนปิดการบันทึกผลการเรียนแล้ว' : entryLocked ? 'กำลังโหลดคะแนนจากระบบ' : undefined}
-              onClick={() => { if (!entryLocked) setEditMode(m => !m); }}
+              onClick={() => {
+                if (entryLocked) return;
+                if (editMode) flushDrafts();
+                setEditMode(m => !m);
+              }}
               style={{
                 background: effectiveEditMode ? '#16A34A' : 'rgba(255,255,255,0.14)',
                 color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px',
@@ -1356,7 +2025,7 @@ function StudentGradeInspectModal({
             </button>
             <button
               type="button"
-              onClick={onPrint}
+              onClick={handlePrint}
               style={{
                 background: '#EF4444', color: 'white', border: 'none', borderRadius: 8,
                 padding: '8px 14px', fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
@@ -1367,7 +2036,7 @@ function StudentGradeInspectModal({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               style={{
                 background: 'rgba(255,255,255,0.1)', color: 'white', border: 'none',
                 borderRadius: 8, padding: '8px 12px', fontWeight: 800, cursor: 'pointer',
@@ -1408,7 +2077,7 @@ function StudentGradeInspectModal({
             </div>
             <div style={statBox}>
               <div style={statLbl}>ลำดับที่ในห้อง</div>
-              <div style={statVal}>{rankInfo ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}</div>
+              <div style={statVal}>{rankInfo?.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}</div>
             </div>
             <div style={statBox}>
               <div style={statLbl}>คุณลักษณะอันพึงประสงค์</div>
@@ -1416,7 +2085,7 @@ function StudentGradeInspectModal({
                 <select
                   disabled={entryLocked || !canEditEval}
                   value={student.traitResult}
-                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(e.target.value as any, student.readThinkResult, student.activityResult); }}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(e.target.value as AcademicStudentRecord['traitResult'], student.readThinkResult, student.activityResult); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ดีเยี่ยม">ดีเยี่ยม</option>
@@ -1434,7 +2103,7 @@ function StudentGradeInspectModal({
                 <select
                   disabled={entryLocked || !canEditEval}
                   value={student.readThinkResult}
-                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, e.target.value as any, student.activityResult); }}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, e.target.value as AcademicStudentRecord['readThinkResult'], student.activityResult); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ดีเยี่ยม">ดีเยี่ยม</option>
@@ -1452,7 +2121,7 @@ function StudentGradeInspectModal({
                 <select
                   disabled={entryLocked || !canEditEval}
                   value={student.activityResult}
-                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, student.readThinkResult, e.target.value as any); }}
+                  onChange={e => { if (!entryLocked && canEditEval) onUpdateEval(student.traitResult, student.readThinkResult, e.target.value as AcademicStudentRecord['activityResult']); }}
                   style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
                 >
                   <option value="ผ่าน">ผ่าน</option>
@@ -1460,6 +2129,29 @@ function StudentGradeInspectModal({
                 </select>
               ) : (
                 <div style={{ ...statVal, color: '#16A34A', fontSize: '1.05rem' }}>{student.activityResult}</div>
+              )}
+            </div>
+            <div style={statBox}>
+              <div style={statLbl}>สมรรถนะสำคัญ 5 ด้าน</div>
+              {effectiveEditMode && canEditEval ? (
+                <select
+                  disabled={entryLocked || !canEditEval}
+                  value={effectiveCompetencyResult(student) || ''}
+                  onChange={e => {
+                    if (!entryLocked && canEditEval && e.target.value) {
+                      onUpdateEvalPatch({ competencyResult: e.target.value as AcademicStudentRecord['competencyResult'] });
+                    }
+                  }}
+                  style={{ marginTop: 4, padding: '4px 8px', borderRadius: 6, fontWeight: 800 }}
+                >
+                  <option value="">-</option>
+                  <option value="ดีเยี่ยม">ดีเยี่ยม</option>
+                  <option value="ดี">ดี</option>
+                  <option value="ผ่าน">ผ่าน</option>
+                  <option value="ไม่ผ่าน">ไม่ผ่าน</option>
+                </select>
+              ) : (
+                <div style={{ ...statVal, color: '#0284C7', fontSize: '1.05rem' }}>{effectiveCompetencyResult(student) || '-'}</div>
               )}
             </div>
           </div>
@@ -1483,6 +2175,7 @@ function StudentGradeInspectModal({
                 )}
                 <th style={thStyle}>{scheme.yearly ? 'รวม' : 'รวม (100)'}</th>
                 <th style={thStyle}>เกรด</th>
+                <th style={thStyle}>สถานะพิเศษ</th>
                 <th style={thStyle}>คุณลักษณะ</th>
                 <th style={thStyle}>อ่านคิดฯ</th>
               </tr>
@@ -1495,7 +2188,12 @@ function StudentGradeInspectModal({
                 };
                 const rowEditable = effectiveEditMode && canEditSubject(subj.code);
                 const effGrade = effectiveGrade(sc);
+                const specialVal = sc.grade === 'ร' || sc.grade === 'มส' ? sc.grade : '';
                 const hasT2 = sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined;
+                const valOf = (col: ModalNumCol, fallback: number | string) => {
+                  const k = `${subj.code}|${col}`;
+                  return k in drafts ? drafts[k] : fallback;
+                };
                 return (
                   <tr key={subj.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                     <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 700 }}>{subj.code}</td>
@@ -1509,12 +2207,9 @@ function StudentGradeInspectModal({
                           disabled={entryLocked}
                           min={0}
                           max={subj.hours}
-                          value={sc.attendedHours}
-                          onChange={e => {
-                            if (entryLocked) return;
-                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), subj.hours);
-                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { attendedHours: v, attendedHoursManual: true });
-                          }}
+                          value={valOf('attendedHours', sc.attendedHours)}
+                          onChange={e => queueNumEdit(subj.code, 'attendedHours', e.target.value, subj.hours)}
+                          onBlur={() => flushDrafts()}
                           style={numInput}
                         />
                       ) : `${sc.attendedHours}/${subj.hours}`}
@@ -1526,12 +2221,9 @@ function StudentGradeInspectModal({
                           disabled={entryLocked}
                           min={0}
                           max={scheme.courseworkMax}
-                          value={sc.coursework}
-                          onChange={e => {
-                            if (entryLocked) return;
-                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), scheme.courseworkMax);
-                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { coursework: v });
-                          }}
+                          value={valOf('coursework', sc.coursework)}
+                          onChange={e => queueNumEdit(subj.code, 'coursework', e.target.value, scheme.courseworkMax)}
+                          onBlur={() => flushDrafts()}
                           style={numInput}
                         />
                       ) : sc.coursework}
@@ -1543,12 +2235,9 @@ function StudentGradeInspectModal({
                           disabled={entryLocked}
                           min={0}
                           max={scheme.finalMax}
-                          value={sc.finalExam}
-                          onChange={e => {
-                            if (entryLocked) return;
-                            const v = e.target.value === '' ? 0 : clamp(Number(e.target.value), scheme.finalMax);
-                            if (!Number.isNaN(v)) onUpdateScore(subj.code, { finalExam: v });
-                          }}
+                          value={valOf('finalExam', sc.finalExam)}
+                          onChange={e => queueNumEdit(subj.code, 'finalExam', e.target.value, scheme.finalMax)}
+                          onBlur={() => flushDrafts()}
                           style={numInput}
                         />
                       ) : sc.finalExam}
@@ -1562,16 +2251,9 @@ function StudentGradeInspectModal({
                               disabled={entryLocked}
                               min={0}
                               max={scheme.courseworkMax}
-                              value={sc.term2Coursework ?? ''}
-                              onChange={e => {
-                                if (entryLocked) return;
-                                if (e.target.value === '') {
-                                  onUpdateScore(subj.code, { term2Coursework: null });
-                                  return;
-                                }
-                                const v = clamp(Number(e.target.value), scheme.courseworkMax);
-                                if (!Number.isNaN(v)) onUpdateScore(subj.code, { term2Coursework: v });
-                              }}
+                              value={valOf('term2Coursework', sc.term2Coursework ?? '')}
+                              onChange={e => queueNumEdit(subj.code, 'term2Coursework', e.target.value, scheme.courseworkMax)}
+                              onBlur={() => flushDrafts()}
                               style={numInput}
                             />
                           ) : (sc.term2Coursework ?? '-')}
@@ -1583,16 +2265,9 @@ function StudentGradeInspectModal({
                               disabled={entryLocked}
                               min={0}
                               max={scheme.finalMax}
-                              value={sc.term2FinalExam ?? ''}
-                              onChange={e => {
-                                if (entryLocked) return;
-                                if (e.target.value === '') {
-                                  onUpdateScore(subj.code, { term2FinalExam: null });
-                                  return;
-                                }
-                                const v = clamp(Number(e.target.value), scheme.finalMax);
-                                if (!Number.isNaN(v)) onUpdateScore(subj.code, { term2FinalExam: v });
-                              }}
+                              value={valOf('term2FinalExam', sc.term2FinalExam ?? '')}
+                              onChange={e => queueNumEdit(subj.code, 'term2FinalExam', e.target.value, scheme.finalMax)}
+                              onBlur={() => flushDrafts()}
                               style={numInput}
                             />
                           ) : (sc.term2FinalExam ?? '-')}
@@ -1605,15 +2280,36 @@ function StudentGradeInspectModal({
                         <div style={{ fontSize: '0.68rem', color: '#64748B', fontWeight: 700 }}>/50</div>
                       )}
                     </td>
-                    <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 900, color: '#0284C7' }}>
+                    <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 900, color: effGrade === '0' || effGrade === 'ร' || effGrade === 'มส' ? '#DC2626' : effGrade ? '#0284C7' : '#64748B' }}>
                       {effGrade || (scheme.yearly ? 'รอภาค 2' : '-')}
                     </td>
                     <td style={{ ...tdStyle, textAlign: 'center' }}>
                       {rowEditable ? (
                         <select
                           disabled={entryLocked}
+                          value={specialVal}
+                          aria-label={`${subj.code} สถานะพิเศษ`}
+                          onChange={e => {
+                            flushDrafts();
+                            onUpdateScore(subj.code, { specialGrade: e.target.value || null });
+                          }}
+                          style={{ ...numInput, width: 70, color: specialVal ? '#DC2626' : '#475569' }}
+                        >
+                          <option value="">ปกติ</option>
+                          <option value="ร">ติด ร</option>
+                          <option value="มส">ติด มส</option>
+                        </select>
+                      ) : (specialVal || 'ปกติ')}
+                    </td>
+                    <td style={{ ...tdStyle, textAlign: 'center' }}>
+                      {rowEditable ? (
+                        <select
+                          disabled={entryLocked}
                           value={sc.traitScore}
-                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { traitScore: Number(e.target.value) }); }}
+                          onChange={e => {
+                            flushDrafts();
+                            if (!entryLocked) onUpdateScore(subj.code, { traitScore: Number(e.target.value) });
+                          }}
                           style={numInput}
                         >
                           {[3, 2, 1, 0].map(v => <option key={v} value={v}>{v}</option>)}
@@ -1625,7 +2321,10 @@ function StudentGradeInspectModal({
                         <select
                           disabled={entryLocked}
                           value={sc.readThinkScore}
-                          onChange={e => { if (!entryLocked) onUpdateScore(subj.code, { readThinkScore: Number(e.target.value) }); }}
+                          onChange={e => {
+                            flushDrafts();
+                            if (!entryLocked) onUpdateScore(subj.code, { readThinkScore: Number(e.target.value) });
+                          }}
                           style={numInput}
                         >
                           {[3, 2, 1, 0].map(v => <option key={v} value={v}>{v}</option>)}

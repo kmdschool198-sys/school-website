@@ -35,9 +35,11 @@ import {
 import {
   GoogleAuthProvider,
   getIdTokenResult,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -117,6 +119,7 @@ interface Highlight {
   imageType?: 'image' | 'pdf';
   buttonLink?: string;
   endDate?: string;
+  childMediaConsent?: boolean;
   order: number;
 }
 
@@ -149,6 +152,7 @@ interface StaffUser {
   name: string;
   role: StaffManageRole;
   active: boolean;
+  suppliesOfficer?: boolean;
   createdAt?: string;
   updatedAt?: string;
   updatedBy?: string;
@@ -166,7 +170,6 @@ const GLASS_CARD: React.CSSProperties = {
 const ADMIN_EMAILS = [
   import.meta.env.VITE_KMD_ADMIN_EMAIL,
   import.meta.env.VITE_KMD_SUPER_EMAIL,
-  import.meta.env.VITE_KMD_TEACHER_EMAIL,
   'adminkmd@web-site-kmd.firebaseapp.com',
   'jameskmd@web-site-kmd.firebaseapp.com',
 ].filter(Boolean) as string[];
@@ -291,7 +294,13 @@ function Admin() {
   const [newFacebookUrl, setNewFacebookUrl] = useState('');
   const [newWebsiteUrl, setNewWebsiteUrl] = useState('');
   const [newDocumentUrl, setNewDocumentUrl] = useState('');
-  const [childMediaConsentOk, setChildMediaConsentOk] = useState(true);
+  const [childMediaConsentOk, setChildMediaConsentOk] = useState(() => {
+    try {
+      return localStorage.getItem('kmd_child_media_consent_v1') === 'accepted';
+    } catch {
+      return false;
+    }
+  });
   const [bulkMediaConsentOk, setBulkMediaConsentOk] = useState(false);
   const [bulkImporting, setBulkImporting] = useState(false);
   const [bulkImportJson, setBulkImportJson] = useState('');
@@ -374,11 +383,43 @@ function Admin() {
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState<StaffManageRole>('teacher');
   const [staffActive, setStaffActive] = useState(true);
+  const [staffSuppliesOfficer, setStaffSuppliesOfficer] = useState(false);
   const [editingStaffEmail, setEditingStaffEmail] = useState<string | null>(null);
   const canManageUsers = canManageStaffUsers(currentStaff?.role);
 
   useEffect(() => {
     let alive = true;
+
+    getRedirectResult(auth)
+      .then(async result => {
+        if (!result?.user || !alive) return;
+        const access = await getAdminAccess(result.user);
+        if (!access.allowed) {
+          if (access.isStaff) {
+            if (alive) {
+              setIsLoggedIn(false);
+              setCurrentStaff(access.profile);
+            }
+            return;
+          }
+          await signOut(auth);
+          if (alive) {
+            setLoginError('อีเมล Google นี้ยังไม่ได้อยู่ในรายชื่อผู้ใช้ หรือ role ยังไม่ใช่ Owner/Admin/Editor');
+          }
+          return;
+        }
+        if (alive) {
+          setIsLoggedIn(true);
+          setCurrentStaff(access.profile);
+        }
+      })
+      .catch(error => {
+        console.error('Admin redirect sign-in completion failed', error);
+        if (alive) {
+          setLoginError(adminLoginErrorMessage(error, 'เข้าสู่ระบบด้วย Google ไม่สำเร็จ'));
+        }
+      });
+
     const unsubscribe = onAuthStateChanged(auth, async user => {
       setAuthChecking(true);
       try {
@@ -529,6 +570,7 @@ function Admin() {
             male,
             female,
             teacher: existing?.teacher || '',
+            teacherId: existing?.teacherId || '',
             note: existing?.note || ''
           };
         });
@@ -580,6 +622,7 @@ function Admin() {
           name: data.name || data.displayName || data.email || d.id,
           role: toManageRole(roleFromClaim(data.role)),
           active: data.active !== false,
+          suppliesOfficer: Boolean(data.suppliesOfficer),
           createdAt: data.createdAt,
           updatedAt: data.updatedAt,
           updatedBy: data.updatedBy,
@@ -600,6 +643,7 @@ function Admin() {
     setStaffName('');
     setStaffRole('teacher');
     setStaffActive(true);
+    setStaffSuppliesOfficer(false);
     setEditingStaffEmail(null);
   };
 
@@ -629,6 +673,7 @@ function Admin() {
         displayName: staffName.trim() || email,
         role: staffRole,
         active: staffActive,
+        suppliesOfficer: Boolean(staffSuppliesOfficer),
         updatedAt: now,
         updatedBy: currentStaff?.email || auth.currentUser?.email || '',
         ...(editingStaffEmail ? {} : { createdAt: now }),
@@ -649,6 +694,7 @@ function Admin() {
     setStaffName(user.name);
     setStaffRole(user.role);
     setStaffActive(user.active);
+    setStaffSuppliesOfficer(Boolean(user.suppliesOfficer));
   };
 
   const handleDeleteStaff = (email: string) => {
@@ -765,9 +811,9 @@ function Admin() {
   const handleGoogleLogin = async () => {
     setLoginError('');
     setLoading(true);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
     try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
       const credential = await signInWithPopup(auth, provider);
       const access = await getAdminAccess(credential.user);
       if (!access.allowed) {
@@ -782,7 +828,25 @@ function Admin() {
       }
       setIsLoggedIn(true);
       setCurrentStaff(access.profile);
-    } catch (error) {
+    } catch (error: unknown) {
+      const code =
+        typeof error === 'object' && error && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/cancelled-popup-request' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, provider);
+          return;
+        } catch (redirectErr) {
+          console.error('Admin Google redirect failed', redirectErr);
+          setLoginError(adminLoginErrorMessage(redirectErr, 'เข้าสู่ระบบด้วย Google ไม่สำเร็จ'));
+          return;
+        }
+      }
       console.error('Admin Google login failed', error);
       setLoginError(adminLoginErrorMessage(error, 'เข้าสู่ระบบด้วย Google ไม่สำเร็จ กรุณาเช็ก Google provider และ authorized domains ใน Firebase'));
     } finally {
@@ -808,6 +872,11 @@ function Admin() {
 
   const handleSubmitPost = async (e: FormEvent) => {
     e.preventDefault();
+    const hasMedia = [newImageUrl, newAlbumUrl, newTiktokUrl, newFacebookUrl].some(v => v.trim() !== '');
+    if (hasMedia && !childMediaConsentOk) {
+      showToast('กรุณาติ๊กยืนยันความยินยอม PDPA ก่อนเผยแพร่รูปภาพหรือสื่อสาธารณะ', 'error');
+      return;
+    }
     setLoading(true);
     try {
       const data: any = {
@@ -1059,6 +1128,10 @@ function Admin() {
 
   const handleSubmitHighlight = async (e: FormEvent) => {
     e.preventDefault();
+    if (hImg.trim() !== '' && !childMediaConsentOk) {
+      showToast('กรุณาติ๊กยืนยันความยินยอม PDPA ก่อนเผยแพร่รูปภาพบนหน้าแรก', 'error');
+      return;
+    }
     setLoading(true);
     try {
       const data = {
@@ -1071,6 +1144,7 @@ function Admin() {
         imageType: hImgType || 'image',
         buttonLink: hLink.trim(),
         endDate: hEnd,
+        childMediaConsent: Boolean(childMediaConsentOk),
         order: Number(hId ? highlights.find(x => x.id === hId)?.order ?? (highlights.length + 1) : (highlights.length + 1)) || 1
       };
       if (hId) {
@@ -2183,6 +2257,27 @@ function Admin() {
                     required
                   />
 
+                  <label className="small fw-bold mb-2">เลือกชื่อจากทะเบียนบุคลากร (แนะนำ — ชื่อตรงกับ ปพ.5/นิเทศ)</label>
+                  <select
+                    className="form-select mb-3"
+                    value={personnelList.find(p => normalizePersonName(p.name) === normalizePersonName(staffName))?.id || ''}
+                    onChange={e => {
+                      const picked = personnelList.find(p => p.id === e.target.value);
+                      if (!picked) return;
+                      setStaffName(picked.name);
+                      if (!editingStaffEmail && !staffEmail.trim() && picked.email) {
+                        setStaffEmail(picked.email);
+                      }
+                    }}
+                  >
+                    <option value="">-- เลือกจากทะเบียนบุคลากร หรือพิมพ์ชื่อเองด้านล่าง --</option>
+                    {personnelList.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}{p.position ? ` (${p.position})` : ''}
+                      </option>
+                    ))}
+                  </select>
+
                   <label className="small fw-bold mb-2">ชื่อที่แสดงในระบบ</label>
                   <input
                     type="text"
@@ -2199,7 +2294,7 @@ function Admin() {
                     ))}
                   </select>
 
-                  <label className="d-flex align-items-center gap-2 mb-4 small fw-bold" style={{ cursor: 'pointer' }}>
+                  <label className="d-flex align-items-center gap-2 mb-2 small fw-bold" style={{ cursor: 'pointer' }}>
                     <input
                       type="checkbox"
                       className="form-check-input m-0"
@@ -2207,6 +2302,16 @@ function Admin() {
                       onChange={e => setStaffActive(e.target.checked)}
                     />
                     เปิดใช้งานบัญชีนี้
+                  </label>
+
+                  <label className="d-flex align-items-center gap-2 mb-4 small fw-bold" style={{ cursor: 'pointer', color: '#0F766E' }}>
+                    <input
+                      type="checkbox"
+                      className="form-check-input m-0"
+                      checked={staffSuppliesOfficer}
+                      onChange={e => setStaffSuppliesOfficer(e.target.checked)}
+                    />
+                    📦 เจ้าหน้าที่พัสดุ (อนุมัติ/คุมคลังพัสดุได้)
                   </label>
 
                   <div className="d-flex gap-2">
@@ -2256,9 +2361,16 @@ function Admin() {
                               {user.updatedAt && <div className="small text-muted">อัปเดตล่าสุด {String(user.updatedAt).slice(0, 10)}</div>}
                             </td>
                             <td>
-                              <span className="badge" style={{ background: '#FFF7ED', color: '#C2410C', border: '1px solid #FED7AA' }}>
-                                {STAFF_ROLE_LABELS[user.role]}
-                              </span>
+                              <div className="d-flex flex-wrap gap-1">
+                                <span className="badge" style={{ background: '#FFF7ED', color: '#C2410C', border: '1px solid #FED7AA' }}>
+                                  {STAFF_ROLE_LABELS[user.role]}
+                                </span>
+                                {user.suppliesOfficer && (
+                                  <span className="badge" style={{ background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC' }}>
+                                    พัสดุ
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td>
                               <span className={`badge ${user.active ? 'bg-success' : 'bg-secondary'}`}>

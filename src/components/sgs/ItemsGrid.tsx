@@ -13,11 +13,12 @@ const BLOCKS: { key: ItemsKey; title: string; items: readonly string[]; fallback
   { key: 'readItems', title: 'การอ่าน คิด วิเคราะห์ และเขียน', items: READ_ITEMS, fallback: 'readThinkScore' },
 ];
 
-export default function ItemsGrid({ students, subjectCode, locked, onSave }: {
+export default function ItemsGrid({ students, subjectCode, locked, onSave, onBatchSave }: {
   students: AcademicStudentRecord[];
   subjectCode: string;
   locked: boolean;
   onSave: (studentCode: string, patch: Patch) => void;
+  onBatchSave?: (items: Array<{ studentCode: string; patch: Patch }>) => void;
 }) {
   const itemsOf = (st: AcademicStudentRecord, key: ItemsKey, count: number) =>
     Array.from({ length: count }, (_, i) => st.scores[subjectCode]?.[key]?.[i] ?? null);
@@ -30,7 +31,13 @@ export default function ItemsGrid({ students, subjectCode, locked, onSave }: {
 
   const setWholeClass = (key: ItemsKey, count: number, index: number, value: number | null) => {
     if (!window.confirm(`ตั้ง${value === null ? 'ค่าว่าง' : ` ระดับ ${value} (${LEVEL_LABELS[value]})`} ให้ทั้งห้องในข้อนี้?`)) return;
-    students.forEach(st => setItem(st, key, count, index, value));
+    const batch = students.map(st => {
+      const items = itemsOf(st, key, count);
+      items[index] = value;
+      return { studentCode: st.code, patch: { [key]: items } as Patch };
+    });
+    if (onBatchSave) onBatchSave(batch);
+    else batch.forEach(item => onSave(item.studentCode, item.patch));
   };
 
   const select = (value: number | null, onChange: (v: number | null) => void, label: string, bold = false) => (

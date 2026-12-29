@@ -149,8 +149,8 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
   }, [classStats, validAttendanceDocs]);
 
   const [yearStr, monStr] = month.split('-');
-  const yearNum = Number(yearStr);
-  const monthNum = Number(monStr);
+  const yearNum = Number(yearStr) || new Date().getFullYear();
+  const monthNum = Number(monStr) || 1;
 
   const exportCsv = () => {
     const rows = classStats.map(x => [
@@ -192,7 +192,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
             <div style={{ fontSize: '0.78rem', opacity: 0.9 }}>จัดเตรียมพิมพ์เสนอ ผอ. · {userName}</div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <input type="month" value={month} onChange={e => setMonth(e.target.value)} style={inp} />
+            <input type="month" value={month} onChange={e => e.target.value && setMonth(e.target.value)} style={inp} />
             <WordExportButton
               fileName={`รายงานสถิติประจำเดือน_${month}`}
               selector=".stats-print-doc"

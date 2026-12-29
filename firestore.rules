@@ -92,10 +92,10 @@ service cloud.firestore {
         );
     }
 
-    // SGS grading switch: teachers may write academic scores only while entry is open.
-    function isGradingEntryOpen() {
-      return !exists(/databases/$(database)/documents/config/grading_status_2569)
-        || get(/databases/$(database)/documents/config/grading_status_2569).data.entryOpen != false;
+    // SGS grading switch: teachers may write academic scores & plans only while entry is open for that year.
+    function isGradingEntryOpen(year) {
+      return !exists(/databases/$(database)/documents/config/$('grading_status_' + year))
+        || get(/databases/$(database)/documents/config/$('grading_status_' + year)).data.entryOpen != false;
     }
 
     function isStringBetween(value, min, max) {
@@ -218,13 +218,13 @@ service cloud.firestore {
               'daily_lunch',
               'daily_duty'
             ]
-            || documentId.matches('^assessment_plans_[0-9]{4}$')
             || (
               (
                 documentId.matches('^academic_scores_[0-9]{4}$')
                 || documentId.matches('^academic_data_[0-9]{4}$')
+                || documentId.matches('^assessment_plans_[0-9]{4}$')
               )
-              && isGradingEntryOpen()
+              && isGradingEntryOpen(documentId.split('_')[2])
             )
           )
         );
@@ -387,12 +387,10 @@ service cloud.firestore {
           && request.resource.data.createdByEmail == authEmail()
           && (!('approvalStatus' in resource.data) || resource.data.approvalStatus in ['draft', 'rejected'])
           && (!('approvalStatus' in request.resource.data) || request.resource.data.approvalStatus in ['draft', 'pending'])
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'approvedBy',
-            'approvedAt',
-            'approvalNote',
-            'syncedToInventory'
-          ])
+          && request.resource.data.get('approvalNote', '') == resource.data.get('approvalNote', '')
+          && request.resource.data.get('approvedBy', '') == resource.data.get('approvedBy', '')
+          && request.resource.data.get('approvedAt', '') == resource.data.get('approvedAt', '')
+          && request.resource.data.get('syncedToInventory', false) == resource.data.get('syncedToInventory', false)
         );
       allow delete: if isSuppliesManager()
         || (
@@ -438,8 +436,12 @@ service cloud.firestore {
             hasVerifiedAuthEmail()
             && request.resource.data.requesterEmail == authEmail()
             && request.resource.data.status == 'pending'
-            && (!('approvedBy' in request.resource.data) || request.resource.data.approvedBy == '')
+            && (!('approverName' in request.resource.data) || request.resource.data.approverName == '')
+            && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == '')
+            && (!('approverNote' in request.resource.data) || request.resource.data.approverNote == '')
+            && (!('linkedProcurementId' in request.resource.data) || request.resource.data.linkedProcurementId == '')
             && (!('deliveredBy' in request.resource.data) || request.resource.data.deliveredBy == '')
+            && (!('deliveredAt' in request.resource.data) || request.resource.data.deliveredAt == '')
             && (!('deliveryDocNo' in request.resource.data) || request.resource.data.deliveryDocNo == '')
           )
         );

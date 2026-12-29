@@ -4,13 +4,14 @@ import { db } from '../firebase';
 import {
   Wrench, Sun, Sunset, CheckCircle2, AlertTriangle, XCircle,
   Star, Plus, Trash2, Printer, Download, ExternalLink, Image as ImageIcon,
-  ClipboardCheck, Calendar as CalendarIcon,
+  ClipboardCheck, Calendar as CalendarIcon, Lock, CheckCheck,
 } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import QuickDate from '../components/QuickDate';
 import DriveImage from '../components/DriveImage';
-import { useTeacherAuth } from '../utils/teacherAuth';
+import { toast } from '../components/GlobalToast';
+import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
@@ -61,6 +62,13 @@ const AFTERNOON_PRESETS = [
   '🔒 ปิดหน้าต่าง ปิดไฟ-พัดลม และล็อกอาคารเรียนหลังเลิกเรียน',
 ];
 
+const EVAL_PRESET_COMMENTS: Record<'ตามคำสั่งครบถ้วน' | 'ทำได้บางส่วน' | 'ไม่ตรงตามคำสั่ง', string> = {
+  'ตามคำสั่งครบถ้วน': 'ปฏิบัติงานได้เรียบร้อย รวดเร็ว และครบถ้วนตามคำสั่งที่มอบหมายดีมาก',
+  'ทำได้บางส่วน': 'ปฏิบัติงานได้ตามคำสั่งบางส่วน ควรเก็บรายละเอียดเพิ่มเติมในจุดที่มอบหมาย',
+  'ไม่ตรงตามคำสั่ง': 'ยังปฏิบัติงานไม่ตรงตามคำสั่งที่มอบหมาย ให้ดำเนินการแก้ไขโดยด่วน',
+};
+const EVAL_PRESET_SET = new Set(Object.values(EVAL_PRESET_COMMENTS));
+
 export default function JanitorTaskPage() {
   const auth = useTeacherAuth();
   if (!auth.authed) {
@@ -71,17 +79,18 @@ export default function JanitorTaskPage() {
       />
     );
   }
-  return <JanitorTaskContent userName={auth.name} />;
+  return <JanitorTaskContent userName={auth.name} canEvaluate={canManageStaffUsers(auth.role)} />;
 }
 
-function JanitorTaskContent({ userName }: { userName: string }) {
+function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEvaluate: boolean }) {
   const [date, setDate] = useState<string>(todayIso());
   const [activeTab, setActiveTab] = useState<'daily' | 'history'>('daily');
   const [staffList, setStaffList] = useState<string[]>(['นักการภารโรงประจำโรงเรียน']);
   const [selectedStaff, setSelectedStaff] = useState<string>('นักการภารโรงประจำโรงเรียน');
+  const [weeklyStaffFilter, setWeeklyStaffFilter] = useState<'selected' | 'all'>('selected');
   const [morningPhotoInput, setMorningPhotoInput] = useState<string>('');
   const [afternoonPhotoInput, setAfternoonPhotoInput] = useState<string>('');
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [recordsMap, setRecordsMap] = useState<Record<string, JanitorDailyRecord>>(() => {
     try {
@@ -91,44 +100,58 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     return {};
   });
   const recordsMapRef = useRef(recordsMap);
-  recordsMapRef.current = recordsMap;
+  useEffect(() => {
+    recordsMapRef.current = recordsMap;
+  }, [recordsMap]);
 
   // ดึงรายชื่อนักการภารโรงจากคอลเลกชัน personnel อัตโนมัติ (ไม่รวมธุรการ)
   useEffect(() => {
     const q = query(collection(db, 'personnel'), orderBy('order', 'asc'));
-    return onSnapshot(q, snap => {
-      const supports: string[] = [];
-      snap.forEach(d => {
-        const data = d.data() as any;
-        if (isJanitor(data) && data.name) {
-          supports.push(data.name);
+    return onSnapshot(
+      q,
+      snap => {
+        const supports: string[] = [];
+        snap.forEach(d => {
+          const data = d.data() as { name?: string; category?: string; position?: string; role?: string };
+          if (isJanitor(data) && data.name) {
+            supports.push(data.name);
+          }
+        });
+        if (supports.length > 0) {
+          setStaffList(supports);
+          setSelectedStaff(prev => (supports.includes(prev) ? prev : supports[0]));
         }
-      });
-      if (supports.length > 0) {
-        setStaffList(supports);
-        setSelectedStaff(prev => (supports.includes(prev) ? prev : supports[0]));
-      }
-    });
+      },
+      err => {
+        console.error('Failed to watch personnel for janitor tasks:', err);
+      },
+    );
   }, []);
 
   // ซิงค์ข้อมูลจาก Firestore คอลเลกชัน janitor_tasks
   useEffect(() => {
-    return onSnapshot(collection(db, 'janitor_tasks'), snap => {
-      const nextMap: Record<string, JanitorDailyRecord> = {};
-      snap.forEach(d => {
-        nextMap[d.id] = d.data() as JanitorDailyRecord;
-      });
-      if (Object.keys(nextMap).length > 0) {
-        setRecordsMap(prev => {
-          const merged = { ...prev, ...nextMap };
-          recordsMapRef.current = merged;
-          try {
-            localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(merged));
-          } catch { /* ignore */ }
-          return merged;
+    return onSnapshot(
+      collection(db, 'janitor_tasks'),
+      snap => {
+        const nextMap: Record<string, JanitorDailyRecord> = {};
+        snap.forEach(d => {
+          nextMap[d.id] = d.data() as JanitorDailyRecord;
         });
-      }
-    });
+        if (Object.keys(nextMap).length > 0) {
+          setRecordsMap(prev => {
+            const merged = { ...prev, ...nextMap };
+            recordsMapRef.current = merged;
+            try {
+              localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(merged));
+            } catch { /* ignore */ }
+            return merged;
+          });
+        }
+      },
+      err => {
+        console.error('Failed to watch janitor_tasks:', err);
+      },
+    );
   }, []);
 
   // One record per staff member per day. Records saved before this change used
@@ -169,7 +192,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
   const [textDraft, setTextDraft] = useState<Partial<Pick<JanitorDailyRecord, TextField>>>({});
   const mountedRef = useRef(true);
   const supportPeopleRef = useRef(supportPeople);
-  supportPeopleRef.current = supportPeople;
+  useEffect(() => {
+    supportPeopleRef.current = supportPeople;
+  }, [supportPeople]);
   const pendingRef = useRef<{
     docId: string;
     date: string;
@@ -215,15 +240,17 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     } catch { /* ignore */ }
     try {
       await setDoc(doc(db, 'janitor_tasks', targetDocId), next, { merge: true });
-      if (mountedRef.current) setToastMsg('บันทึกข้อมูลการปฏิบัติงานลงระบบแล้ว');
-    } catch {
-      if (mountedRef.current) setToastMsg('บันทึกในเครื่องแล้ว');
+      if (mountedRef.current) setToastMsg({ ok: true, text: 'บันทึกข้อมูลการปฏิบัติงานลงระบบแล้ว' });
+    } catch (err) {
+      console.error('Failed to save janitor task to Firestore:', err);
+      toast.error('บันทึกข้อมูลลงฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตหรือสิทธิ์การใช้งาน');
+      if (mountedRef.current) setToastMsg({ ok: false, text: 'บันทึกข้อมูลลงระบบไม่สำเร็จ' });
     }
     if (mountedRef.current) {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       toastTimerRef.current = setTimeout(() => {
         if (mountedRef.current) setToastMsg(null);
-      }, 2200);
+      }, 2800);
     }
   }, []);
 
@@ -247,6 +274,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
   }, [docId, flushPendingText]);
 
   const updateTextField = (field: TextField, value: string) => {
+    if (!canEvaluate && (field === 'evaluatorComment' || field === 'evaluatorName')) return;
     if (pendingRef.current && pendingRef.current.docId !== docId) {
       flushPendingText();
     }
@@ -296,6 +324,28 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     saveRecord({ [field]: nextList });
   };
 
+  const checkAllDailyPresets = () => {
+    void saveRecord({
+      morningChecklist: [...MORNING_PRESETS],
+      afternoonChecklist: [...AFTERNOON_PRESETS],
+    });
+  };
+
+  const applyEvalQuickStatus = (status: 'ตามคำสั่งครบถ้วน' | 'ทำได้บางส่วน' | 'ไม่ตรงตามคำสั่ง', stars: number) => {
+    if (!canEvaluate) return;
+    const currentComment = (displayRecord.evaluatorComment || '').trim();
+    const shouldReplaceComment = !currentComment || EVAL_PRESET_SET.has(currentComment);
+    const patch: Partial<JanitorDailyRecord> = {
+      complianceStatus: status,
+      qualityStars: stars,
+      evaluatorName: displayRecord.evaluatorName || userName,
+    };
+    if (shouldReplaceComment) {
+      patch.evaluatorComment = EVAL_PRESET_COMMENTS[status];
+    }
+    void saveRecord(patch);
+  };
+
   const addPhotoUrl = (period: 'morning' | 'afternoon') => {
     const raw = (period === 'morning' ? morningPhotoInput : afternoonPhotoInput).trim();
     if (!raw) return;
@@ -325,8 +375,14 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     [staffList]
   );
   const weekRecords = useMemo(() => {
+    const selectedNorm = normalizeThaiName(selectedStaff);
     const isValidStaff = (staffName?: string) => {
       if (!staffName) return false;
+      if (weeklyStaffFilter === 'selected') {
+        if (staffName === selectedStaff) return true;
+        const norm = normalizeThaiName(staffName);
+        return selectedNorm !== '' && norm === selectedNorm;
+      }
       if (staffList.includes(staffName)) return true;
       const norm = normalizeThaiName(staffName);
       return norm !== '' && validStaffNorms.has(norm);
@@ -345,7 +401,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
     return Object.values(recordsMap)
       .filter(r => week.includes(r.date) && isValidStaff(r.staffName) && hasActivity(r))
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [recordsMap, week, staffList, validStaffNorms]);
+  }, [recordsMap, week, staffList, validStaffNorms, selectedStaff, weeklyStaffFilter]);
 
   const weekStats = useMemo(() => {
     const total = weekRecords.length;
@@ -401,10 +457,12 @@ function JanitorTaskContent({ userName }: { userName: string }) {
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {toastMsg && (
               <span style={{
-                background: '#DCFCE7', color: '#15803D', padding: '8px 14px',
+                background: toastMsg.ok ? '#DCFCE7' : '#FEE2E2',
+                color: toastMsg.ok ? '#15803D' : '#B91C1C',
+                padding: '8px 14px',
                 borderRadius: 999, fontSize: '0.8rem', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: 6,
               }}>
-                <CheckCircle2 size={15} /> {toastMsg}
+                {toastMsg.ok ? <CheckCircle2 size={15} /> : <XCircle size={15} />} {toastMsg.text}
               </span>
             )}
             <WordExportButton
@@ -447,7 +505,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 16px', border: '1px solid #E2E8F0', borderLeft: '5px solid #0284C7' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#64748B' }}>บันทึกงานสัปดาห์นี้ ({weekLabel})</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#0F172A', marginTop: 4 }}>{weekStats.total} วัน</div>
-            <div style={{ fontSize: '0.73rem', color: '#0284C7', fontWeight: 700 }}>ผู้ปฏิบัติงาน: {currentRecord.staffName}</div>
+            <div style={{ fontSize: '0.73rem', color: '#0284C7', fontWeight: 700 }}>
+              ผู้ปฏิบัติงาน: {weeklyStaffFilter === 'all' ? 'นักการทุกคน' : selectedStaff}
+            </div>
           </div>
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 16px', border: '1px solid #E2E8F0', borderLeft: '5px solid #16A34A' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#64748B' }}>✅ ปฏิบัติได้ตามคำสั่งครบถ้วน</div>
@@ -527,6 +587,27 @@ function JanitorTaskContent({ userName }: { userName: string }) {
 
         {activeTab === 'daily' && (
           <>
+            <div style={{
+              background: '#F0FDF4', border: '1px solid #BBF7D0', borderRadius: 12,
+              padding: '10px 14px', marginBottom: 14,
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
+            }}>
+              <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#166534' }}>
+                ⚡ ทางลัดบันทึกงานประจำวัน (เช้า {currentRecord.morningChecklist.length}/{MORNING_PRESETS.length} · บ่าย {currentRecord.afternoonChecklist.length}/{AFTERNOON_PRESETS.length} รายการ)
+              </div>
+              <button
+                type="button"
+                onClick={checkAllDailyPresets}
+                style={{
+                  background: '#16A34A', color: 'white', border: 'none',
+                  borderRadius: 999, padding: '7px 14px', fontWeight: 800, fontSize: '0.82rem',
+                  cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
+                }}
+              >
+                <CheckCheck size={15} /> ✓ ทำตามรายการประจำครบทั้งหมด
+              </button>
+            </div>
+
             {/* Morning & Afternoon Two-Column Grid */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 18, marginBottom: 18 }}>
               {/* ================= MORNING CARD (ช่วงเช้า) ================= */}
@@ -778,6 +859,15 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                   <div style={{ fontSize: '0.8rem', color: '#64748B', marginTop: 2 }}>
                     คลิกติ๊กประเมินว่านักการภารโรงปฏิบัติงานได้ตรงตามคำสั่งหรือไม่ พร้อมให้ดาวความเรียบร้อย
                   </div>
+                  {!canEvaluate && (
+                    <div style={{
+                      marginTop: 6, display: 'inline-flex', alignItems: 'center', gap: 6,
+                      background: '#FEF3C7', color: '#92400E', padding: '4px 10px',
+                      borderRadius: 999, fontSize: '0.75rem', fontWeight: 800,
+                    }}>
+                      <Lock size={13} /> เฉพาะผู้บริหาร/ผู้ดูแลระบบเท่านั้นที่ให้ดาวและประเมินผลได้ (อ่านได้อย่างเดียว)
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#334155' }}>ระดับความเรียบร้อย:</span>
@@ -785,9 +875,13 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     <button
                       key={star}
                       type="button"
-                      onClick={() => saveRecord({ qualityStars: star })}
+                      disabled={!canEvaluate}
+                      onClick={() => canEvaluate && saveRecord({ qualityStars: star })}
                       style={{
-                        background: 'none', border: 'none', cursor: 'pointer', padding: 2,
+                        background: 'none', border: 'none',
+                        cursor: canEvaluate ? 'pointer' : 'not-allowed',
+                        padding: 2,
+                        opacity: canEvaluate ? 1 : 0.75,
                         color: star <= currentRecord.qualityStars ? '#F59E0B' : '#CBD5E1',
                       }}
                     >
@@ -804,11 +898,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12, marginBottom: 16 }}>
                 <button
                   type="button"
-                  onClick={() => saveRecord({
-                    complianceStatus: 'ตามคำสั่งครบถ้วน',
-                    qualityStars: 5,
-                    evaluatorComment: 'ปฏิบัติงานได้เรียบร้อย รวดเร็ว และครบถ้วนตามคำสั่งที่มอบหมายดีมาก',
-                  })}
+                  disabled={!canEvaluate}
+                  onClick={() => applyEvalQuickStatus('ตามคำสั่งครบถ้วน', 5)}
                   style={{
                     padding: '14px 16px',
                     borderRadius: 14,
@@ -817,7 +908,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     color: '#166534',
                     fontWeight: 900,
                     fontSize: '0.92rem',
-                    cursor: 'pointer',
+                    cursor: canEvaluate ? 'pointer' : 'not-allowed',
+                    opacity: canEvaluate || currentRecord.complianceStatus === 'ตามคำสั่งครบถ้วน' ? 1 : 0.6,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 10,
@@ -832,11 +924,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
 
                 <button
                   type="button"
-                  onClick={() => saveRecord({
-                    complianceStatus: 'ทำได้บางส่วน',
-                    qualityStars: 3,
-                    evaluatorComment: 'ปฏิบัติงานได้ตามคำสั่งบางส่วน ควรเก็บรายละเอียดเพิ่มเติมในจุดที่มอบหมาย',
-                  })}
+                  disabled={!canEvaluate}
+                  onClick={() => applyEvalQuickStatus('ทำได้บางส่วน', 3)}
                   style={{
                     padding: '14px 16px',
                     borderRadius: 14,
@@ -845,7 +934,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     color: '#92400E',
                     fontWeight: 900,
                     fontSize: '0.92rem',
-                    cursor: 'pointer',
+                    cursor: canEvaluate ? 'pointer' : 'not-allowed',
+                    opacity: canEvaluate || currentRecord.complianceStatus === 'ทำได้บางส่วน' ? 1 : 0.6,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 10,
@@ -860,11 +950,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
 
                 <button
                   type="button"
-                  onClick={() => saveRecord({
-                    complianceStatus: 'ไม่ตรงตามคำสั่ง',
-                    qualityStars: 1,
-                    evaluatorComment: 'ยังปฏิบัติงานไม่ตรงตามคำสั่งที่มอบหมาย ให้ดำเนินการแก้ไขโดยด่วน',
-                  })}
+                  disabled={!canEvaluate}
+                  onClick={() => applyEvalQuickStatus('ไม่ตรงตามคำสั่ง', 1)}
                   style={{
                     padding: '14px 16px',
                     borderRadius: 14,
@@ -873,7 +960,8 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                     color: '#991B1B',
                     fontWeight: 900,
                     fontSize: '0.92rem',
-                    cursor: 'pointer',
+                    cursor: canEvaluate ? 'pointer' : 'not-allowed',
+                    opacity: canEvaluate || currentRecord.complianceStatus === 'ไม่ตรงตามคำสั่ง' ? 1 : 0.6,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 10,
@@ -892,18 +980,22 @@ function JanitorTaskContent({ userName }: { userName: string }) {
                   <label style={lbl}>💬 ข้อเสนอแนะ / คำสั่งการเพิ่มเติมจาก ผู้อำนวยการ</label>
                   <input
                     value={displayRecord.evaluatorComment}
+                    readOnly={!canEvaluate}
+                    disabled={!canEvaluate}
                     onChange={e => updateTextField('evaluatorComment', e.target.value)}
                     onBlur={flushPendingText}
-                    style={{ ...inp, width: '100%' }}
+                    style={{ ...inp, width: '100%', background: canEvaluate ? '#FFFFFF' : '#F8FAFC' }}
                   />
                 </div>
                 <div>
                   <label style={lbl}>👤 ผู้ตรวจประเมิน</label>
                   <input
-                    value={'evaluatorName' in textDraft ? (textDraft.evaluatorName ?? '') : (currentRecord.evaluatorName || userName)}
+                    value={'evaluatorName' in textDraft ? (textDraft.evaluatorName ?? '') : (currentRecord.evaluatorName || (canEvaluate ? userName : ''))}
+                    readOnly={!canEvaluate}
+                    disabled={!canEvaluate}
                     onChange={e => updateTextField('evaluatorName', e.target.value)}
                     onBlur={flushPendingText}
-                    style={{ ...inp, width: '100%', fontWeight: 800 }}
+                    style={{ ...inp, width: '100%', fontWeight: 800, background: canEvaluate ? '#FFFFFF' : '#F8FAFC' }}
                   />
                 </div>
               </div>
@@ -914,9 +1006,39 @@ function JanitorTaskContent({ userName }: { userName: string }) {
         {/* ================= TAB 2: WEEKLY SUMMARY TABLE ================= */}
         {activeTab === 'history' && (
           <div style={{ background: '#FFFFFF', borderRadius: 16, padding: 20, border: '1px solid #E2E8F0' }}>
-            <h3 style={{ margin: '0 0 12px', fontSize: '1.05rem', fontWeight: 900, color: '#0F172A' }}>
-              📅 สรุปการปฏิบัติงาน นักการภารโรง ประจำสัปดาห์ {weekLabel}
-            </h3>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 900, color: '#0F172A' }}>
+                📅 สรุปการปฏิบัติงาน นักการภารโรง ประจำสัปดาห์ {weekLabel}
+              </h3>
+              {staffList.length > 1 && (
+                <div style={{ display: 'inline-flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => setWeeklyStaffFilter('selected')}
+                    style={{
+                      padding: '5px 12px', borderRadius: 999, fontSize: '0.78rem', fontWeight: 800, cursor: 'pointer',
+                      border: weeklyStaffFilter === 'selected' ? '1.5px solid #0284C7' : '1px solid #CBD5E1',
+                      background: weeklyStaffFilter === 'selected' ? '#E0F2FE' : '#F8FAFC',
+                      color: weeklyStaffFilter === 'selected' ? '#0369A1' : '#475569',
+                    }}
+                  >
+                    เฉพาะ {selectedStaff}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWeeklyStaffFilter('all')}
+                    style={{
+                      padding: '5px 12px', borderRadius: 999, fontSize: '0.78rem', fontWeight: 800, cursor: 'pointer',
+                      border: weeklyStaffFilter === 'all' ? '1.5px solid #0284C7' : '1px solid #CBD5E1',
+                      background: weeklyStaffFilter === 'all' ? '#E0F2FE' : '#F8FAFC',
+                      color: weeklyStaffFilter === 'all' ? '#0369A1' : '#475569',
+                    }}
+                  >
+                    นักการทุกคน
+                  </button>
+                </div>
+              )}
+            </div>
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
                 <thead>
@@ -999,7 +1121,9 @@ function JanitorTaskContent({ userName }: { userName: string }) {
           <>
             <OfficialHeader
               title="แบบรายงานสรุปการปฏิบัติงานของนักการภารโรงประจำสัปดาห์"
-              lines={[`ประจำสัปดาห์ ${weekLabel}`]}
+              lines={[
+                `ประจำสัปดาห์ ${weekLabel}${weeklyStaffFilter === 'selected' ? `   ผู้ปฏิบัติงาน ${selectedStaff}` : ''}`,
+              ]}
             />
 
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5pt', marginBottom: 10 }}>
@@ -1067,7 +1191,7 @@ function JanitorTaskContent({ userName }: { userName: string }) {
             </div>
 
             <SignatureBlock signers={[
-              { role: 'ผู้ปฏิบัติงาน', name: selectedStaff, position: 'นักการภารโรง' },
+              { role: 'ผู้ปฏิบัติงาน', name: weeklyStaffFilter === 'selected' ? selectedStaff : '', position: 'นักการภารโรง' },
               DIRECTOR_SIGNER,
             ]} />
           </>

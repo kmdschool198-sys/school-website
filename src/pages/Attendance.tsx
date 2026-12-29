@@ -1,16 +1,17 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { doc, onSnapshot, setDoc, deleteDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { buildSeedRosters, mergeWithFirestoreClasses } from '../utils/useSchoolRoster';
 import {
-  Check, X as XIcon, Clock, Save, Download,
+  Check, X as XIcon, Clock, Save, Download, Copy, SlidersHorizontal,
   Users, BarChart3, Calendar, ChevronLeft, AlertCircle, LogOut, Plus, Trash2, Edit2, Ban, Lock, Unlock, RefreshCw,
 } from 'lucide-react';
 import { useTeacherAuth, roleLabel, type Role } from '../utils/teacherAuth';
 import { useStaffScope } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
+import { toast } from '../components/GlobalToast';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
 import { SCHOOL_NAME } from '../config/siteLinks';
 import { attendanceDateIssue, todayIso } from '../utils/dates';
@@ -19,13 +20,43 @@ import { resolveSchoolDay } from '../data/schoolCalendar';
 
 type Status = 'present' | 'absent' | 'leave';
 interface Student { id: string; code?: string; name: string; emoji?: string; }
+interface AttRecord { status?: Status; note?: string; noMilk?: boolean; noBrush?: boolean; noLunch?: boolean; noDuty?: boolean; }
 interface AttDoc {
   classId: string;
   date: string; // YYYY-MM-DD
-  records: Record<string, { status: Status; note?: string; noMilk?: boolean; noBrush?: boolean; noLunch?: boolean; noDuty?: boolean }>;
+  records: Record<string, AttRecord>;
   updatedAt?: number;
 }
 interface ClassRoster { classId: string; label: string; homeroomTeacher?: string; students: Student[]; }
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const hasAttendanceMarks = (recs?: AttDoc['records']) =>
+  Object.values(recs || {}).some(r => !!r?.status);
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 const STATUS_COLORS: Record<Status, string> = {
   present: '#FF6A01',  // school orange
@@ -40,8 +71,10 @@ const STATUS_LABELS: Record<Status, string> = {
 
 const todayStr = () => todayIso();
 const fmtThai = (iso: string) => {
+  if (!ISO_DATE_RE.test(iso)) return iso || '';
   const [y, m, d] = iso.split('-').map(Number);
   const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+  if (!y || !m || !d || m < 1 || m > 12) return iso;
   return `${d} ${months[m - 1]} ${y + 543}`;
 };
 
@@ -78,11 +111,16 @@ export default function Attendance() {
 }
 
 function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onLogout: () => void }) {
+  const [searchParams] = useSearchParams();
+  const paramClassId = searchParams.get('classId') || '';
+  const paramDate = searchParams.get('date') || '';
+
   const isSuper = role === 'owner' || role === 'super' || role === 'admin';
   const [today, setToday] = useState<string>(() => todayStr());
   const [classes, setClasses] = useState<ClassRoster[]>(seedClasses);
+  const [rosterLoaded, setRosterLoaded] = useState(false);
   const [classId, setClassId] = useState<string>('');
-  const [date, setDate] = useState<string>(() => todayStr());
+  const [date, setDate] = useState<string>(() => (ISO_DATE_RE.test(paramDate) && paramDate <= todayStr() ? paramDate : todayStr()));
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [records, setRecords] = useState<AttDoc['records']>({});
@@ -94,8 +132,11 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const [dirty, setDirty] = useState(false);
   const [remoteUpdatedWhileDirty, setRemoteUpdatedWhileDirty] = useState(false);
   const [unlockClosedDay, setUnlockClosedDay] = useState(false);
+  // Show exception chips (นม/แปรง/ข้าว/เวร) open by default on desktop, collapsible on mobile so main buttons stay fast
+  const [showExtras, setShowExtras] = useState<boolean>(() => (typeof window !== 'undefined' ? window.innerWidth >= 640 : true));
 
   const dirtyRef = useRef(false);
+  const clearedRef = useRef(false);
   const loadedDocKeyRef = useRef<string | null>(null);
   const latestRemoteRecordsRef = useRef<AttDoc['records']>({});
 
@@ -125,6 +166,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const [recentDocs, setRecentDocs] = useState<AttDoc[]>([]);
 
   // Load class roster from Firestore (subscribe) and merge with DMC master fallback
+  // Block saving until rosterLoaded === true so we never write under a seed classId
   useEffect(() => {
     return onSnapshot(
       doc(db, 'config', 'attendance_classes'),
@@ -138,14 +180,16 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               label: r.label,
               homeroomTeacher: r.homeroomTeacher,
               students: r.students
-                .filter(s => (s as any).status !== 'transferred')
+                .filter(s => (s as { status?: string }).status !== 'transferred')
                 .map(s => ({ id: s.id, code: s.code, name: s.name, emoji: s.emoji })),
             })));
           }
         }
+        setRosterLoaded(true);
       },
       err => {
         console.error('Attendance: failed to load class roster', err);
+        setLoadError('โหลดรายชื่อห้องเรียนไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่');
       },
     );
   }, []);
@@ -154,9 +198,16 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const scope = useStaffScope({ role, name, authed: true }, classes);
   const myClasses = useMemo(() => classes.filter(c => scope.canManageClass(c)), [classes, scope]);
   useEffect(() => {
-    const pick = myClasses[0] || classes[0];
-    if (pick && (!classId || !classes.some(c => c.classId === classId))) setClassId(pick.classId);
-  }, [classes, myClasses, classId]);
+    if (!rosterLoaded) return;
+    const pool = isSuper ? classes : (myClasses.length > 0 ? myClasses : classes);
+    if (pool.length === 0) return;
+    if (classId && classes.some(c => c.classId === classId)) return;
+    if (paramClassId && pool.some(c => c.classId === paramClassId)) {
+      setClassId(paramClassId);
+    } else {
+      setClassId(pool[0].classId);
+    }
+  }, [rosterLoaded, classes, myClasses, classId, isSuper, paramClassId]);
   const canEditClass = scope.canManageClass(classId);
 
   const selectedDay = useMemo(() => resolveSchoolDay(date, schoolDays, holidays), [date, schoolDays, holidays]);
@@ -167,15 +218,17 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   // future dates and closed holidays remain blocked unless an admin explicitly unlocks a closed day.
   const locked = !canEditClass || isFutureDate || isClosedBlocked;
 
-  const docKey = classId ? `${classId}_${date}` : '';
+  const docKey = rosterLoaded && classId && ISO_DATE_RE.test(date) ? `${classId}_${date}` : '';
   const docLoaded = !!docKey && loadedDocKey === docKey;
   const activeRecords = useMemo(() => (docLoaded ? records : {}), [docLoaded, records]);
-  const cannotEdit = locked || !docLoaded;
+  const cannotEdit = locked || !rosterLoaded || !docLoaded;
 
-  // Reset unlock & dirty flags whenever classId or date changes
+  // Reset unlock, dirty & clear flags whenever classId or date changes
   useEffect(() => {
     setUnlockClosedDay(false);
     setDirtyFlag(false);
+    clearedRef.current = false;
+    setSavedAt(null);
     loadedDocKeyRef.current = null;
     latestRemoteRecordsRef.current = {};
   }, [docKey]);
@@ -285,7 +338,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     recentDocs
       .filter(d => d.date === today)
       .forEach(d => {
-        if (d.records && Object.keys(d.records).length > 0) ids.add(d.classId);
+        if (hasAttendanceMarks(d.records)) ids.add(d.classId);
       });
     return ids;
   }, [recentDocs, today]);
@@ -306,7 +359,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       const dateDocs = recentDocs.filter(doc => doc.date === d);
       const checkedClassIds = new Set(
         dateDocs
-          .filter(doc => doc.records && Object.keys(doc.records).length > 0)
+          .filter(doc => hasAttendanceMarks(doc.records))
           .map(doc => doc.classId)
       );
 
@@ -325,7 +378,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   // Load all history for this class (for stats)
   useEffect(() => {
-    if (!classId) return;
+    if (!rosterLoaded || !classId) return;
     (async () => {
       try {
         const q = query(collection(db, 'attendance'), where('classId', '==', classId));
@@ -335,10 +388,10 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         setHistory(docs);
       } catch (e) { console.error(e); }
     })();
-  }, [classId, savedAt]);
+  }, [rosterLoaded, classId, savedAt]);
 
   const currentClass = classes.find(c => c.classId === classId);
-  const students = currentClass?.students || [];
+  const students = useMemo(() => currentClass?.students || [], [currentClass]);
 
   const setStatus = (sid: string, status: Status) => {
     if (cannotEdit) return;
@@ -360,6 +413,16 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     setDirtyFlag(true);
     setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), noBrush: !brushed } }));
   };
+  const setLunch = (sid: string, ateLunch: boolean) => {
+    if (cannotEdit) return;
+    setDirtyFlag(true);
+    setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), noLunch: !ateLunch } }));
+  };
+  const setDuty = (sid: string, didDuty: boolean) => {
+    if (cannotEdit) return;
+    setDirtyFlag(true);
+    setRecords(r => ({ ...r, [sid]: { ...(r[sid] || { status: 'present' }), noDuty: !didDuty } }));
+  };
   const markAll = (status: Status) => {
     if (cannotEdit) return;
     setDirtyFlag(true);
@@ -373,65 +436,126 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     });
   };
 
-  // Strip undefined values and default to present before sending to Firestore;
-  // also merge fresh external fields (noLunch, noDuty) from latestRemoteRecordsRef if updated concurrently
-  const cleanRecords = (recs: AttDoc['records']): AttDoc['records'] => {
+  // Build final records map for Firestore (replaced atomically via mergeFields: ['classId','date','records','updatedAt']):
+  // - Empty notes are omitted so Firestore actually deletes records.{sid}.note
+  // - When saving after clearAll(), reset attendance fields (status/note/noMilk/noBrush) without resurrecting
+  //   old remote attendance, while keeping remote noLunch/noDuty flags intact
+  // - In normal mode, merge concurrent external noLunch/noDuty fields from latestRemoteRecordsRef when untouched locally
+  const cleanRecords = (recs: AttDoc['records'], afterClear: boolean): AttDoc['records'] => {
     const out: AttDoc['records'] = {};
     const remote = latestRemoteRecordsRef.current || {};
-    // Preserve any existing student entries (including fields from LunchPage / DutyPage)
+    const stripItem = (raw: AttRecord): AttRecord => {
+      const item: AttRecord = { ...raw };
+      (Object.keys(item) as Array<keyof AttRecord>).forEach(k => {
+        if (item[k] === undefined) delete item[k];
+      });
+      if (!item.note || !item.note.trim()) delete item.note;
+      else item.note = item.note.trim();
+      return item;
+    };
+
+    if (afterClear) {
+      const allSids = new Set<string>([
+        ...Object.keys(remote),
+        ...Object.keys(recs),
+        ...students.map(s => s.id),
+      ]);
+      allSids.forEach(sid => {
+        const rv = remote[sid];
+        const lv = recs[sid];
+        if (lv && lv.status) {
+          const item = stripItem({
+            ...(rv?.noLunch !== undefined ? { noLunch: rv.noLunch } : {}),
+            ...(rv?.noDuty !== undefined ? { noDuty: rv.noDuty } : {}),
+            ...lv,
+          });
+          out[sid] = item;
+        } else {
+          // Cleared student: drop status/note/noMilk/noBrush, preserve only cross-page noLunch/noDuty if set
+          const kept: AttRecord = {};
+          const keepLunch = lv?.noLunch ?? rv?.noLunch;
+          const keepDuty = lv?.noDuty ?? rv?.noDuty;
+          if (keepLunch) kept.noLunch = true;
+          if (keepDuty) kept.noDuty = true;
+          if (Object.keys(kept).length > 0) out[sid] = kept;
+        }
+      });
+      return out;
+    }
+
+    // Normal save: keep historical/transferred entries from remote first
+    const rosterIds = new Set(students.map(s => s.id));
     Object.entries(remote).forEach(([sid, rv]) => {
-      if (!rv) return;
+      if (!rv || rosterIds.has(sid)) return;
       const lv = recs[sid];
-      const item: any = { ...rv, ...(lv || {}), status: lv?.status || rv.status || 'present' };
-      if (rv.noLunch !== undefined && lv?.noLunch === undefined) item.noLunch = rv.noLunch;
-      if (rv.noDuty !== undefined && lv?.noDuty === undefined) item.noDuty = rv.noDuty;
-      Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
-      if (item.note === '') delete item.note;
-      out[sid] = item;
+      const item = stripItem({ ...rv, ...(lv || {}) });
+      if (Object.keys(item).length > 0) out[sid] = item;
     });
-    Object.entries(recs).forEach(([sid, v]) => {
-      if (!v) return;
-      const rv = remote[sid];
-      const item: any = { ...(rv || {}), ...v, status: v.status || 'present' };
-      Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
-      if (item.note === '') delete item.note;
-      out[sid] = item;
-    });
+
+    // Current class students: default unticked to present; honor cleared note ('') and preserve cross-page noLunch/noDuty
     students.forEach(s => {
       const rv = remote[s.id];
-      const v = recs[s.id] || { status: 'present' };
-      // Keep fields other pages store in the same record (noLunch from LunchPage, noDuty from
-      // DutyPage, noMilk, noBrush, note), or saving attendance would wipe them; Firestore rejects undefined values
-      const item: any = { ...(rv || {}), ...v, status: v.status || 'present' };
-      Object.keys(item).forEach(k => { if (item[k] === undefined) delete item[k]; });
-      if (item.note === '') delete item.note;
-      out[s.id] = item;
+      const lv = recs[s.id];
+      const base: AttRecord = {
+        ...(rv || {}),
+        ...(lv || {}),
+        status: lv?.status || rv?.status || 'present',
+      };
+      if (rv?.noLunch !== undefined && lv?.noLunch === undefined) base.noLunch = rv.noLunch;
+      if (rv?.noDuty !== undefined && lv?.noDuty === undefined) base.noDuty = rv.noDuty;
+      out[s.id] = stripItem(base);
     });
     return out;
   };
+
   const clearAll = () => {
     if (cannotEdit) return;
+    if (!confirm('ล้างข้อมูลเช็คชื่อที่ติ๊กไว้ของวันนี้ทั้งหมด?\n(กด "บันทึกข้อมูล" เพื่อยืนยันการล้างลงระบบ)')) return;
+    clearedRef.current = true;
     setDirtyFlag(true);
     setRecords({});
   };
 
-  const save = async () => {
-    if (!classId || locked || !docLoaded || !dateAllowed(date)) return;
+  const persistRecords = async (sourceRecords: AttDoc['records'], afterClear: boolean, successMsg?: string) => {
+    if (!rosterLoaded || !classId || locked || !docLoaded || !ISO_DATE_RE.test(date) || !dateAllowed(date)) return false;
     setSaving(true);
     try {
       const id = `${classId}_${date}`;
-      const cleaned = cleanRecords(records);
+      const cleaned = cleanRecords(sourceRecords, afterClear);
+      // Use mergeFields so `records` is replaced atomically (deleting cleared notes & cleared ticks)
+      // while still preserving any other top-level fields on the attendance doc
       await setDoc(doc(db, 'attendance', id), {
         classId, date, records: cleaned, updatedAt: Date.now(),
-      }, { merge: true });
+      }, { mergeFields: ['classId', 'date', 'records', 'updatedAt'] });
+      latestRemoteRecordsRef.current = cleaned;
+      clearedRef.current = false;
       setRecords(cleaned);
       setDirtyFlag(false);
       setSavedAt(new Date());
-    } catch (e: any) {
-      alert('❌ บันทึกไม่สำเร็จ: ' + (e?.message || e));
+      if (successMsg) toast.success(successMsg);
+      return true;
+    } catch (e: unknown) {
+      toast.error('บันทึกไม่สำเร็จ: ' + errMsg(e));
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  const save = async () => {
+    await persistRecords(records, clearedRef.current, clearedRef.current ? 'ล้างและบันทึกข้อมูลเช็คชื่อเรียบร้อย' : 'บันทึกเช็คชื่อเรียบร้อย');
+  };
+
+  // 1-click "มาครบ & บันทึกทันที"
+  const markAllPresentAndSave = async () => {
+    if (cannotEdit || saving) return;
+    const allPresent: AttDoc['records'] = {};
+    students.forEach(s => {
+      allPresent[s.id] = { ...(records[s.id] || {}), status: 'present' };
+    });
+    clearedRef.current = false;
+    setRecords(allPresent);
+    await persistRecords(allPresent, false, `บันทึก "มาครบทุกคน" (${students.length} คน) เรียบร้อย`);
   };
 
   const counts = useMemo(() => {
@@ -466,7 +590,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   const dailyStats = useMemo(() => {
     return [...history]
-      .filter(h => Object.keys(h.records || {}).length > 0)
+      .filter(h => hasAttendanceMarks(h.records))
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-14)
       .map(h => {
@@ -480,6 +604,41 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       });
   }, [history]);
 
+  const exceptionCount = useMemo(() => {
+    let n = 0;
+    students.forEach(s => {
+      const r = activeRecords[s.id];
+      if (r?.status === 'present' && (r.noMilk || r.noBrush || r.noLunch || r.noDuty)) n++;
+    });
+    return n;
+  }, [students, activeRecords]);
+
+  // 1-click "คัดลอกรายงานส่ง LINE"
+  const copyLineReport = async () => {
+    if (!currentClass) return;
+    const absentOrLeave = students
+      .map(s => ({ s, r: activeRecords[s.id] }))
+      .filter(({ r }) => r?.status === 'absent' || r?.status === 'leave');
+    const lines = [
+      `📋 รายงานการเข้าเรียน ชั้น ${currentClass.label}`,
+      `${SCHOOL_NAME}`,
+      `📅 วันที่ ${fmtThai(date)}`,
+      `👥 ทั้งหมด ${total} คน | มา ${counts.present} | ขาด ${counts.absent} | ลา ${counts.leave} (${checkedTotal > 0 ? `${pct}%` : 'ยังไม่เช็ค'})`,
+    ];
+    if (absentOrLeave.length > 0) {
+      lines.push('', '📌 รายชื่อขาด/ลา:');
+      absentOrLeave.forEach(({ s, r }) => {
+        const stLabel = r?.status ? STATUS_LABELS[r.status] : '';
+        lines.push(`• ${s.name} (${stLabel}${r?.note ? `: ${r.note}` : ''})`);
+      });
+    } else if (checkedTotal > 0) {
+      lines.push('✅ มาเรียนครบทุกคน');
+    }
+    const ok = await copyTextToClipboard(lines.join('\n'));
+    if (ok) toast.success('คัดลอกรายงานส่ง LINE แล้ว');
+    else toast.error('คัดลอกไม่สำเร็จ กรุณาลองใหม่');
+  };
+
   // Super-only: delete an entire day's record
   const deleteDay = async (targetDate: string) => {
     if (!classId) return;
@@ -492,8 +651,8 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         setDirtyFlag(false);
       }
       alert('✅ ลบเรียบร้อย');
-    } catch (e: any) {
-      alert('❌ ลบไม่สำเร็จ: ' + (e?.message || e));
+    } catch (e: unknown) {
+      alert('❌ ลบไม่สำเร็จ: ' + errMsg(e));
     }
   };
 
@@ -503,7 +662,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
     const inp = prompt('เพิ่มประวัติของวันที่ (YYYY-MM-DD):', todayStr());
     if (!inp) return;
     if (!dateAllowed(inp)) return;
-    if (history.some(h => h.date === inp && Object.keys(h.records || {}).length > 0)) {
+    if (history.some(h => h.date === inp && hasAttendanceMarks(h.records))) {
       if (!confirm('วันนี้มีข้อมูลอยู่แล้ว — เปิดเพื่อแก้ไข?')) return;
     }
     const targetResolved = resolveSchoolDay(inp, schoolDays, holidays);
@@ -514,74 +673,98 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   const exportCsv = async () => {
     if (!currentClass) return;
-    const month = date.slice(0, 7);
-    const year = date.slice(0, 4);
-    const targetClasses = csvScope === 'all' ? classes : [currentClass];
-    const docs = csvScope === 'all'
-      ? await loadAttendanceDocsForPeriod(csvPeriod, month, year)
-      : history;
+    try {
+      const month = date.slice(0, 7);
+      const year = date.slice(0, 4);
+      const targetClasses = csvScope === 'all' ? classes : [currentClass];
+      const docs = csvScope === 'all'
+        ? await loadAttendanceDocsForPeriod(csvPeriod, month, year)
+        : history;
 
-    const sections = targetClasses.map(classItem => {
-      const classDocs = docs.filter(docItem => docItem.classId === classItem.classId);
-      const rows = csvPeriod === 'month'
-        ? classItem.students.map((s, i) => {
-        const row = [String(i + 1), s.code || '', s.name];
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        daysInMonth(month).forEach(day => {
-          const dayText = `${month}-${String(day).padStart(2, '0')}`;
-          const rec = classDocs.find(docItem => docItem.date === dayText)?.records?.[s.id];
-          if (rec?.status === 'present') present++;
-          if (rec?.status === 'absent') absent++;
-          if (rec?.status === 'leave') leave++;
-          row.push(rec ? STATUS_LABELS[rec.status] : '-');
-        });
-        row.push(String(present), String(absent), String(leave));
-        return row;
-      })
-        : classItem.students.map((s, i) => {
-        const row = [String(i + 1), s.code || '', s.name];
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(monthNumber => {
-          const prefix = `${year}-${String(monthNumber).padStart(2, '0')}`;
-          const docsInMonth = classDocs.filter(docItem => docItem.date.startsWith(prefix));
-          let monthPresent = 0;
-          let monthTotal = 0;
-          docsInMonth.forEach(docItem => {
-            const rec = docItem.records?.[s.id];
-            if (!rec) return;
-            monthTotal++;
-            if (rec.status === 'present') { monthPresent++; present++; }
-            else if (rec.status === 'absent') absent++;
-            else if (rec.status === 'leave') leave++;
+      const sections = targetClasses.map(classItem => {
+        const classDocs = docs.filter(docItem => docItem.classId === classItem.classId);
+        const rows = csvPeriod === 'month'
+          ? classItem.students.map((s, i) => {
+          const row = [String(i + 1), s.code || '', s.name];
+          let present = 0;
+          let absent = 0;
+          let leave = 0;
+          daysInMonth(month).forEach(day => {
+            const dayText = `${month}-${String(day).padStart(2, '0')}`;
+            // Skip closed holidays & weekends in CSV export (M7)
+            if (!resolveSchoolDay(dayText, schoolDays, holidays).open) {
+              row.push('/');
+              return;
+            }
+            const rec = classDocs.find(docItem => docItem.date === dayText)?.records?.[s.id];
+            if (rec?.status === 'present') present++;
+            if (rec?.status === 'absent') absent++;
+            if (rec?.status === 'leave') leave++;
+            row.push(rec?.status ? STATUS_LABELS[rec.status] : '-');
           });
-          row.push(monthTotal ? `${monthPresent}/${monthTotal}` : '-');
+          row.push(String(present), String(absent), String(leave));
+          return row;
+        })
+          : classItem.students.map((s, i) => {
+          const row = [String(i + 1), s.code || '', s.name];
+          let present = 0;
+          let absent = 0;
+          let leave = 0;
+          Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(monthNumber => {
+            const prefix = `${year}-${String(monthNumber).padStart(2, '0')}`;
+            const docsInMonth = classDocs.filter(docItem =>
+              docItem.date.startsWith(prefix) && resolveSchoolDay(docItem.date, schoolDays, holidays).open,
+            );
+            let monthPresent = 0;
+            let monthTotal = 0;
+            docsInMonth.forEach(docItem => {
+              const rec = docItem.records?.[s.id];
+              if (!rec?.status) return;
+              monthTotal++;
+              if (rec.status === 'present') { monthPresent++; present++; }
+              else if (rec.status === 'absent') absent++;
+              else if (rec.status === 'leave') leave++;
+            });
+            row.push(monthTotal ? `${monthPresent}/${monthTotal}` : '-');
+          });
+          row.push(String(present), String(absent), String(leave));
+          return row;
         });
-        row.push(String(present), String(absent), String(leave));
-        return row;
+
+        return {
+          title: `ชั้น ${classItem.label}`,
+          headers: csvPeriod === 'month'
+            ? ['ที่', 'รหัส', 'ชื่อ-สกุล', ...daysInMonth(month).map(String), 'รวมมา', 'รวมขาด', 'รวมลา']
+            : ['ที่', 'รหัส', 'ชื่อ-สกุล', ...THAI_MONTHS_FULL.map(m => `${m} (มา/รวม)`), 'รวมมา', 'รวมขาด', 'รวมลา'],
+          rows: rows.length ? rows : [['-', '-', 'ยังไม่มีรายชื่อนักเรียน']],
+        };
       });
 
-      return {
-        title: `ชั้น ${classItem.label}`,
-        headers: csvPeriod === 'month'
-          ? ['ที่', 'รหัส', 'ชื่อ-สกุล', ...daysInMonth(month).map(String), 'รวมมา', 'รวมขาด', 'รวมลา']
-          : ['ที่', 'รหัส', 'ชื่อ-สกุล', ...THAI_MONTHS_FULL.map(m => `${m} (มา/รวม)`), 'รวมมา', 'รวมขาด', 'รวมลา'],
-        rows: rows.length ? rows : [['-', '-', 'ยังไม่มีรายชื่อนักเรียน']],
-      };
-    });
-
-    const reportRows = makeSectionedReportRows({
-      title: `รายงานเช็คชื่อนักเรียน ${SCHOOL_NAME}`,
-      subtitle: csvPeriod === 'month' ? `รายเดือน ${monthLabel(month)}` : `รายปี ${yearLabel(year)}`,
-      meta: [['ขอบเขต', csvScope === 'all' ? 'ทุกชั้น' : `ชั้น ${currentClass.label}`], ['วันที่สร้างไฟล์', new Date().toLocaleString('th-TH')]],
-      sections,
-      footerRows: [['หมายเหตุ', csvPeriod === 'year' ? 'ช่องรายปีแสดงจำนวนมาเรียน/จำนวนวันที่มีข้อมูล' : 'มาเรียน/ขาด/ลา ตามข้อมูลที่บันทึก']],
-    });
-    downloadCsvReport(`เช็คชื่อ_${csvScope === 'all' ? 'ทุกชั้น' : currentClass.label}_${csvPeriod === 'month' ? `รายเดือน_${month}` : `รายปี_${year}`}`, reportRows);
+      const reportRows = makeSectionedReportRows({
+        title: `รายงานเช็คชื่อนักเรียน ${SCHOOL_NAME}`,
+        subtitle: csvPeriod === 'month' ? `รายเดือน ${monthLabel(month)}` : `รายปี ${yearLabel(year)}`,
+        meta: [['ขอบเขต', csvScope === 'all' ? 'ทุกชั้น' : `ชั้น ${currentClass.label}`], ['วันที่สร้างไฟล์', new Date().toLocaleString('th-TH')]],
+        sections,
+        footerRows: [['หมายเหตุ', csvPeriod === 'year' ? 'ช่องรายปีแสดงจำนวนมาเรียน/จำนวนวันเปิดเรียนที่มีข้อมูล (ไม่รวมวันหยุด)' : 'มาเรียน/ขาด/ลา ตามข้อมูลที่บันทึก (/ = วันหยุด)']],
+      });
+      downloadCsvReport(`เช็คชื่อ_${csvScope === 'all' ? 'ทุกชั้น' : currentClass.label}_${csvPeriod === 'month' ? `รายเดือน_${month}` : `รายปี_${year}`}`, reportRows);
+    } catch (e: unknown) {
+      console.error('[Attendance] exportCsv failed:', e);
+      toast.error('ส่งออก CSV ไม่สำเร็จ: ' + errMsg(e));
+    }
   };
+
+  const printFormQuery = useMemo(() => {
+    const params = new URLSearchParams({ month: date.slice(0, 7) });
+    if (classId) params.set('classId', classId);
+    return params.toString();
+  }, [classId, date]);
+
+  const followUpQuery = useMemo(() => {
+    const params = new URLSearchParams({ date });
+    if (classId) params.set('classId', classId);
+    return params.toString();
+  }, [classId, date]);
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF7ED' }}>
@@ -608,7 +791,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
           >
             {isSuper ? '👑' : '👤'} {name || roleLabel(role)}
           </span>
-          <Link to="/print-form/attendance" style={{
+          <Link to={`/print-form/attendance?${printFormQuery}`} style={{
             background: 'rgba(255,255,255,0.2)', color: 'white', border: '1px solid rgba(255,255,255,0.4)',
             padding: '6px 12px', borderRadius: 8, fontWeight: 700, fontSize: '0.8rem',
             display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none',
@@ -741,8 +924,15 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               {!selectedDay.open && <span style={{ color: '#DC2626', fontSize: '0.72rem' }}>(วันหยุด / ปิดเรียน)</span>}
               {selectedDay.open && locked && <span style={{ color: '#EF4444', fontSize: '0.7rem' }}>(อ่านอย่างเดียว)</span>}
             </label>
-            <input type="date" value={date} max={today}
-              onChange={e => setDate(e.target.value)} style={inp} />
+            <input
+              type="date"
+              value={date}
+              max={today}
+              onChange={e => {
+                if (e.target.value && ISO_DATE_RE.test(e.target.value)) setDate(e.target.value);
+              }}
+              style={inp}
+            />
             <div style={{ fontSize: '0.72rem', color: '#94A3B8', marginTop: 4 }}>
               {fmtThai(date)}
               {selectedDay.reason === 'override' && selectedDay.open && (
@@ -759,7 +949,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
                 {recentDates.map(d => {
                   const isSel = d === date;
-                  const checked = recentDocs.some(docItem => docItem.classId === classId && docItem.date === d && Object.keys(docItem.records || {}).length > 0);
+                  const checked = recentDocs.some(docItem => docItem.classId === classId && docItem.date === d && hasAttendanceMarks(docItem.records));
                   return (
                     <button
                       key={d}
@@ -785,13 +975,13 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         {/* Tabs */}
         <div style={{ display: 'flex', gap: 6, marginBottom: 14, overflowX: 'auto' }}>
           {([
-            ['check', <Users size={14} />, 'เช็คชื่อ'],
-            ['summary', <Calendar size={14} />, 'สรุป'],
-            ['stats', <BarChart3 size={14} />, 'สถิติ'],
-            ['school', <BarChart3 size={14} />, '🏫 ทั้งโรงเรียน'],
-            ...(isSuper ? [['history', <Calendar size={14} />, '🗓️ ประวัติย้อนหลัง']] : []),
-          ] as any[]).map(([k, ic, l]: any) => (
-            <button key={k} onClick={() => setTab(k)} style={{
+            ['check', <Users size={14} key="check" />, 'เช็คชื่อ'],
+            ['summary', <Calendar size={14} key="summary" />, 'สรุป'],
+            ['stats', <BarChart3 size={14} key="stats" />, 'สถิติ'],
+            ['school', <BarChart3 size={14} key="school" />, '🏫 ทั้งโรงเรียน'],
+            ...(isSuper ? ([['history', <Calendar size={14} key="history" />, '🗓️ ประวัติย้อนหลัง']] as Array<[Tab, React.ReactNode, string]>) : []),
+          ] as Array<[Tab, React.ReactNode, string]>).map(([k, ic, l]) => (
+            <button key={k} type="button" onClick={() => setTab(k)} style={{
               ...tabBtn, whiteSpace: 'nowrap',
               background: tab === k ? BRAND : 'white',
               color: tab === k ? 'white' : '#475569',
@@ -888,20 +1078,21 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                 fontSize: '0.82rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
               }}>
                 <span>ℹ️ มีการอัปเดตข้อมูลวันนี้จากหน้าอื่น (เช่น อาหาร/เวร) ระบบคงค่าที่คุณติ๊กไว้ให้ — กดบันทึกเพื่อผสานข้อมูล</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRecords(latestRemoteRecordsRef.current);
-                    setDirtyFlag(false);
-                  }}
-                  style={{
-                    marginLeft: 'auto', background: 'white', border: '1px solid #93C5FD', color: '#1D4ED8',
-                    borderRadius: 8, padding: '4px 10px', fontWeight: 800, fontSize: '0.76rem', cursor: 'pointer',
-                    display: 'inline-flex', alignItems: 'center', gap: 4,
-                  }}
-                >
-                  <RefreshCw size={12} /> โหลดค่าจากระบบแทน
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearedRef.current = false;
+                      setRecords(latestRemoteRecordsRef.current);
+                      setDirtyFlag(false);
+                    }}
+                    style={{
+                      marginLeft: 'auto', background: 'white', border: '1px solid #93C5FD', color: '#1D4ED8',
+                      borderRadius: 8, padding: '4px 10px', fontWeight: 800, fontSize: '0.76rem', cursor: 'pointer',
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
+                    }}
+                  >
+                    <RefreshCw size={12} /> โหลดค่าจากระบบแทน
+                  </button>
               </div>
             )}
 
@@ -915,13 +1106,13 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                 ⚠️ {loadError}
               </div>
             )}
-            {!loadError && !docLoaded && !!classId && !isClosedBlocked && !isFutureDate && (
+            {!loadError && (!rosterLoaded || (!docLoaded && !!classId)) && !isClosedBlocked && !isFutureDate && (
               <div style={{
                 background: '#E0F2FE', border: '1px solid #BAE6FD', color: '#075985',
                 padding: '10px 14px', borderRadius: 10, marginBottom: 12,
                 fontSize: '0.85rem', fontWeight: 700,
               }}>
-                ⏳ กำลังโหลดข้อมูลเช็คชื่อเดิมจากระบบ… กรุณารอสักครู่ก่อนบันทึก
+                ⏳ {!rosterLoaded ? 'กำลังโหลดรายชื่อห้องเรียนจากระบบ…' : 'กำลังโหลดข้อมูลเช็คชื่อเดิมจากระบบ…'} กรุณารอสักครู่ก่อนบันทึก
               </div>
             )}
 
@@ -930,24 +1121,90 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
               <>
                 {/* Quick actions */}
                 <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <button onClick={() => markAll('present')} disabled={cannotEdit}
+                  <button type="button" onClick={markAllPresentAndSave} disabled={saving || cannotEdit}
+                    style={{ ...quickBtn, background: '#059669', opacity: saving || cannotEdit ? 0.4 : 1 }}>
+                    ✓ มาครบ &amp; บันทึกทันที
+                  </button>
+                  <button type="button" onClick={() => markAll('present')} disabled={cannotEdit}
                     style={{ ...quickBtn, background: BRAND, opacity: cannotEdit ? 0.4 : 1 }}>
                     ✓ มาทั้งหมด
                   </button>
-                  <button onClick={clearAll} disabled={cannotEdit}
+                  <button type="button" onClick={clearAll} disabled={cannotEdit}
                     style={{ ...quickBtn, background: '#EF4444', opacity: cannotEdit ? 0.4 : 1 }}>
                     ↺ ล้างทั้งหมด
                   </button>
-                  <button onClick={save} disabled={saving || cannotEdit}
+                  <button
+                    type="button"
+                    onClick={() => setShowExtras(v => !v)}
+                    style={{
+                      ...quickBtn,
+                      background: showExtras ? '#1E293B' : 'white',
+                      color: showExtras ? 'white' : '#334155',
+                      border: '1px solid #CBD5E1',
+                      gap: 5,
+                    }}
+                  >
+                    <SlidersHorizontal size={13} />
+                    ข้อยกเว้น นม/แปรง/ข้าว/เวร{exceptionCount > 0 ? ` (${exceptionCount})` : ''}
+                  </button>
+                  <button type="button" onClick={copyLineReport}
+                    style={{ ...quickBtn, background: '#06C755', gap: 5 }}>
+                    <Copy size={13} /> คัดลอกรายงานส่ง LINE
+                  </button>
+                  <button type="button" onClick={save} disabled={saving || cannotEdit}
                     style={{ ...quickBtn, background: '#0F172A', marginLeft: 'auto', opacity: cannotEdit ? 0.4 : 1 }}>
-                    <Save size={14} style={{ marginRight: 4 }} />{saving ? 'กำลังบันทึก…' : !docLoaded ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
+                    <Save size={14} style={{ marginRight: 4 }} />{saving ? 'กำลังบันทึก…' : (!rosterLoaded || !docLoaded) ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
                   </button>
                   {savedAt && !dirty && <span style={{ fontSize: '0.72rem', color: BRAND, fontWeight: 700 }}>✓ {savedAt.toLocaleTimeString('th-TH')}</span>}
                   {dirty && <span style={{ fontSize: '0.72rem', color: '#B45309', fontWeight: 800 }}>● ยังไม่ได้บันทึก</span>}
                 </div>
 
+                {/* Post-Save Shortcut Bar: jump straight to Homeroom / Saving for the same room & date */}
+                {!dirty && (savedAt || (docLoaded && checkedTotal > 0)) && classId && (
+                  <div style={{
+                    background: '#ECFDF5', border: '1px solid #86EFAC', borderRadius: 12,
+                    padding: '10px 14px', marginBottom: 12,
+                    display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                  }}>
+                    <span style={{ fontWeight: 900, color: '#166534', fontSize: '0.86rem' }}>
+                      ✅ เช็คชื่อเสร็จแล้ว →
+                    </span>
+                    <Link
+                      to={`/homeroom?${followUpQuery}`}
+                      style={{
+                        background: '#7C3AED', color: 'white', textDecoration: 'none',
+                        padding: '7px 13px', borderRadius: 9, fontWeight: 800, fontSize: '0.8rem',
+                        display: 'inline-flex', alignItems: 'center', gap: 5,
+                      }}
+                    >
+                      🏫 บันทึกโฮมรูมวันนี้
+                    </Link>
+                    <Link
+                      to={`/saving?${followUpQuery}`}
+                      style={{
+                        background: '#10B981', color: 'white', textDecoration: 'none',
+                        padding: '7px 13px', borderRadius: 9, fontWeight: 800, fontSize: '0.8rem',
+                        display: 'inline-flex', alignItems: 'center', gap: 5,
+                      }}
+                    >
+                      💰 บันทึกออมเงินวันนี้
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={copyLineReport}
+                      style={{
+                        background: 'white', color: '#15803D', border: '1px solid #86EFAC',
+                        padding: '7px 12px', borderRadius: 9, fontWeight: 800, fontSize: '0.8rem',
+                        cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 5,
+                      }}
+                    >
+                      <Copy size={13} /> คัดลอกส่ง LINE
+                    </button>
+                  </div>
+                )}
+
                 {/* Mini summary */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 8, marginBottom: 14 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8, marginBottom: 14 }}>
                   <Stat label="มา" value={counts.present} color={STATUS_COLORS.present} />
                   <Stat label="ขาด" value={counts.absent} color={STATUS_COLORS.absent} />
                   <Stat label="ลา" value={counts.leave} color={STATUS_COLORS.leave} />
@@ -960,23 +1217,33 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                     const r = activeRecords[s.id];
                     const st = r?.status;
                     const borderColor = st ? STATUS_COLORS[st] : '#CBD5E1';
+                    const hasAnyException = st === 'present' && !!(r?.noMilk || r?.noBrush || r?.noLunch || r?.noDuty);
                     return (
                       <div key={s.id} style={{
                         background: 'white', borderRadius: 12, padding: '12px 14px',
-                        display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+                        display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
                         borderLeft: `4px solid ${borderColor}`,
                       }}>
                         <span style={{ fontWeight: 800, color: '#94A3B8', minWidth: 24 }}>{i + 1}</span>
-                        <span style={{ fontSize: '1.6rem' }}>{s.emoji || '🧒'}</span>
-                        <div style={{ flex: 1, minWidth: 180 }}>
-                          <div style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
-                            {s.code} {!st && <span style={{ color: '#94A3B8', fontWeight: 700 }}>· ยังไม่เช็ค</span>}
+                        <span style={{ fontSize: '1.5rem' }}>{s.emoji || '🧒'}</span>
+                        <div style={{ flex: 1, minWidth: 150 }}>
+                          <div style={{ fontSize: '0.72rem', color: '#94A3B8', display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <span>{s.code}</span>
+                            {!st && <span style={{ color: '#94A3B8', fontWeight: 700 }}>· ยังไม่เช็ค</span>}
+                            {!showExtras && hasAnyException && (
+                              <span style={{ display: 'inline-flex', gap: 3, flexWrap: 'wrap' }}>
+                                {r?.noMilk && <span style={miniExBadge}>🥛งดนม</span>}
+                                {r?.noBrush && <span style={miniExBadge}>🦷งดแปรง</span>}
+                                {r?.noLunch && <span style={miniExBadge}>🍱งดข้าว</span>}
+                                {r?.noDuty && <span style={miniExBadge}>🧹งดเวร</span>}
+                              </span>
+                            )}
                           </div>
                           <div style={{ fontWeight: 700, color: '#0F172A' }}>{s.name}</div>
                         </div>
                         <div style={{ display: 'flex', gap: 4 }}>
                           {(['present', 'absent', 'leave'] as Status[]).map(status => (
-                            <button key={status} onClick={() => setStatus(s.id, status)}
+                            <button key={status} type="button" onClick={() => setStatus(s.id, status)}
                               disabled={cannotEdit}
                               style={{
                               padding: '8px 12px', borderRadius: 10, border: 'none',
@@ -993,16 +1260,20 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                           ))}
                         </div>
 
-                        {st === 'present' && (
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {showExtras && st === 'present' && (
+                          <div style={{
+                            display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap',
+                            flexBasis: '100%', paddingTop: 6, borderTop: '1px dashed #F1F5F9',
+                          }}>
                             <button
+                              type="button"
                               onClick={() => setMilk(s.id, !!r?.noMilk)}
                               disabled={cannotEdit}
                               style={{
-                                background: r?.noMilk ? '#F1F5F9' : '#DBEAFE',
-                                color: r?.noMilk ? '#64748B' : '#1E40AF',
-                                border: `1px solid ${r?.noMilk ? '#CBD5E1' : '#93C5FD'}`,
-                                borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
+                                background: r?.noMilk ? '#FEE2E2' : '#DBEAFE',
+                                color: r?.noMilk ? '#991B1B' : '#1E40AF',
+                                border: `1px solid ${r?.noMilk ? '#FCA5A5' : '#93C5FD'}`,
+                                borderRadius: 8, padding: '5px 10px', fontSize: '0.75rem', fontWeight: 800,
                                 cursor: cannotEdit ? 'not-allowed' : 'pointer',
                                 opacity: cannotEdit ? 0.5 : 1,
                                 display: 'inline-flex', alignItems: 'center', gap: 4,
@@ -1011,13 +1282,14 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                               🥛 {r?.noMilk ? 'ไม่กินนม' : 'กินนม'}
                             </button>
                             <button
+                              type="button"
                               onClick={() => setBrush(s.id, !!r?.noBrush)}
                               disabled={cannotEdit}
                               style={{
-                                background: r?.noBrush ? '#F1F5F9' : '#CFFAFE',
-                                color: r?.noBrush ? '#64748B' : '#0891B2',
-                                border: `1px solid ${r?.noBrush ? '#CBD5E1' : '#67E8F9'}`,
-                                borderRadius: 10, padding: '8px 12px', fontSize: '0.78rem', fontWeight: 800,
+                                background: r?.noBrush ? '#FEE2E2' : '#CFFAFE',
+                                color: r?.noBrush ? '#991B1B' : '#0891B2',
+                                border: `1px solid ${r?.noBrush ? '#FCA5A5' : '#67E8F9'}`,
+                                borderRadius: 8, padding: '5px 10px', fontSize: '0.75rem', fontWeight: 800,
                                 cursor: cannotEdit ? 'not-allowed' : 'pointer',
                                 opacity: cannotEdit ? 0.5 : 1,
                                 display: 'inline-flex', alignItems: 'center', gap: 4,
@@ -1025,15 +1297,56 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                             >
                               🦷 {r?.noBrush ? 'ไม่แปรงฟัน' : 'แปรงฟัน'}
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => setLunch(s.id, !!r?.noLunch)}
+                              disabled={cannotEdit}
+                              style={{
+                                background: r?.noLunch ? '#FEE2E2' : '#FFEDD5',
+                                color: r?.noLunch ? '#991B1B' : '#9A3412',
+                                border: `1px solid ${r?.noLunch ? '#FCA5A5' : '#FDBA74'}`,
+                                borderRadius: 8, padding: '5px 10px', fontSize: '0.75rem', fontWeight: 800,
+                                cursor: cannotEdit ? 'not-allowed' : 'pointer',
+                                opacity: cannotEdit ? 0.5 : 1,
+                                display: 'inline-flex', alignItems: 'center', gap: 4,
+                              }}
+                            >
+                              🍱 {r?.noLunch ? 'งดข้าว' : 'กินข้าว'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDuty(s.id, !!r?.noDuty)}
+                              disabled={cannotEdit}
+                              style={{
+                                background: r?.noDuty ? '#FEE2E2' : '#D1FAE5',
+                                color: r?.noDuty ? '#991B1B' : '#065F46',
+                                border: `1px solid ${r?.noDuty ? '#FCA5A5' : '#6EE7B7'}`,
+                                borderRadius: 8, padding: '5px 10px', fontSize: '0.75rem', fontWeight: 800,
+                                cursor: cannotEdit ? 'not-allowed' : 'pointer',
+                                opacity: cannotEdit ? 0.5 : 1,
+                                display: 'inline-flex', alignItems: 'center', gap: 4,
+                              }}
+                            >
+                              🧹 {r?.noDuty ? 'งดเวร' : 'ทำเวร'}
+                            </button>
+                            <input
+                              placeholder="หมายเหตุ..."
+                              value={r?.note || ''}
+                              readOnly={cannotEdit}
+                              onChange={e => setNote(s.id, e.target.value)}
+                              style={{ ...inp, maxWidth: 200, minWidth: 130, flex: '1 1 140px', padding: '5px 10px', fontSize: '0.76rem' }}
+                            />
                           </div>
                         )}
-                        <input
-                          placeholder="หมายเหตุ..."
-                          value={r?.note || ''}
-                          readOnly={cannotEdit}
-                          onChange={e => setNote(s.id, e.target.value)}
-                          style={{ ...inp, maxWidth: 180, fontSize: '0.78rem' }}
-                        />
+                        {(!showExtras || st !== 'present') && (
+                          <input
+                            placeholder="หมายเหตุ..."
+                            value={r?.note || ''}
+                            readOnly={cannotEdit}
+                            onChange={e => setNote(s.id, e.target.value)}
+                            style={{ ...inp, maxWidth: 180, fontSize: '0.78rem' }}
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -1102,20 +1415,30 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
             </div>
 
             <div style={{ background: 'white', borderRadius: 14, padding: '1rem', marginBottom: 14 }}>
-              <h6 style={{ fontWeight: 800, color: '#0F172A', marginBottom: 12 }}>นักเรียนที่ขาด/ลา วันนี้</h6>
-              {students.filter(s => activeRecords[s.id] && activeRecords[s.id].status !== 'present').length === 0 ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+                <h6 style={{ fontWeight: 800, color: '#0F172A', margin: 0, flex: 1 }}>นักเรียนที่ขาด/ลา วันนี้</h6>
+                <button type="button" onClick={copyLineReport} style={{
+                  background: '#06C755', color: 'white', border: 'none', borderRadius: 9,
+                  padding: '7px 13px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                }}>
+                  <Copy size={13} /> คัดลอกรายงานส่ง LINE
+                </button>
+              </div>
+              {students.filter(s => activeRecords[s.id]?.status && activeRecords[s.id].status !== 'present').length === 0 ? (
                 <div style={{ color: '#94A3B8', fontSize: '0.85rem' }}>ไม่มี ✓</div>
               ) : (
                 <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-                  {students.filter(s => activeRecords[s.id] && activeRecords[s.id].status !== 'present').map(s => {
+                  {students.filter(s => activeRecords[s.id]?.status && activeRecords[s.id].status !== 'present').map(s => {
                     const r = activeRecords[s.id];
+                    const st = r.status!;
                     return (
                       <li key={s.id} style={{
-                        padding: '8px 12px', borderLeft: `3px solid ${STATUS_COLORS[r.status]}`,
+                        padding: '8px 12px', borderLeft: `3px solid ${STATUS_COLORS[st]}`,
                         background: '#FFF7ED', marginBottom: 6, borderRadius: 6,
                       }}>
                         <span style={{ fontWeight: 700 }}>{s.name}</span> ·{' '}
-                        <span style={{ color: STATUS_COLORS[r.status], fontWeight: 700 }}>{STATUS_LABELS[r.status]}</span>
+                        <span style={{ color: STATUS_COLORS[st], fontWeight: 700 }}>{STATUS_LABELS[st]}</span>
                         {r.note && <span style={{ color: '#64748B', fontSize: '0.8rem' }}> — {r.note}</span>}
                       </li>
                     );
@@ -1227,7 +1550,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
         {/* SCHOOL-WIDE TAB */}
         {tab === 'school' && (
-          <SchoolStats classes={classes} onJump={(cid) => { setClassId(cid); setTab('check'); }} />
+          <SchoolStats classes={classes} onJump={(cid) => { setClassId(cid); setDate(todayIso()); setTab('check'); }} />
         )}
 
         {/* HISTORY TAB — super only */}
@@ -1364,8 +1687,8 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
       const docs = allDocs.filter(d => d.classId === c.classId);
       let p = 0, a = 0, l = 0, days = 0;
       docs.forEach(d => {
+        if (!hasAttendanceMarks(d.records)) return;
         const recs = Object.values(d.records || {});
-        if (recs.length === 0) return;
         days++;
         recs.forEach(r => {
           if (r.status === 'present') p++;
@@ -1382,10 +1705,10 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
   // ─── Today's attendance per class ───
   const todayPerClass = useMemo(() => {
     const map = new Map<string, AttDoc>();
-    allDocs.filter(d => d.date === today && Object.keys(d.records || {}).length > 0).forEach(d => map.set(d.classId, d));
+    allDocs.filter(d => d.date === today && hasAttendanceMarks(d.records)).forEach(d => map.set(d.classId, d));
     return classes.map(c => {
       const doc = map.get(c.classId);
-      if (!doc || Object.keys(doc.records || {}).length === 0) return { c, status: 'pending' as const, p: 0, a: 0, l: 0 };
+      if (!doc || !hasAttendanceMarks(doc.records)) return { c, status: 'pending' as const, p: 0, a: 0, l: 0 };
       let p = 0, a = 0, l = 0;
       Object.values(doc.records || {}).forEach(r => {
         if (r.status === 'present') p++;
@@ -1401,8 +1724,8 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
   const trend = useMemo(() => {
     const byDate: Record<string, { p: number; a: number; l: number }> = {};
     allDocs.forEach(d => {
+      if (!hasAttendanceMarks(d.records)) return;
       const recs = Object.values(d.records || {});
-      if (recs.length === 0) return;
       if (!byDate[d.date]) byDate[d.date] = { p: 0, a: 0, l: 0 };
       recs.forEach(r => {
         if (r.status === 'present') byDate[d.date].p++;
@@ -1458,7 +1781,7 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
         borderRadius: 14, padding: '1.25rem',
       }}>
         <div style={{ fontSize: '0.85rem', opacity: 0.85, fontWeight: 700, letterSpacing: 1 }}>📊 ภาพรวมวันนี้ — {fmtThai(today)}</div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5,1fr)', gap: 10, marginTop: 12 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 10, marginTop: 12 }}>
           <BigStat label="นักเรียนทั้งโรงเรียน" value={totalStudents} color="#60A5FA" />
           <BigStat label="มาเรียน" value={todayP} color="#FF6A01" />
           <BigStat label="ขาด" value={todayA} color="#EF4444" />
@@ -1605,3 +1928,4 @@ const lbl: React.CSSProperties = { fontSize: '0.78rem', fontWeight: 700, color: 
 const inp: React.CSSProperties = { width: '100%', padding: '8px 12px', borderRadius: 10, border: '1px solid #E2E8F0', fontSize: '0.9rem' };
 const tabBtn: React.CSSProperties = { padding: '8px 14px', borderRadius: 10, border: 'none', cursor: 'pointer', fontWeight: 800, fontSize: '0.85rem', display: 'inline-flex', alignItems: 'center', gap: 6 };
 const quickBtn: React.CSSProperties = { padding: '8px 14px', borderRadius: 10, border: 'none', cursor: 'pointer', fontWeight: 800, fontSize: '0.8rem', color: 'white', display: 'inline-flex', alignItems: 'center' };
+const miniExBadge: React.CSSProperties = { background: '#FEE2E2', color: '#991B1B', padding: '1px 6px', borderRadius: 999, fontSize: '0.68rem', fontWeight: 800 };

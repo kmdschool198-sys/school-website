@@ -24,8 +24,8 @@ import {
   MIN_CHECKED_DAYS_FOR_MS,
   type AttendanceDay,
 } from '../utils/attendanceHours';
-import { READ_ITEMS, TRAIT_ITEMS } from '../utils/assessment';
-import PlanEditor from '../components/sgs/PlanEditor';
+import { READ_ITEMS, TRAIT_ITEMS, type SubjectPlan } from '../utils/assessment';
+import PlanEditor, { type CopyPlanOption } from '../components/sgs/PlanEditor';
 import IndicatorGrid from '../components/sgs/IndicatorGrid';
 import ItemsGrid from '../components/sgs/ItemsGrid';
 import { useAcademicData, type ScorePatch } from '../utils/academicStorage';
@@ -35,6 +35,7 @@ import {
   effectiveGrade,
   scoreScheme,
   subjectsForSemester,
+  type AcademicStudentRecord,
   type ScoreScheme,
 } from '../data/academicData';
 import { downloadCsvReport } from '../utils/csvReport';
@@ -91,7 +92,7 @@ function PorPor5Content() {
   const { holidays, schoolDays } = useSchoolDays();
   const studentDetails = useStudentDetails(); // birth dates for the public results lookup (staff-only)
   const auth = useTeacherAuth();
-  const { plans, savePlan } = useAssessmentPlans();
+  const { plans, savePlan, deletePlan } = useAssessmentPlans();
   const { status: gradingStatus } = useGradingStatus();
   // SGS: once งานทะเบียน closes score entry only registrars can change scores
   const closedByRegistrar = !gradingStatus.entryOpen && !canManageStaffUsers(auth.role);
@@ -110,9 +111,24 @@ function PorPor5Content() {
     const allowed = cells.filter(c => canEditSubjectIn(c.classId, c.subjectCode));
     if (allowed.length) writeStudentScores(allowed);
   }, [canEditSubjectIn, writeStudentScores]);
-  // classes a teacher works with: the ones they teach a subject in, or are homeroom teacher of
-  const myClasses = useMemo(() => staffScope.isAdmin ? classesData : classesData.filter(c =>
-    staffScope.canManageClass(c) || c.subjects.some(s => staffScope.canEditSubject(s.teacher))), [classesData, staffScope]);
+  const [semesterLabel, setSemesterLabel] = useState<string>(() => defaultSemesterLabel('2569'));
+  const selectedTerm: '1' | '2' = semesterLabel.includes('ภาคเรียนที่ 2') ? '2' : '1';
+  // classes a teacher works with in the selected semester: homeroom classes or classes with a subject taught this term
+  const myClasses = useMemo(() => {
+    if (staffScope.isAdmin) return classesData;
+    return classesData.filter(c =>
+      staffScope.canManageClass(c)
+      || subjectsForSemester(c, selectedTerm).some(s => staffScope.canEditSubject(s.teacher))
+    );
+  }, [classesData, staffScope, selectedTerm]);
+  const hasClassesInOtherTerm = useMemo(() => {
+    if (staffScope.isAdmin || myClasses.length > 0) return false;
+    const otherTerm: '1' | '2' = selectedTerm === '1' ? '2' : '1';
+    return classesData.some(c =>
+      staffScope.canManageClass(c)
+      || subjectsForSemester(c, otherTerm).some(s => staffScope.canEditSubject(s.teacher))
+    );
+  }, [classesData, staffScope, myClasses.length, selectedTerm]);
   // nothing is editable until the score document has loaded, or a save would be built from blanks
   const baseLocked = closedByRegistrar || !scoresLoaded;
   const [entryTab, setEntryTab] = useState<'scores' | 'items'>('scores');
@@ -120,7 +136,6 @@ function PorPor5Content() {
   const [showPlanEditor, setShowPlanEditor] = useState(false);
   const [selectedClassId, setSelectedClassId] = useState<string>('m1');
   const [selectedSubjectCode, setSelectedSubjectCode] = useState<string>('ง21201');
-  const [semesterLabel, setSemesterLabel] = useState<string>(() => defaultSemesterLabel('2569'));
   const [savedToast, setSavedToast] = useState(false);
   const [printMode, setPrintMode] = useState(false);
   const [showPasteModal, setShowPasteModal] = useState(false);
@@ -138,7 +153,7 @@ function PorPor5Content() {
   useEffect(() => {
     return onSnapshot(collection(db, 'personnel'), snap => {
       snap.forEach(d => {
-        const data = d.data() as any;
+        const data = d.data() as { workGroup?: string; isHead?: boolean; name?: string };
         if (data.workGroup === 'academic' && data.isHead && data.name) {
           setAcademicHeadName(data.name);
         }
@@ -160,28 +175,26 @@ function PorPor5Content() {
   }, []);
 
   const currentClass = useMemo(
-    () => classesData.find(c => c.classId === selectedClassId) || classesData[0],
-    [classesData, selectedClassId]
+    () => myClasses.find(c => c.classId === selectedClassId) || myClasses[0] || classesData[0],
+    [myClasses, classesData, selectedClassId]
   );
 
-  const selectedTerm: '1' | '2' = semesterLabel.includes('ภาคเรียนที่ 2') ? '2' : '1';
   const semesterSubjects = useMemo(
     () => subjectsForSemester(currentClass, selectedTerm),
     [currentClass, selectedTerm]
   );
 
-  // a homeroom teacher may look at every subject of their class; other teachers see their own subjects
+  // a homeroom teacher may look at every subject of their class; other teachers see only their own subjects in this semester
   const visibleSubjects = useMemo(() => {
-    const base = semesterSubjects.length ? semesterSubjects : currentClass.subjects;
     return staffScope.isAdmin || staffScope.canManageClass(currentClass)
-      ? base
-      : base.filter(s => staffScope.canEditSubject(s.teacher));
+      ? semesterSubjects
+      : semesterSubjects.filter(s => staffScope.canEditSubject(s.teacher));
   }, [semesterSubjects, currentClass, staffScope]);
 
   const currentSubject = useMemo(
     () => visibleSubjects.find(s => s.code === selectedSubjectCode)
-      || semesterSubjects.find(s => s.code === selectedSubjectCode)
       || visibleSubjects[0]
+      || semesterSubjects[0]
       || currentClass.subjects[0],
     [visibleSubjects, semesterSubjects, currentClass.subjects, selectedSubjectCode]
   );
@@ -216,14 +229,36 @@ function PorPor5Content() {
 
   const handleClassChange = (cid: string) => {
     setSelectedClassId(cid);
-    const nextCls = classesData.find(c => c.classId === cid);
+    const nextCls = myClasses.find(c => c.classId === cid) || classesData.find(c => c.classId === cid);
     if (nextCls && nextCls.subjects.length > 0) {
       const nextSubjs = subjectsForSemester(nextCls, selectedTerm);
-      const list = nextSubjs.length ? nextSubjs : nextCls.subjects;
+      const scoped = staffScope.isAdmin || staffScope.canManageClass(nextCls)
+        ? nextSubjs
+        : nextSubjs.filter(s => staffScope.canEditSubject(s.teacher));
+      const list = scoped.length ? scoped : nextSubjs.length ? nextSubjs : nextCls.subjects;
       const own = list.find(s => staffScope.canEditSubject(s.teacher)) || list[0];
-      setSelectedSubjectCode(own.code);
+      if (own) setSelectedSubjectCode(own.code);
     }
   };
+
+  const copyPlanOptions = useMemo<CopyPlanOption[]>(() => {
+    const opts: CopyPlanOption[] = [];
+    for (const cls of classesData) {
+      if (cls.level !== currentClass.level) continue;
+      const clsPlans = plans[cls.classId];
+      if (!clsPlans) continue;
+      for (const [subCode, pl] of Object.entries(clsPlans)) {
+        if (cls.classId === currentClass.classId && subCode === currentSubject.code) continue;
+        const sub = cls.subjects.find(s => s.code === subCode);
+        opts.push({
+          key: `${cls.classId}|${subCode}`,
+          label: `${cls.shortName} · ${subCode} ${sub?.name || ''}`.trim(),
+          plan: pl as SubjectPlan,
+        });
+      }
+    }
+    return opts;
+  }, [classesData, plans, currentClass.level, currentClass.classId, currentSubject.code]);
 
   const gradeDistribution = useMemo(() => {
     const dist: Record<string, number> = {
@@ -250,7 +285,7 @@ function PorPor5Content() {
   // ================= 0. ตรวจเทียบเวลาเรียนจากระบบเช็คชื่อ (อ่านอย่างเดียว — ไม่เขียน Firestore ตอนเปิดหน้า!) =================
   useEffect(() => {
     let cancelled = false;
-    if (!scoresLoaded || baseLocked) {
+    if (!scoresLoaded || baseLocked || (!staffScope.isAdmin && myClasses.length === 0)) {
       setPendingAutoHours(null);
       return;
     }
@@ -300,7 +335,7 @@ function PorPor5Content() {
       if (!cancelled) setPendingAutoHours(null);
     });
     return () => { cancelled = true; };
-  }, [scoresLoaded, baseLocked, rosterClasses, currentClass, selectedTerm, scheme.yearly, holidays, schoolDays, semesterSubjects, canEditSubjectIn]);
+  }, [scoresLoaded, baseLocked, staffScope.isAdmin, myClasses.length, rosterClasses, currentClass, selectedTerm, scheme.yearly, holidays, schoolDays, semesterSubjects, canEditSubjectIn]);
 
   const applyPendingAutoHours = () => {
     if (!pendingAutoHours?.cells.length || baseLocked) return;
@@ -361,8 +396,8 @@ function PorPor5Content() {
         (underBelowThreshold > 0 ? ` · ต่ำกว่า 80% ${underBelowThreshold} คน (ยังไม่ติด มส เนื่องจากเช็คชื่อยังไม่ครบ ${MIN_CHECKED_DAYS_FOR_MS} วัน)` : '') +
         (unmatched.length > 0 ? ` · ไม่พบข้อมูลเช็คชื่อของ ${unmatched.length} คน: ${unmatched.slice(0, 3).join(', ')}${unmatched.length > 3 ? '…' : ''}` : '')
       );
-    } catch (err: any) {
-      toast.error('ดึงเวลาเรียนไม่สำเร็จ: ' + (err?.message || err));
+    } catch (err: unknown) {
+      toast.error('ดึงเวลาเรียนไม่สำเร็จ: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setSyncingAtt(false);
     }
@@ -430,8 +465,9 @@ function PorPor5Content() {
         const normalizedCode = normalizeResultCode(st.code);
         const scoresObj: Record<string, number> = {};
         for (const s of publishSubjects) {
-          const total = st.scores[s.code]?.total;
-          if (total !== undefined) scoresObj[`${s.code} ${s.name}`] = total;
+          const sc = st.scores[s.code];
+          const hasPublishedScore = sc && (sc.grade !== '' || (scheme.yearly && (sc.coursework > 0 || sc.finalExam > 0)));
+          if (hasPublishedScore && sc.total !== undefined) scoresObj[`${s.code} ${s.name}`] = sc.total;
         }
         const rInfo = ranksMap[st.code];
         // found with code + birth date; a student without a birth date on file cannot be looked up
@@ -454,8 +490,8 @@ function PorPor5Content() {
       await batch.commit();
       toast.success(`เผยแพร่ผลสอบชั้น ${currentClass.shortName}/1 (${semesterLabel}) ขึ้นหน้าเว็บ /results แล้ว (ค้นด้วยเลขประจำตัว + วันเกิด)` +
         (noBirthDate.length ? ` · ไม่มีวันเกิดในระบบ ${noBirthDate.length} คน จึงยังค้นไม่ได้: ${noBirthDate.slice(0, 3).join(', ')}` : ''));
-    } catch (err: any) {
-      toast.error('เผยแพร่ผลสอบออนไลน์ไม่สำเร็จ: ' + (err?.message || err));
+    } catch (err: unknown) {
+      toast.error('เผยแพร่ผลสอบออนไลน์ไม่สำเร็จ: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setPublishingOnline(false);
     }
@@ -491,7 +527,7 @@ function PorPor5Content() {
   };
 
   // ── Spreadsheet-style entry (debounced keystrokes + batched paste/fill) ──────────────
-  const scoreOf = useCallback((st: (typeof currentClass.students)[number]) =>
+  const scoreOf = useCallback((st: AcademicStudentRecord) =>
     st.scores[currentSubject.code] || blankScore(currentSubject.hours),
     [currentSubject.code, currentSubject.hours],
   );
@@ -728,6 +764,43 @@ function PorPor5Content() {
     ];
     downloadCsvReport(`ปพ5_${currentClass.shortName}_${currentSubject.code}_${currentSubject.name}`, rows);
   };
+
+  if (!staffScope.isAdmin && myClasses.length === 0) {
+    return (
+      <SmartSchoolLayout pageTitle="บันทึกคะแนน & พิมพ์เล่ม ปพ.5">
+        <div style={{
+          background: '#FFFFFF', borderRadius: 16, border: '1px solid #E2E8F0',
+          maxWidth: 580, margin: '28px auto', padding: '28px 24px', textAlign: 'center',
+          boxShadow: '0 4px 16px rgba(15,23,42,0.04)',
+        }}>
+          <div style={{ fontSize: '2.2rem', marginBottom: 8 }}>📘</div>
+          <h2 style={{ margin: '0 0 8px', fontSize: '1.12rem', fontWeight: 900, color: '#0F172A' }}>
+            {hasClassesInOtherTerm
+              ? `ไม่มีรายวิชาที่ท่านสอนใน${semesterLabel}`
+              : 'ยังไม่มีชั้นเรียนหรือรายวิชา ป.1–ม.3 ที่ท่านรับผิดชอบ'}
+          </h2>
+          <p style={{ margin: '0 0 18px', fontSize: '0.88rem', color: '#475569', lineHeight: 1.65 }}>
+            {hasClassesInOtherTerm
+              ? 'รายวิชาที่ท่านรับผิดชอบอยู่ในอีกภาคเรียนหนึ่ง สามารถสลับภาคเรียนด้านล่างเพื่อเข้าบันทึกคะแนนได้ทันที'
+              : 'ระบบ ปพ.5 ใช้สำหรับชั้นประถมศึกษาปีที่ 1 ถึง มัธยมศึกษาปีที่ 3 หากท่านเป็นครูผู้สอนหรือครูประจำชั้นแต่ยังไม่เห็นรายชื่อวิชา กรุณาแจ้งผู้ดูแลระบบตรวจสอบชื่อครูผู้สอนให้ตรงกับทะเบียนบุคลากร'}
+          </p>
+          <div style={{ maxWidth: 320, margin: '0 auto', textAlign: 'left' }}>
+            <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 800, color: '#334155', marginBottom: 6 }}>
+              📅 เปลี่ยนภาคเรียน / ปีการศึกษา
+            </label>
+            <select
+              value={semesterLabel}
+              onChange={e => setSemesterLabel(e.target.value)}
+              style={selStyle}
+            >
+              <option value="ภาคเรียนที่ 1 ปีการศึกษา 2569">ภาคเรียนที่ 1 ปีการศึกษา 2569</option>
+              <option value="ภาคเรียนที่ 2 ปีการศึกษา 2569">ภาคเรียนที่ 2 ปีการศึกษา 2569</option>
+            </select>
+          </div>
+        </div>
+      </SmartSchoolLayout>
+    );
+  }
 
   if (printMode) {
     return (
@@ -1134,18 +1207,37 @@ function PorPor5Content() {
             title={`คะแนนเต็มรายตัวชี้วัด ${currentSubject.code} ${currentSubject.name} (${currentClass.shortName})`}
             scheme={scheme}
             plan={subjectPlan}
+            copyOptions={copyPlanOptions}
             onSave={async plan => {
               if (!subjectEditable) return;
               await savePlan(currentClass.classId, currentSubject.code, plan);
               toast.success('บันทึกคะแนนเต็มรายตัวชี้วัดแล้ว');
             }}
+            onDelete={subjectPlan && subjectEditable ? async () => {
+              await deletePlan(currentClass.classId, currentSubject.code);
+            } : undefined}
             onClose={() => setShowPlanEditor(false)}
           />
         )}
 
         {entryTab === 'items' ? (
           <div style={{ background: '#FFFFFF', borderRadius: 16, border: '1px solid #E2E8F0', overflow: 'hidden' }}>
-            <ItemsGrid students={currentClass.students} subjectCode={currentSubject.code} locked={entryLocked} onSave={saveCell} />
+            <ItemsGrid
+              students={currentClass.students}
+              subjectCode={currentSubject.code}
+              locked={entryLocked}
+              onSave={saveCell}
+              onBatchSave={items => {
+                updateStudentScores(items.map(it => ({
+                  classId: currentClass.classId,
+                  studentCode: it.studentCode,
+                  subjectCode: currentSubject.code,
+                  patch: it.patch,
+                })));
+                setSavedToast(true);
+                setTimeout(() => setSavedToast(false), 1800);
+              }}
+            />
           </div>
         ) : subjectPlan ? (
           <div style={{ background: '#FFFFFF', borderRadius: 16, border: '1px solid #E2E8F0', overflow: 'hidden' }}>
@@ -1249,10 +1341,10 @@ function PorPor5Content() {
                         ...tdP5,
                         fontWeight: 900,
                         fontSize: '1rem',
-                        color: sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#DC2626' : '#15803D',
-                        background: sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#FEF2F2' : '#F0FDF4',
+                        color: !sc.grade ? '#64748B' : sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#DC2626' : '#15803D',
+                        background: !sc.grade ? '#F8FAFC' : sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#FEF2F2' : '#F0FDF4',
                       }}>
-                        {sc.grade}
+                        {sc.grade || (scheme.yearly ? <span style={{ fontSize: '0.72rem', fontWeight: 700 }}>รอภาค 2</span> : '-')}
                       </td>
                       <td style={tdP5}>
                         <select

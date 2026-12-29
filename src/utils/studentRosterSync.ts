@@ -5,6 +5,7 @@ export interface RosterStudent {
   code?: string;
   name: string;
   emoji?: string;
+  gender?: 'male' | 'female';
   status?: 'active' | 'transferred';
   exitDate?: string;
 }
@@ -116,11 +117,13 @@ export function detectRosterChanges(previous: RosterClass[], next: RosterClass[]
   };
 }
 
-function studentGender(student: RosterStudent) {
+function studentGender(student: RosterStudent): 'male' | 'female' {
+  if (student.gender === 'male' || student.gender === 'female') return student.gender;
   const name = student.name.trim();
-  if (/^(เด็กชาย|ด\.ช\.|นาย)\s*/.test(name) || student.emoji === '👦') return 'male';
   if (/^(เด็กหญิง|ด\.ญ\.|นางสาว|น\.ส\.|นาง)\s*/.test(name) || student.emoji === '👧') return 'female';
-  return null;
+  if (/^(เด็กชาย|ด\.ช\.|นาย)\s*/.test(name) || student.emoji === '👦') return 'male';
+  // Default to 'male' (same as inferGender in useSchoolRoster) so male + female === active.length
+  return 'male';
 }
 
 export function buildStudentCountRows(

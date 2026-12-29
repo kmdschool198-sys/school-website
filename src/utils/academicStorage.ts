@@ -27,8 +27,22 @@ import { activityOverall, courseworkFromDetail, detailHasMarks, itemsLevel, type
 const SCORES_DOC = doc(db, 'config', 'academic_scores_2569');
 const CACHE_KEY = 'kmd_academic_scores_cache_v2_2569';
 
-const CLEARABLE_SCORE_KEYS = ['term2Coursework', 'term2FinalExam', 'remedial'] as const;
+const CLEARABLE_SCORE_KEYS = ['term2Coursework', 'term2FinalExam', 'remedial', 'traitItems', 'readItems'] as const;
 type ClearableScoreKey = (typeof CLEARABLE_SCORE_KEYS)[number];
+
+export type EvaluationPatch = Partial<
+  Pick<
+    AcademicStudentRecord,
+    | 'traitResult'
+    | 'readThinkResult'
+    | 'activityResult'
+    | 'activities'
+    | 'homeroomComment1'
+    | 'homeroomComment2'
+    | 'competencies'
+    | 'competencyResult'
+  >
+>;
 
 function readCache(): ScoreOverrides {
   try {
@@ -236,17 +250,57 @@ export function useAcademicData() {
 
     const traitLevel = fields.traitItems ? itemsLevel(fields.traitItems) : null;
     if (traitLevel !== null) next.traitScore = traitLevel;
+    else if (fields.traitScore !== undefined && fields.traitItems === undefined) {
+      // Editing summary traitScore directly clears stale per-item traitItems so every view agrees
+      next.traitItems = undefined;
+    }
+
     const readLevel = fields.readItems ? itemsLevel(fields.readItems) : null;
     if (readLevel !== null) next.readThinkScore = readLevel;
+    else if (fields.readThinkScore !== undefined && fields.readItems === undefined) {
+      // Editing summary readThinkScore directly clears stale per-item readItems so every view agrees
+      next.readItems = undefined;
+    }
+
     const parts = {
       coursework: next.coursework ?? 0,
       finalExam: next.finalExam ?? 0,
       term2Coursework: next.term2Coursework,
       term2FinalExam: next.term2FinalExam,
     };
+    const patchTouchesScore =
+      fields.coursework !== undefined ||
+      fields.finalExam !== undefined ||
+      'term2Coursework' in fields ||
+      'term2FinalExam' in fields ||
+      fields.detail !== undefined;
+    const existingHasNumericGrade =
+      typeof prev.grade === 'string' &&
+      prev.grade.trim() !== '' &&
+      !Number.isNaN(Number(prev.grade));
+    const existingHasPositiveScore =
+      (prev.coursework ?? 0) > 0 ||
+      (prev.finalExam ?? 0) > 0 ||
+      prev.term2Coursework !== undefined ||
+      prev.term2FinalExam !== undefined ||
+      detailHasMarks(prev.detail?.[0]) ||
+      detailHasMarks(prev.detail?.[1]);
+    const hasEnteredScore = patchTouchesScore || existingHasNumericGrade || existingHasPositiveScore;
+
+    const computed = scoreFromParts(cls?.level ?? 'มัธยม', parts, special);
+    const resolvedGrade =
+      special === 'ร' || special === 'มส'
+        ? special
+        : hasEnteredScore
+          ? computed.grade
+          : specialGrade === null
+            ? ''
+            : prev.grade ?? '';
+
     const write: StudentSubjectScore = {
       ...parts,
-      ...scoreFromParts(cls?.level ?? 'มัธยม', parts, special),
+      total: computed.total,
+      grade: resolvedGrade,
       traitScore: next.traitScore ?? 3,
       readThinkScore: next.readThinkScore ?? 3,
       attendedHours: next.attendedHours ?? hours,
@@ -261,7 +315,9 @@ export function useAcademicData() {
     const clearedKeys: ClearableScoreKey[] = [];
     for (const ck of CLEARABLE_SCORE_KEYS) {
       const explicitlyCleared = (ck in fields && (fields[ck] === undefined || fields[ck] === null))
-        || (ck === 'term2Coursework' && !!fields.detail?.[1] && !detailHasMarks(fields.detail[1]) && detailHasMarks(prev.detail?.[1]));
+        || (ck === 'term2Coursework' && !!fields.detail?.[1] && !detailHasMarks(fields.detail[1]) && detailHasMarks(prev.detail?.[1]))
+        || (ck === 'traitItems' && fields.traitScore !== undefined && fields.traitItems === undefined)
+        || (ck === 'readItems' && fields.readThinkScore !== undefined && fields.readItems === undefined);
       if (write[ck] === undefined && (prev[ck] !== undefined || explicitlyCleared)) {
         clearedKeys.push(ck);
       }
@@ -312,12 +368,53 @@ export function useAcademicData() {
     applyLocally(evaluationWrite(classId, studentCode, { traitResult, readThinkResult, activityResult }));
   }, [applyLocally]);
 
+  /** Batch student evaluations (traits, reading, comments, competencies) in ONE Firestore write */
+  const updateStudentEvaluationsBatch = useCallback((
+    items: Array<{ classId: string; studentCode: string; patch: EvaluationPatch }>,
+  ) => {
+    if (!items.length) return;
+    const evaluations: Record<string, Record<string, EvaluationPatch>> = {};
+    for (const { classId, studentCode, patch } of items) {
+      if (!evaluations[classId]) evaluations[classId] = {};
+      const cleanPatch: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        if (v !== undefined) cleanPatch[k] = v;
+      }
+      evaluations[classId][studentCode] = {
+        ...(evaluations[classId][studentCode] || {}),
+        ...(cleanPatch as EvaluationPatch),
+      };
+    }
+    const write = { evaluations } as unknown as ScoreOverrides;
+    applyLocally(write, write as unknown as Record<string, unknown>);
+  }, [applyLocally]);
+
   /** ผ / มผ per activity; the overall activity result follows once every activity is marked */
   const updateStudentActivities = useCallback((classId: string, studentCode: string, activities: Record<string, ActivityMark>) => {
     const cls = viewRef.current.find(c => c.classId === classId);
     const overall = activityOverall(activities, (cls?.activities || []).map(a => a.code));
     const write: ScoreOverrides = { evaluations: { [classId]: { [studentCode]: { activities, ...(overall ? { activityResult: overall } : {}) } } } };
     applyLocally(write);
+  }, [applyLocally]);
+
+  /** Batch student activity updates (e.g. club sync, whole-class pass) in ONE Firestore write */
+  const updateStudentActivitiesBatch = useCallback((
+    items: Array<{ classId: string; studentCode: string; activities: Record<string, ActivityMark> }>,
+  ) => {
+    if (!items.length) return;
+    const evaluations: Record<string, Record<string, EvaluationPatch>> = {};
+    for (const { classId, studentCode, activities } of items) {
+      const cls = viewRef.current.find(c => c.classId === classId);
+      const overall = activityOverall(activities, (cls?.activities || []).map(a => a.code));
+      if (!evaluations[classId]) evaluations[classId] = {};
+      evaluations[classId][studentCode] = {
+        ...(evaluations[classId][studentCode] || {}),
+        activities,
+        ...(overall ? { activityResult: overall } : {}),
+      };
+    }
+    const write = { evaluations } as unknown as ScoreOverrides;
+    applyLocally(write, write as unknown as Record<string, unknown>);
   }, [applyLocally]);
 
   return {
@@ -329,7 +426,9 @@ export function useAcademicData() {
     updateStudentScore,
     updateStudentScores,
     updateStudentEvaluation,
+    updateStudentEvaluationsBatch,
     updateStudentActivities,
+    updateStudentActivitiesBatch,
     /** Re-read every entered score from the server. Never deletes or overwrites anyone's data. */
     resetToDefault: async () => {
       try {

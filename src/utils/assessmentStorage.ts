@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { deleteField, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import type { SubjectPlan } from './assessment';
 
@@ -26,7 +26,10 @@ export function useAssessmentPlans() {
   const savePlan = (classId: string, subjectCode: string, plan: SubjectPlan) =>
     setDoc(PLANS_DOC, { plans: { [classId]: { [subjectCode]: plan } }, updatedAt: Date.now() }, { merge: true });
 
-  return { plans, savePlan };
+  const deletePlan = (classId: string, subjectCode: string) =>
+    setDoc(PLANS_DOC, { plans: { [classId]: { [subjectCode]: deleteField() } }, updatedAt: Date.now() }, { merge: true });
+
+  return { plans, savePlan, deletePlan };
 }
 
 /** Score entry is open unless a registrar has closed it */

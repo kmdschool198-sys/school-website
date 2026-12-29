@@ -1,32 +1,71 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, doc, onSnapshot, setDoc, deleteDoc } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, collection, doc, onSnapshot, setDoc, deleteDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
+import { usePersonnel } from '../utils/usePersonnel';
+import { OFFICIAL_PERSONNEL } from '../data/personnelRoster';
+import { normalizePersonName } from '../utils/staffScope';
+import { toast } from './GlobalToast';
 import { Plus, Trash2, Edit2, Save, X, Users, UserPlus, List, Grid } from 'lucide-react';
 import type { Club, ClubType, ClubMember } from '../data/clubs';
 
 const TYPES: ClubType[] = ['ชุมนุม', 'ลูกเสือ-เนตรนารี', 'กิจกรรมพัฒนาผู้เรียน', 'อื่น ๆ'];
 
 interface Student { id: string; code?: string; name: string; emoji?: string; }
+interface RoomOption { id: string; label: string; students: Student[]; }
+
+const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 export default function ClubsManager() {
   const { classes: allRooms } = useSchoolRoster();
+  const personnel = usePersonnel();
   const [clubs, setClubs] = useState<Club[]>([]);
-  const [editing, setEditing] = useState<Club | null>(null);
+  const [editing, setEditing] = useState<{ club: Club; isNew: boolean } | null>(null);
   const [view, setView] = useState<'cards' | 'roster'>('cards');
 
+  const advisorOptions = useMemo(() => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const add = (name: string) => {
+      const key = normalizePersonName(name);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      names.push(name);
+    };
+    personnel
+      .filter(p => p.category !== 'support')
+      .forEach(p => add(p.name));
+    if (names.length === 0) {
+      OFFICIAL_PERSONNEL
+        .filter(p => p.cat !== 'support')
+        .forEach(p => add(p.name));
+    }
+    return names;
+  }, [personnel]);
+
   useEffect(() => {
-    return onSnapshot(collection(db, 'clubs'), snap => {
-      const arr: Club[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      arr.sort((a, b) => a.name.localeCompare(b.name, 'th'));
-      setClubs(arr);
-    });
+    return onSnapshot(
+      collection(db, 'clubs'),
+      snap => {
+        const arr: Club[] = [];
+        snap.forEach(d => arr.push({ ...(d.data() as Omit<Club, 'id'>), id: d.id }));
+        arr.sort((a, b) => a.name.localeCompare(b.name, 'th'));
+        setClubs(arr);
+      },
+      err => {
+        console.error('[ClubsManager] onSnapshot error:', err);
+        toast.error('โหลดรายชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
+      }
+    );
   }, []);
 
   const create = () => setEditing({
-    id: `club_${Date.now()}`, name: '', type: 'ชุมนุม', advisor: '',
-    description: '', members: [], createdAt: Date.now(),
+    isNew: true,
+    club: {
+      id: `club_${Date.now()}`, name: '', type: 'ชุมนุม', advisor: '',
+      description: '', members: [], createdAt: Date.now(),
+    },
   });
 
   const save = async (c: Club) => {
@@ -57,7 +96,10 @@ export default function ClubsManager() {
         return [...prev, clean as Club];
       });
       setEditing(null);
-    } catch (e: any) { alert('❌ บันทึกไม่สำเร็จ: ' + (e?.message || e)); }
+      toast.success(`บันทึกชุมนุม "${clean.name}" เรียบร้อย`);
+    } catch (e: unknown) {
+      toast.error('❌ บันทึกไม่สำเร็จ: ' + errorMessage(e));
+    }
   };
 
   const del = async (c: Club) => {
@@ -65,8 +107,10 @@ export default function ClubsManager() {
     try {
       await deleteDoc(doc(db, 'clubs', c.id));
       setClubs(prev => prev.filter(x => x.id !== c.id));
+      toast.success(`ลบ "${c.name}" เรียบร้อย`);
+    } catch (e: unknown) {
+      toast.error('❌ ลบไม่สำเร็จ: ' + errorMessage(e));
     }
-    catch (e: any) { alert('❌ ลบไม่สำเร็จ: ' + (e?.message || e)); }
   };
 
   return (
@@ -99,10 +143,23 @@ export default function ClubsManager() {
         <AllStudentsView allRooms={allRooms} clubs={clubs} />
       )}
       {view === 'cards' && (
-        <CardsView clubs={clubs} setEditing={setEditing} del={del} />
+        <CardsView
+          clubs={clubs}
+          setEditing={club => setEditing({ club, isNew: false })}
+          del={del}
+        />
       )}
 
-      {editing && <Editor item={editing} allRooms={allRooms} onSave={save} onCancel={() => setEditing(null)} />}
+      {editing && (
+        <Editor
+          item={editing.club}
+          isNew={editing.isNew}
+          allRooms={allRooms}
+          advisorOptions={advisorOptions}
+          onSave={save}
+          onCancel={() => setEditing(null)}
+        />
+      )}
     </div>
   );
 }
@@ -113,7 +170,6 @@ function CardsView({ clubs, setEditing, del }: {
 }) {
   return (
     <>
-
       {clubs.length === 0 ? (
         <div style={{ background: 'white', padding: '3rem', textAlign: 'center', color: '#94A3B8', borderRadius: 12 }}>
           ยังไม่มีชุมนุม — กดปุ่ม "สร้างชุมนุมใหม่" เพื่อเริ่มต้น
@@ -125,7 +181,7 @@ function CardsView({ clubs, setEditing, del }: {
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
                 <span style={{ background: typeColor(c.type) + '22', color: typeColor(c.type), padding: '2px 10px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 800 }}>{c.type}</span>
                 <span style={{ background: '#FFEDD5', color: '#7C2D12', padding: '2px 10px', borderRadius: 999, fontSize: '0.72rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Users size={11} />{c.members.length} คน
+                  <Users size={11} />{(c.members || []).length} คน
                 </span>
               </div>
               <div style={{ fontWeight: 900, fontSize: '1rem', color: '#0F172A' }}>{c.name}</div>
@@ -133,13 +189,12 @@ function CardsView({ clubs, setEditing, del }: {
               {c.description && <div style={{ fontSize: '0.78rem', color: '#475569', marginBottom: 8 }}>{c.description}</div>}
               <div style={{ display: 'flex', gap: 6 }}>
                 <button onClick={() => setEditing(c)} style={btnSm}><Edit2 size={12} /> แก้ไข</button>
-                <button onClick={() => del(c)} style={{ ...btnSm, color: '#DC2626', marginLeft: 'auto' }}><Trash2 size={12} /></button>
+                <button onClick={() => void del(c)} style={{ ...btnSm, color: '#DC2626', marginLeft: 'auto' }}><Trash2 size={12} /></button>
               </div>
             </div>
           ))}
         </div>
       )}
-
     </>
   );
 }
@@ -147,18 +202,18 @@ function CardsView({ clubs, setEditing, del }: {
 // ════════════════════════════════════════════════════════════════
 // All-students view: every student in a single table with a club-assign dropdown
 function AllStudentsView({ allRooms, clubs }: {
-  allRooms: Array<{ id: string; label: string; students: Student[] }>;
+  allRooms: RoomOption[];
   clubs: Club[];
 }) {
   const [filterClass, setFilterClass] = useState('');
-  const [filterClub, setFilterClub] = useState<'any' | 'none' | string>('any');
+  const [filterClub, setFilterClub] = useState<string>('any');
   const [search, setSearch] = useState('');
 
   // student id → list of clubs they're in
   const studentClubs = useMemo(() => {
     const map: Record<string, Club[]> = {};
     clubs.forEach(c => {
-      c.members.forEach(m => {
+      (c.members || []).forEach(m => {
         if (!map[m.studentId]) map[m.studentId] = [];
         map[m.studentId].push(c);
       });
@@ -175,19 +230,33 @@ function AllStudentsView({ allRooms, clubs }: {
     return out;
   }, [allRooms]);
 
+  const missingStats = useMemo(() => {
+    let noClub = 0;
+    let noScout = 0;
+    allStudents.forEach(({ s }) => {
+      const list = studentClubs[s.id] || [];
+      if (!list.some(c => c.type === 'ชุมนุม')) noClub++;
+      if (!list.some(c => c.type === 'ลูกเสือ-เนตรนารี')) noScout++;
+    });
+    return { noClub, noScout };
+  }, [allStudents, studentClubs]);
+
   const filtered = allStudents.filter(({ s, classLabel }) => {
     if (filterClass && classLabel !== filterClass) return false;
     if (search && !(s.name.includes(search) || (s.code || '').includes(search))) return false;
-    if (filterClub === 'none') return (studentClubs[s.id] || []).length === 0;
-    if (filterClub !== 'any' && filterClub) return (studentClubs[s.id] || []).some(c => c.id === filterClub);
+    const myList = studentClubs[s.id] || [];
+    if (filterClub === 'none') return myList.length === 0;
+    if (filterClub === 'no_club') return !myList.some(c => c.type === 'ชุมนุม');
+    if (filterClub === 'no_scout') return !myList.some(c => c.type === 'ลูกเสือ-เนตรนารี');
+    if (filterClub !== 'any' && filterClub) return myList.some(c => c.id === filterClub);
     return true;
   });
 
   const addToClub = async (student: Student, classLabel: string, clubId: string) => {
     const club = clubs.find(c => c.id === clubId);
     if (!club) return;
-    if (club.members.find(m => m.studentId === student.id)) {
-      alert('นักเรียนคนนี้อยู่ในชุมนุมนี้แล้ว');
+    if ((club.members || []).some(m => m.studentId === student.id)) {
+      toast.warn('นักเรียนคนนี้อยู่ในชุมนุมนี้แล้ว');
       return;
     }
     const newMember: ClubMember = {
@@ -195,23 +264,61 @@ function AllStudentsView({ allRooms, clubs }: {
       name: student.name, classLabel,
     };
     try {
-      await setDoc(doc(db, 'clubs', club.id), {
-        ...club, members: [...club.members, newMember],
+      await updateDoc(doc(db, 'clubs', club.id), {
+        members: arrayUnion(newMember),
+        updatedAt: Date.now(),
       });
-    } catch (e: any) { alert('❌ ' + (e?.message || e)); }
+      toast.success(`เพิ่ม ${student.name} เข้า "${club.name}" แล้ว`);
+    } catch (e: unknown) {
+      toast.error('❌ เพิ่มสมาชิกไม่สำเร็จ: ' + errorMessage(e));
+    }
   };
 
   const removeFromClub = async (student: Student, club: Club) => {
     if (!confirm(`เอา ${student.name} ออกจาก "${club.name}"?`)) return;
+    const target = (club.members || []).find(m => m.studentId === student.id);
+    if (!target) return;
     try {
-      await setDoc(doc(db, 'clubs', club.id), {
-        ...club, members: club.members.filter(m => m.studentId !== student.id),
+      await updateDoc(doc(db, 'clubs', club.id), {
+        members: arrayRemove(target),
+        updatedAt: Date.now(),
       });
-    } catch (e: any) { alert('❌ ' + (e?.message || e)); }
+      toast.success(`นำ ${student.name} ออกจาก "${club.name}" แล้ว`);
+    } catch (e: unknown) {
+      toast.error('❌ นำออกไม่สำเร็จ: ' + errorMessage(e));
+    }
   };
 
   return (
     <div>
+      {/* Quick missing-assignment filter chips */}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+        <button
+          type="button"
+          onClick={() => setFilterClub(filterClub === 'no_club' ? 'any' : 'no_club')}
+          style={{
+            padding: '6px 12px', borderRadius: 999, border: '1px solid #BFDBFE', cursor: 'pointer',
+            background: filterClub === 'no_club' ? '#2563EB' : '#EFF6FF',
+            color: filterClub === 'no_club' ? 'white' : '#1D4ED8',
+            fontWeight: 800, fontSize: '0.78rem',
+          }}
+        >
+          🔴 ยังไม่ลงชุมนุม ({missingStats.noClub} คน)
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilterClub(filterClub === 'no_scout' ? 'any' : 'no_scout')}
+          style={{
+            padding: '6px 12px', borderRadius: 999, border: '1px solid #A7F3D0', cursor: 'pointer',
+            background: filterClub === 'no_scout' ? '#059669' : '#ECFDF5',
+            color: filterClub === 'no_scout' ? 'white' : '#047857',
+            fontWeight: 800, fontSize: '0.78rem',
+          }}
+        >
+          🟠 ยังไม่ลงลูกเสือ-เนตรนารี ({missingStats.noScout} คน)
+        </button>
+      </div>
+
       {/* Filters */}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, background: 'white', padding: '10px 12px', borderRadius: 10 }}>
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="🔍 ค้นหาชื่อ/รหัส"
@@ -224,7 +331,9 @@ function AllStudentsView({ allRooms, clubs }: {
         <select value={filterClub} onChange={e => setFilterClub(e.target.value)}
           style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #E2E8F0' }}>
           <option value="any">— ทุกสถานะ —</option>
-          <option value="none">⚠️ ยังไม่อยู่ชุมนุมใด</option>
+          <option value="none">⚠️ ยังไม่อยู่กิจกรรมใดเลย</option>
+          <option value="no_club">🔴 ยังไม่ลงชุมนุม</option>
+          <option value="no_scout">🟠 ยังไม่ลงลูกเสือ-เนตรนารี</option>
           {clubs.map(c => <option key={c.id} value={c.id}>อยู่ใน: {c.name}</option>)}
         </select>
       </div>
@@ -247,7 +356,7 @@ function AllStudentsView({ allRooms, clubs }: {
               </tr>
             </thead>
             <tbody>
-              {filtered.map(({ s, classLabel, classId: _ }, i) => {
+              {filtered.map(({ s, classLabel }, i) => {
                 const myClubs = studentClubs[s.id] || [];
                 return (
                   <tr key={s.id} style={{ borderBottom: '1px solid #FFF7ED', background: i % 2 ? 'white' : '#FFFBF5' }}>
@@ -269,7 +378,7 @@ function AllStudentsView({ allRooms, clubs }: {
                               display: 'inline-flex', alignItems: 'center', gap: 3,
                             }}>
                               {c.name}
-                              <button onClick={() => removeFromClub(s, c)}
+                              <button onClick={() => void removeFromClub(s, c)}
                                 style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0 }}
                                 title="เอาออก">×</button>
                             </span>
@@ -278,7 +387,7 @@ function AllStudentsView({ allRooms, clubs }: {
                       )}
                     </td>
                     <td style={td}>
-                      <select value="" onChange={e => { if (e.target.value) addToClub(s, classLabel, e.target.value); e.target.value = ''; }}
+                      <select value="" onChange={e => { if (e.target.value) void addToClub(s, classLabel, e.target.value); e.target.value = ''; }}
                         style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #E2E8F0', fontSize: '0.78rem' }}>
                         <option value="">+ เพิ่ม...</option>
                         {clubs
@@ -301,14 +410,30 @@ function AllStudentsView({ allRooms, clubs }: {
   );
 }
 
-function Editor({ item, allRooms, onSave, onCancel }: {
-  item: Club; allRooms: Array<{ id: string; label: string; students: Student[] }>;
-  onSave: (c: Club) => void; onCancel: () => void;
+function Editor({ item, isNew, allRooms, advisorOptions, onSave, onCancel }: {
+  item: Club;
+  isNew: boolean;
+  allRooms: RoomOption[];
+  advisorOptions: string[];
+  onSave: (c: Club) => void;
+  onCancel: () => void;
 }) {
   const [c, setC] = useState(item);
   const [memberSearch, setMemberSearch] = useState('');
 
-  const memberSet = new Set(c.members.map(m => m.studentId));
+  const matchedPersonnel = useMemo(() => {
+    const key = normalizePersonName(c.advisor);
+    if (!key) return '';
+    return advisorOptions.find(name => normalizePersonName(name) === key) || '';
+  }, [c.advisor, advisorOptions]);
+
+  const [useCustomAdvisor, setUseCustomAdvisor] = useState<boolean>(() => {
+    if (!item.advisor.trim()) return false;
+    const key = normalizePersonName(item.advisor);
+    return !advisorOptions.some(name => normalizePersonName(name) === key);
+  });
+
+  const memberSet = new Set((c.members || []).map(m => m.studentId));
 
   const toggleMember = (s: Student, classLabel: string) => {
     if (memberSet.has(s.id)) {
@@ -322,30 +447,31 @@ function Editor({ item, allRooms, onSave, onCancel }: {
     }
   };
 
-  const addAllFromClass = (room: typeof allRooms[number]) => {
+  const addAllFromClass = (room: RoomOption) => {
     const additions: ClubMember[] = [];
     room.students.forEach(s => {
       if (!memberSet.has(s.id)) {
         additions.push({ studentId: s.id, code: s.code || s.id, name: s.name, classLabel: room.label });
       }
     });
-    if (additions.length === 0) { alert('ทุกคนในชั้นนี้เป็นสมาชิกอยู่แล้ว'); return; }
+    if (additions.length === 0) { toast.info('ทุกคนในชั้นนี้เป็นสมาชิกอยู่แล้ว'); return; }
     setC({ ...c, members: [...c.members, ...additions] });
   };
 
-  const removeAllFromClass = (room: typeof allRooms[number]) => {
-    setC({ ...c, members: c.members.filter(m => m.classLabel !== room.label) });
+  const removeAllFromClass = (room: RoomOption) => {
+    const roomIds = new Set(room.students.map(s => s.id));
+    setC({ ...c, members: c.members.filter(m => !roomIds.has(m.studentId)) });
   };
 
   return (
     <div onClick={onCancel} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
       <div onClick={e => e.stopPropagation()} style={{ background: 'white', borderRadius: 16, maxWidth: 900, width: '100%', maxHeight: '92vh', overflow: 'auto', padding: '1.5rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12 }}>
-          <h5 style={{ margin: 0, fontWeight: 900, flex: 1 }}>✏️ {c.id.startsWith('club_') ? 'สร้าง' : 'แก้ไข'}ชุมนุม</h5>
+          <h5 style={{ margin: 0, fontWeight: 900, flex: 1 }}>✏️ {isNew ? 'สร้างชุมนุมใหม่' : 'แก้ไขชุมนุม'}</h5>
           <button onClick={onCancel} style={{ background: 'none', border: 'none', cursor: 'pointer' }}><X size={22} /></button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10, marginBottom: 14 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10, marginBottom: 14 }}>
           <div>
             <label style={lbl}>ชื่อชุมนุม/กิจกรรม *</label>
             <input value={c.name} onChange={e => setC({ ...c, name: e.target.value })}
@@ -359,8 +485,33 @@ function Editor({ item, allRooms, onSave, onCancel }: {
           </div>
           <div>
             <label style={lbl}>ครูที่ปรึกษา *</label>
-            <input value={c.advisor} onChange={e => setC({ ...c, advisor: e.target.value })}
-              placeholder="ชื่อ-สกุลครู" style={inp} />
+            <select
+              value={useCustomAdvisor ? '__custom__' : matchedPersonnel}
+              onChange={e => {
+                const v = e.target.value;
+                if (v === '__custom__') {
+                  setUseCustomAdvisor(true);
+                } else {
+                  setUseCustomAdvisor(false);
+                  setC({ ...c, advisor: v });
+                }
+              }}
+              style={inp}
+            >
+              <option value="">— เลือกครูจากทะเบียนบุคลากร —</option>
+              {advisorOptions.map(name => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+              <option value="__custom__">✏️ พิมพ์เอง (เช่น ครูหลายคน / วิทยากร)</option>
+            </select>
+            {useCustomAdvisor && (
+              <input
+                value={c.advisor}
+                onChange={e => setC({ ...c, advisor: e.target.value })}
+                placeholder="ระบุชื่อ-สกุลครู (คั่นด้วย , ถ้าหลายคน)"
+                style={{ ...inp, marginTop: 6 }}
+              />
+            )}
           </div>
           <div>
             <label style={lbl}>คำอธิบาย</label>
@@ -437,8 +588,8 @@ function Editor({ item, allRooms, onSave, onCancel }: {
 
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
           <button onClick={onCancel} style={btnSecondary}>ยกเลิก</button>
-          <button onClick={() => onSave(c)} disabled={!c.name || !c.advisor}
-            style={{ ...btnPrimary, opacity: (!c.name || !c.advisor) ? 0.4 : 1 }}>
+          <button onClick={() => onSave(c)} disabled={!c.name.trim() || !c.advisor.trim()}
+            style={{ ...btnPrimary, opacity: (!c.name.trim() || !c.advisor.trim()) ? 0.4 : 1 }}>
             <Save size={14} /> บันทึก ({c.members.length} สมาชิก)
           </button>
         </div>

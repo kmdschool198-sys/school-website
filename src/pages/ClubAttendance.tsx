@@ -1,9 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { collection, deleteField, doc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { collection, deleteField, doc, onSnapshot, query, setDoc, where, type FieldValue } from 'firebase/firestore';
 import { db } from '../firebase';
-import { Check, X as XIcon, Clock, Save, Download, ChevronLeft, LogOut, Users, ClipboardCheck, Printer } from 'lucide-react';
-import type { Club, ClubAttendanceDoc, AttStatus, ClubEvaluation, EvalLevel } from '../data/clubs';
+import { Check, X as XIcon, Clock, Save, Download, ChevronLeft, LogOut, Users, ClipboardCheck, Printer, CalendarClock } from 'lucide-react';
+import type { Club, ClubAttendanceDoc, ClubMember, AttStatus, ClubEvaluation, EvalLevel } from '../data/clubs';
 import { EVAL_LABELS } from '../data/clubs';
 import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacherAuth';
 import { namesInclude } from '../utils/staffScope';
@@ -12,13 +12,49 @@ import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRo
 import { SCHOOL_NAME } from '../config/siteLinks';
 import { todayIso } from '../utils/dates';
 import { useSchoolDays } from '../utils/useSchoolDays';
-import { resolveSchoolDay } from '../data/schoolCalendar';
+import { resolveSchoolDay, type SchoolDayOverride } from '../data/schoolCalendar';
 import { toast } from '../components/GlobalToast';
 
 const BRAND = '#FF6A01';
 const STATUS_COLORS: Record<AttStatus, string> = { present: BRAND, absent: '#EF4444', leave: '#F59E0B' };
 const STATUS_LABELS: Record<AttStatus, string> = { present: 'มา', absent: 'ขาด', leave: 'ลา' };
 type CsvPeriod = 'month' | 'year';
+
+const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
+
+function isoFromDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function findLatestClubDate(
+  today: string,
+  targetDow: number | null,
+  schoolDays: Record<string, SchoolDayOverride>,
+  holidays: Record<string, string>,
+): string {
+  const base = new Date(`${today}T00:00:00`);
+  // First pass: find most recent open day matching targetDow (or any open day when targetDow === null)
+  for (let offset = 0; offset < 60; offset++) {
+    const d = new Date(base);
+    d.setDate(base.getDate() - offset);
+    const iso = isoFromDate(d);
+    const info = resolveSchoolDay(iso, schoolDays, holidays);
+    if (!info.open) continue;
+    if (targetDow === null || d.getDay() === targetDow || info.reason === 'override') {
+      return iso;
+    }
+  }
+  // Fallback: most recent matching day-of-week regardless of holiday
+  if (targetDow !== null) {
+    for (let offset = 0; offset < 7; offset++) {
+      const d = new Date(base);
+      d.setDate(base.getDate() - offset);
+      if (d.getDay() === targetDow) return isoFromDate(d);
+    }
+  }
+  return today;
+}
 
 export default function ClubAttendancePage() {
   const auth = useTeacherAuth();
@@ -27,11 +63,12 @@ export default function ClubAttendancePage() {
 }
 
 function App({ userName, role, onLogout }: { userName: string; role: Role; onLogout: () => void }) {
-  const [allClubs, setClubs] = useState<Club[]>([]);
+  const [allClubs, setAllClubs] = useState<Club[]>([]);
   // a teacher checks only the clubs they advise; admins check every club
   const isAdmin = canManageStaffUsers(role);
   const clubs = useMemo(() => isAdmin ? allClubs : allClubs.filter(c => namesInclude(c.advisor, userName)), [allClubs, isAdmin, userName]);
   const [clubId, setClubId] = useState('');
+  const activeClubId = clubs.some(c => c.id === clubId) ? clubId : (clubs[0]?.id || '');
   const today = todayIso();
   const [date, setDate] = useState(today);
   const { holidays, schoolDays } = useSchoolDays();
@@ -44,39 +81,42 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const [tab, setTab] = useState<'check' | 'eval'>('check');
   const [evalRecords, setEvalRecords] = useState<ClubEvaluation['records']>({});
   const [loadedEvalClubId, setLoadedEvalClubId] = useState('');
+  const [bulkEvalBusy, setBulkEvalBusy] = useState(false);
 
-  const docKey = clubId && date ? `${clubId}_${date}` : '';
+  const docKey = activeClubId && date ? `${activeClubId}_${date}` : '';
   const docLoaded = !!docKey && loadedDocKey === docKey;
-  const evalLoaded = !!clubId && loadedEvalClubId === clubId;
+  const evalLoaded = !!activeClubId && loadedEvalClubId === activeClubId;
 
   // Load evaluation for current club
   useEffect(() => {
-    setLoadedEvalClubId('');
-    setEvalRecords({});
-    if (!clubId) return;
+    if (!activeClubId) return;
     return onSnapshot(
-      doc(db, 'club_evaluations', clubId),
+      doc(db, 'club_evaluations', activeClubId),
       snap => {
         if (snap.exists()) setEvalRecords((snap.data() as ClubEvaluation).records || {});
         else setEvalRecords({});
-        setLoadedEvalClubId(clubId);
+        setLoadedEvalClubId(activeClubId);
       },
       err => {
         console.error('[ClubAttendance] club_evaluations snapshot error:', err);
-        toast.error('โหลดข้อมูลประเมินผลชุมนุมไม่สำเร็จ: ' + (err?.message || err));
+        toast.error('โหลดข้อมูลประเมินผลชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [clubId]);
+  }, [activeClubId]);
 
-  const updateEval = async (sid: string, field: 'participation' | 'objectives' | 'result', value: any) => {
-    if (!evalLoaded || !clubId || !clubs.some(c => c.id === clubId)) return;
+  const updateEval = async (
+    sid: string,
+    field: 'participation' | 'objectives' | 'result',
+    value: EvalLevel | 'ผ' | 'มผ' | undefined,
+  ) => {
+    if (!evalLoaded || !activeClubId || !clubs.some(c => c.id === activeClubId)) return;
     const next = { ...evalRecords, [sid]: { ...(evalRecords[sid] || {}), [field]: value } };
     setEvalRecords(next);
     try {
       await setDoc(
-        doc(db, 'club_evaluations', clubId),
+        doc(db, 'club_evaluations', activeClubId),
         {
-          clubId,
+          clubId: activeClubId,
           records: {
             [sid]: {
               [field]: value === undefined ? deleteField() : value,
@@ -86,7 +126,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         },
         { merge: true }
       );
-    } catch (e: any) { alert('❌ ' + (e?.message || e)); }
+    } catch (e: unknown) {
+      toast.error('❌ บันทึกผลประเมินไม่สำเร็จ: ' + errorMessage(e));
+    }
   };
 
   useEffect(() => {
@@ -94,26 +136,20 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       collection(db, 'clubs'),
       snap => {
         const arr: Club[] = [];
-        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        snap.forEach(d => arr.push({ ...(d.data() as Omit<Club, 'id'>), id: d.id }));
         arr.sort((a, b) => a.name.localeCompare(b.name, 'th'));
-        setClubs(arr);
+        setAllClubs(arr);
       },
       err => {
         console.error('[ClubAttendance] clubs snapshot error:', err);
-        toast.error('โหลดรายชื่อชุมนุมไม่สำเร็จ: ' + (err?.message || err));
+        toast.error('โหลดรายชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
   }, []);
 
   useEffect(() => {
-    if (clubs.length && !clubs.some(c => c.id === clubId)) setClubId(clubs[0].id);
-  }, [clubs, clubId]);
-
-  useEffect(() => {
-    setLoadedDocKey('');
-    setRecords({});
-    if (!clubId || !date) return;
-    const key = `${clubId}_${date}`;
+    if (!activeClubId || !date) return;
+    const key = `${activeClubId}_${date}`;
     return onSnapshot(
       doc(db, 'club_attendance', key),
       snap => {
@@ -123,14 +159,14 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       },
       err => {
         console.error('[ClubAttendance] club_attendance snapshot error:', err);
-        toast.error('โหลดข้อมูลเช็คชื่อชุมนุมไม่สำเร็จ: ' + (err?.message || err));
+        toast.error('โหลดข้อมูลเช็คชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [clubId, date]);
+  }, [activeClubId, date]);
 
   useEffect(() => {
-    if (!clubId) return;
-    const q = query(collection(db, 'club_attendance'), where('clubId', '==', clubId));
+    if (!activeClubId) return;
+    const q = query(collection(db, 'club_attendance'), where('clubId', '==', activeClubId));
     return onSnapshot(
       q,
       snap => {
@@ -140,22 +176,26 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       },
       err => {
         console.error('[ClubAttendance] clubHistory snapshot error:', err);
-        toast.error('โหลดประวัติเช็คชื่อชุมนุมไม่สำเร็จ: ' + (err?.message || err));
+        toast.error('โหลดประวัติเช็คชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [clubId]);
+  }, [activeClubId]);
 
-  const currentClub = clubs.find(c => c.id === clubId);
-  const members = currentClub?.members || [];
+  const currentClub = clubs.find(c => c.id === activeClubId);
+  const members = useMemo<ClubMember[]>(() => currentClub?.members || [], [currentClub]);
+  const activeRecords = useMemo(() => (docLoaded ? records : {}), [docLoaded, records]);
+  const activeEvalRecords = useMemo(() => (evalLoaded ? evalRecords : {}), [evalLoaded, evalRecords]);
 
+  // Keep undefined distinct from 'present' so untracked count works & "ล้างทั้งหมด" truly clears
   const counts = useMemo(() => {
     const c = { present: 0, absent: 0, leave: 0, untracked: 0 };
     members.forEach(m => {
-      const st = records[m.studentId]?.status || 'present';
-      c[st]++;
+      const st = activeRecords[m.studentId]?.status;
+      if (!st) c.untracked++;
+      else c[st]++;
     });
     return c;
-  }, [records, members]);
+  }, [activeRecords, members]);
 
   const validation = useMemo(() => {
     if (!date) return { isValid: false, reason: 'กรุณาเลือกวันที่เช็คชื่อ' };
@@ -166,14 +206,18 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     if (!dayInfo.open) {
       return { isValid: false, reason: `วันที่เลือกเป็นวันปิดเรียน (${dayInfo.label}) ไม่สามารถบันทึกเช็คชื่อได้` };
     }
+    // Allow checking on school_calendar override (open: true), e.g. make-up Saturday schedules
+    if (dayInfo.reason === 'override' && dayInfo.open) {
+      return { isValid: true, reason: '' };
+    }
     if (!currentClub) return { isValid: true, reason: '' };
     const d = new Date(`${date}T00:00:00`);
-    const dayOfWeek = d.getDay(); // 0 = Sun, 1 = Mon, 2 = Tue, 3 = Wed, 4 = Thu, ...
+    const dayOfWeek = d.getDay(); // 0 = Sun, ..., 3 = Wed, 4 = Thu
     if (currentClub.type === 'ลูกเสือ-เนตรนารี' && dayOfWeek !== 3) {
-      return { isValid: false, reason: 'กิจกรรมลูกเสือ-เนตรนารี จะต้องเช็คชื่อเฉพาะวันพุธเท่านั้น (วันอื่นไม่เช็คชื่อ)' };
+      return { isValid: false, reason: 'กิจกรรมลูกเสือ-เนตรนารี เช็คชื่อเฉพาะวันพุธ (หรือวันเปิดเรียนชดเชยในปฏิทินโรงเรียน)' };
     }
     if (currentClub.type === 'ชุมนุม' && dayOfWeek !== 4) {
-      return { isValid: false, reason: 'กิจกรรมชุมนุม จะต้องเช็คชื่อเฉพาะวันพฤหัสบดีเท่านั้น (วันอื่นไม่เช็คชื่อ)' };
+      return { isValid: false, reason: 'กิจกรรมชุมนุม เช็คชื่อเฉพาะวันพฤหัสบดี (หรือวันเปิดเรียนชดเชยในปฏิทินโรงเรียน)' };
     }
     return { isValid: true, reason: '' };
   }, [currentClub, date, today, schoolDays, holidays]);
@@ -192,7 +236,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     if (!canEditAttendance) return;
     const r: ClubAttendanceDoc['records'] = {};
     members.forEach(m => {
-      const note = records[m.studentId]?.note;
+      const note = activeRecords[m.studentId]?.note;
       r[m.studentId] = note ? { status, note } : { status };
     });
     setRecords(r);
@@ -203,32 +247,95 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   };
 
   const cleanRecordsForWrite = (recs: ClubAttendanceDoc['records']) => {
-    const out: Record<string, any> = {};
+    const out: Record<string, { status: AttStatus; note: string | FieldValue } | FieldValue> = {};
     members.forEach(m => {
-      const v = recs[m.studentId] || { status: 'present' };
-      out[m.studentId] = {
-        status: v.status || 'present',
-        note: v.note ? v.note : deleteField(),
-      };
+      const v = recs[m.studentId];
+      if (!v || !v.status) {
+        out[m.studentId] = deleteField();
+      } else {
+        out[m.studentId] = {
+          status: v.status,
+          note: v.note ? v.note : deleteField(),
+        };
+      }
     });
     return out;
   };
 
   const save = async () => {
-    if (!clubId || !docLoaded || !validation.isValid || !clubs.some(c => c.id === clubId)) return;
+    if (!activeClubId || !docLoaded || !validation.isValid || !clubs.some(c => c.id === activeClubId)) return;
     setSaving(true);
     try {
       await setDoc(
-        doc(db, 'club_attendance', `${clubId}_${date}`),
+        doc(db, 'club_attendance', `${activeClubId}_${date}`),
         {
-          clubId, date, records: cleanRecordsForWrite(records), updatedAt: Date.now(),
+          clubId: activeClubId, date, records: cleanRecordsForWrite(activeRecords), updatedAt: Date.now(),
         },
         { merge: true }
       );
       setSavedAt(new Date());
-    } catch (e: any) { alert('❌ ' + (e?.message || e)); }
+      toast.success('บันทึกการเช็คชื่อชุมนุมแล้ว');
+    } catch (e: unknown) {
+      toast.error('❌ บันทึกไม่สำเร็จ: ' + errorMessage(e));
+    }
     setSaving(false);
   };
+
+  const applyBulkEval = async (level: EvalLevel, result: 'ผ' | 'มผ') => {
+    if (!evalLoaded || !activeClubId || members.length === 0 || bulkEvalBusy) return;
+    const label = EVAL_LABELS[level];
+    const hasExisting = members.some(m => {
+      const r = activeEvalRecords[m.studentId];
+      return !!(r?.participation || r?.objectives || r?.result);
+    });
+    if (hasExisting && !window.confirm(`ตั้งค่าผลประเมินทั้งห้อง (${members.length} คน) เป็น "${label} + ${result}" แทนค่าเดิมทั้งหมด?`)) {
+      return;
+    }
+    const patchMap: ClubEvaluation['records'] = {};
+    const nextEval: ClubEvaluation['records'] = { ...activeEvalRecords };
+    members.forEach(m => {
+      const rec = {
+        ...(activeEvalRecords[m.studentId] || {}),
+        participation: level,
+        objectives: level,
+        result,
+      };
+      patchMap[m.studentId] = rec;
+      nextEval[m.studentId] = rec;
+    });
+    setBulkEvalBusy(true);
+    setEvalRecords(nextEval);
+    try {
+      await setDoc(
+        doc(db, 'club_evaluations', activeClubId),
+        {
+          clubId: activeClubId,
+          records: patchMap,
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+      toast.success(`ประเมินทั้งห้อง ${members.length} คน เป็น "${label} + ${result}" เรียบร้อย`);
+    } catch (e: unknown) {
+      toast.error('❌ ประเมินทั้งห้องไม่สำเร็จ: ' + errorMessage(e));
+    } finally {
+      setBulkEvalBusy(false);
+    }
+  };
+
+  const jumpLatestClubDay = () => {
+    const targetDow =
+      currentClub?.type === 'ลูกเสือ-เนตรนารี' ? 3 :
+      currentClub?.type === 'ชุมนุม' ? 4 :
+      null;
+    const target = findLatestClubDate(today, targetDow, schoolDays, holidays);
+    setDate(target);
+  };
+
+  const latestDayBtnLabel =
+    currentClub?.type === 'ลูกเสือ-เนตรนารี' ? 'ไปวันพุธล่าสุด' :
+    currentClub?.type === 'ชุมนุม' ? 'ไปวันพฤหัสล่าสุด' :
+    'ไปวันเปิดเรียนล่าสุด';
 
   const exportCsv = () => {
     if (!currentClub) return;
@@ -239,44 +346,44 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const classMembers = members.filter(m => (m.classLabel || 'ไม่ระบุชั้น') === classLabel);
       const rows = csvPeriod === 'month'
         ? classMembers.map((m, i) => {
-        const row = [String(i + 1), m.code, m.name];
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        daysInMonth(month).forEach(day => {
-          const dayText = `${month}-${String(day).padStart(2, '0')}`;
-          const rec = clubHistory.find(docItem => docItem.date === dayText)?.records?.[m.studentId];
-          if (rec?.status === 'present') present++;
-          if (rec?.status === 'absent') absent++;
-          if (rec?.status === 'leave') leave++;
-          row.push(rec ? STATUS_LABELS[rec.status] : '-');
-        });
-        row.push(String(present), String(absent), String(leave));
-        return row;
-      })
-        : classMembers.map((m, i) => {
-        const row = [String(i + 1), m.code, m.name];
-        let present = 0;
-        let absent = 0;
-        let leave = 0;
-        Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(monthNumber => {
-          const prefix = `${year}-${String(monthNumber).padStart(2, '0')}`;
-          const docs = clubHistory.filter(docItem => docItem.date.startsWith(prefix));
-          let monthPresent = 0;
-          let monthTotal = 0;
-          docs.forEach(docItem => {
-            const rec = docItem.records?.[m.studentId];
-            if (!rec) return;
-            monthTotal++;
-            if (rec.status === 'present') { monthPresent++; present++; }
-            else if (rec.status === 'absent') absent++;
-            else if (rec.status === 'leave') leave++;
+          const row = [String(i + 1), m.code, m.name];
+          let present = 0;
+          let absent = 0;
+          let leave = 0;
+          daysInMonth(month).forEach(day => {
+            const dayText = `${month}-${String(day).padStart(2, '0')}`;
+            const rec = clubHistory.find(docItem => docItem.date === dayText)?.records?.[m.studentId];
+            if (rec?.status === 'present') present++;
+            if (rec?.status === 'absent') absent++;
+            if (rec?.status === 'leave') leave++;
+            row.push(rec ? STATUS_LABELS[rec.status] : '-');
           });
-          row.push(monthTotal ? `${monthPresent}/${monthTotal}` : '-');
+          row.push(String(present), String(absent), String(leave));
+          return row;
+        })
+        : classMembers.map((m, i) => {
+          const row = [String(i + 1), m.code, m.name];
+          let present = 0;
+          let absent = 0;
+          let leave = 0;
+          Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(monthNumber => {
+            const prefix = `${year}-${String(monthNumber).padStart(2, '0')}`;
+            const docs = clubHistory.filter(docItem => docItem.date.startsWith(prefix));
+            let monthPresent = 0;
+            let monthTotal = 0;
+            docs.forEach(docItem => {
+              const rec = docItem.records?.[m.studentId];
+              if (!rec) return;
+              monthTotal++;
+              if (rec.status === 'present') { monthPresent++; present++; }
+              else if (rec.status === 'absent') absent++;
+              else if (rec.status === 'leave') leave++;
+            });
+            row.push(monthTotal ? `${monthPresent}/${monthTotal}` : '-');
+          });
+          row.push(String(present), String(absent), String(leave));
+          return row;
         });
-        row.push(String(present), String(absent), String(leave));
-        return row;
-      });
 
       return {
         title: `ชั้น ${classLabel}`,
@@ -320,14 +427,33 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                 ⚠️ ยังไม่มีชุมนุม — สร้างที่หน้า Admin → "ชุมนุม-กิจกรรม" ก่อน
               </div>
             ) : (
-              <select value={clubId} onChange={e => setClubId(e.target.value)} style={inp}>
+              <select value={activeClubId} onChange={e => setClubId(e.target.value)} style={inp}>
                 {clubs.map(c => <option key={c.id} value={c.id}>{c.type} · {c.name} ({c.members.length} คน)</option>)}
               </select>
             )}
           </div>
           <div>
             <label style={lbl}>วันที่เช็คชื่อ</label>
-            <input type="date" value={date} max={today} onChange={e => setDate(e.target.value)} style={inp} />
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="date"
+                value={date}
+                max={today}
+                onChange={e => { if (e.target.value) setDate(e.target.value); }}
+                style={{ ...inp, flex: 1, minWidth: 150 }}
+              />
+              <button
+                type="button"
+                onClick={jumpLatestClubDay}
+                style={{
+                  padding: '8px 12px', borderRadius: 8, border: '1px solid #FDBA74',
+                  background: '#FFF7ED', color: '#C2410C', fontWeight: 800, fontSize: '0.8rem',
+                  cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap',
+                }}
+              >
+                <CalendarClock size={14} /> {latestDayBtnLabel}
+              </button>
+            </div>
             <div style={{ fontSize: '0.72rem', color: '#94A3B8', marginTop: 4 }}>{fmtThai(date)}</div>
           </div>
         </div>
@@ -346,7 +472,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             </div>
 
             {/* Tabs */}
-            <div style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
               <button onClick={() => setTab('check')} style={tabBtn(tab === 'check')}>
                 <Check size={14} /> เช็คชื่อรายวัน
               </button>
@@ -359,7 +485,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             </div>
 
             {tab === 'eval' && (
-              <EvalTable members={members} evalRecords={evalRecords} updateEval={updateEval} disabled={!evalLoaded} />
+              <EvalTable
+                members={members}
+                evalRecords={activeEvalRecords}
+                updateEval={updateEval}
+                onBulkEval={applyBulkEval}
+                disabled={!evalLoaded || bulkEvalBusy}
+              />
             )}
 
             {tab === 'check' && <>
@@ -369,9 +501,19 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
               <div style={{
                 background: '#FEE2E2', border: '1px solid #FCA5A5', color: '#991B1B',
                 padding: '12px 14px', borderRadius: 12, marginBottom: 14, fontWeight: 700,
-                fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: 8
+                fontSize: '0.88rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8,
               }}>
                 <span>⚠️ {validation.reason}</span>
+                <button
+                  type="button"
+                  onClick={jumpLatestClubDay}
+                  style={{
+                    background: '#991B1B', color: 'white', border: 'none', borderRadius: 8,
+                    padding: '6px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer',
+                  }}
+                >
+                  {latestDayBtnLabel} →
+                </button>
               </div>
             )}
 
@@ -389,7 +531,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap', alignItems: 'center' }}>
               <button onClick={() => markAll('present')} disabled={!canEditAttendance} style={{ ...quickBtn, background: BRAND, opacity: !canEditAttendance ? 0.5 : 1, cursor: !canEditAttendance ? 'not-allowed' : 'pointer' }}>✓ มาทั้งหมด</button>
               <button onClick={clearAll} disabled={!canEditAttendance} style={{ ...quickBtn, background: '#EF4444', opacity: !canEditAttendance ? 0.5 : 1, cursor: !canEditAttendance ? 'not-allowed' : 'pointer' }}>↺ ล้างทั้งหมด</button>
-              <button onClick={save} disabled={saving || !canEditAttendance} style={{ ...quickBtn, background: '#0F172A', marginLeft: 'auto', opacity: (saving || !canEditAttendance) ? 0.5 : 1, cursor: (saving || !canEditAttendance) ? 'not-allowed' : 'pointer' }}>
+              <button onClick={() => void save()} disabled={saving || !canEditAttendance} style={{ ...quickBtn, background: '#0F172A', marginLeft: 'auto', opacity: (saving || !canEditAttendance) ? 0.5 : 1, cursor: (saving || !canEditAttendance) ? 'not-allowed' : 'pointer' }}>
                 <Save size={14} style={{ marginRight: 4 }} />{saving ? 'กำลังบันทึก…' : !docLoaded ? 'กำลังโหลด…' : 'บันทึกข้อมูล'}
               </button>
               <select value={csvPeriod} onChange={e => setCsvPeriod(e.target.value as CsvPeriod)} style={{ ...inp, width: 'auto', minWidth: 190 }}>
@@ -418,13 +560,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {members.map((m, i) => {
-                  const r = records[m.studentId];
-                  const st = r?.status || 'present';
+                  const r = activeRecords[m.studentId];
+                  const st = r?.status;
                   return (
                     <div key={m.studentId} style={{
                       background: 'white', borderRadius: 12, padding: '12px 14px',
                       display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
-                      borderLeft: `4px solid ${STATUS_COLORS[st]}`,
+                      borderLeft: `4px solid ${st ? STATUS_COLORS[st] : '#CBD5E1'}`,
                     }}>
                       <span style={{ fontWeight: 800, color: '#94A3B8', minWidth: 24 }}>{i + 1}</span>
                       <div style={{ flex: 1, minWidth: 180 }}>
@@ -467,10 +609,11 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 }
 
 // ─── Evaluation table component ───
-function EvalTable({ members, evalRecords, updateEval, disabled = false }: {
-  members: any[];
+function EvalTable({ members, evalRecords, updateEval, onBulkEval, disabled = false }: {
+  members: ClubMember[];
   evalRecords: ClubEvaluation['records'];
-  updateEval: (sid: string, field: any, value: any) => void;
+  updateEval: (sid: string, field: 'participation' | 'objectives' | 'result', value: EvalLevel | 'ผ' | 'มผ' | undefined) => Promise<void>;
+  onBulkEval: (level: EvalLevel, result: 'ผ' | 'มผ') => Promise<void>;
   disabled?: boolean;
 }) {
   if (members.length === 0) return (
@@ -485,9 +628,38 @@ function EvalTable({ members, evalRecords, updateEval, disabled = false }: {
 
   return (
     <div style={{ background: 'white', borderRadius: 12, padding: '1rem' }}>
-      <div style={{ marginBottom: 10, padding: '8px 12px', background: '#FFF7ED', borderRadius: 8, fontSize: '0.82rem', color: '#7C2D12' }}>
-        💡 ติ๊กระดับ <b>ดีเยี่ยม / ดี / ผ่าน / ไม่ผ่านเกณฑ์</b> ในแต่ละช่อง · บันทึกอัตโนมัติ · ใช้ตอนพิมพ์ฟอร์มชุมนุม
+      <div style={{ marginBottom: 10, padding: '10px 12px', background: '#FFF7ED', borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ fontSize: '0.82rem', color: '#7C2D12', fontWeight: 700 }}>
+          ⚡ ประเมินทั้งห้อง 1 คลิก (บันทึกอัตโนมัติ):
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => void onBulkEval('excellent', 'ผ')}
+            style={{ ...bulkEvalBtn, background: '#10B981', opacity: disabled ? 0.5 : 1, cursor: disabled ? 'not-allowed' : 'pointer' }}
+          >
+            🌟 ดีเยี่ยม + ผ ทั้งห้อง
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => void onBulkEval('good', 'ผ')}
+            style={{ ...bulkEvalBtn, background: '#3B82F6', opacity: disabled ? 0.5 : 1, cursor: disabled ? 'not-allowed' : 'pointer' }}
+          >
+            👍 ดี + ผ ทั้งห้อง
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => void onBulkEval('pass', 'ผ')}
+            style={{ ...bulkEvalBtn, background: '#F59E0B', opacity: disabled ? 0.5 : 1, cursor: disabled ? 'not-allowed' : 'pointer' }}
+          >
+            ✓ ผ่าน + ผ ทั้งห้อง
+          </button>
+        </div>
       </div>
+
       <div style={{ overflowX: 'auto' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.82rem' }}>
           <thead>
@@ -516,7 +688,7 @@ function EvalTable({ members, evalRecords, updateEval, disabled = false }: {
                     <td key={`p${l}`} style={evTd}>
                       <input type="radio" name={`p_${m.studentId}`} checked={r.participation === l}
                         disabled={disabled}
-                        onChange={() => updateEval(m.studentId, 'participation', l)}
+                        onChange={() => void updateEval(m.studentId, 'participation', l)}
                         style={{ cursor: disabled ? 'not-allowed' : 'pointer', accentColor: colorOf(l) }} />
                     </td>
                   ))}
@@ -524,13 +696,20 @@ function EvalTable({ members, evalRecords, updateEval, disabled = false }: {
                     <td key={`o${l}`} style={evTd}>
                       <input type="radio" name={`o_${m.studentId}`} checked={r.objectives === l}
                         disabled={disabled}
-                        onChange={() => updateEval(m.studentId, 'objectives', l)}
+                        onChange={() => void updateEval(m.studentId, 'objectives', l)}
                         style={{ cursor: disabled ? 'not-allowed' : 'pointer', accentColor: colorOf(l) }} />
                     </td>
                   ))}
                   <td style={{ ...evTd, background: '#FFF7ED' }}>
-                    <select value={r.result || ''} disabled={disabled} onChange={e => updateEval(m.studentId, 'result', e.target.value || undefined)}
-                      style={{ padding: 4, borderRadius: 4, border: '1px solid #E2E8F0', fontWeight: 800, color: r.result === 'ผ' ? '#10B981' : r.result === 'มผ' ? '#EF4444' : '#94A3B8' }}>
+                    <select
+                      value={r.result || ''}
+                      disabled={disabled}
+                      onChange={e => {
+                        const v = e.target.value;
+                        void updateEval(m.studentId, 'result', v === 'ผ' || v === 'มผ' ? v : undefined);
+                      }}
+                      style={{ padding: 4, borderRadius: 4, border: '1px solid #E2E8F0', fontWeight: 800, color: r.result === 'ผ' ? '#10B981' : r.result === 'มผ' ? '#EF4444' : '#94A3B8' }}
+                    >
                       <option value="">—</option>
                       <option value="ผ">ผ</option>
                       <option value="มผ">มผ</option>
@@ -553,6 +732,10 @@ const tabBtn = (active: boolean): React.CSSProperties => ({
   display: 'inline-flex', alignItems: 'center', gap: 6,
   boxShadow: active ? '0 4px 10px rgba(255,106,1,0.3)' : '0 1px 3px rgba(0,0,0,0.05)',
 });
+const bulkEvalBtn: React.CSSProperties = {
+  padding: '6px 12px', borderRadius: 8, border: 'none', color: 'white',
+  fontWeight: 800, fontSize: '0.78rem',
+};
 const evTh: React.CSSProperties = { padding: '8px 6px', fontWeight: 800, fontSize: '0.78rem', textAlign: 'center', whiteSpace: 'nowrap' };
 const evTd: React.CSSProperties = { padding: '6px 8px', textAlign: 'center' };
 

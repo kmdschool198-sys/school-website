@@ -9,7 +9,7 @@ import {
 import { detailHasMarks, fitDetail, type SubjectPlan } from '../utils/assessment';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
-import { effectiveGrade } from '../data/academicData';
+import { effectiveCompetencyResult, effectiveGrade } from '../data/academicData';
 
 const SSS_PP6_PRINT_STYLES = `
   .sss-pp6-sheet-landscape { width: 297mm; max-width: 100%; box-sizing: border-box; }
@@ -49,6 +49,7 @@ export type SssPp6SheetKey =
   | 'activities'       // 7. กิจกรรม
   | 'achievement';     // 8. สรุปผลสัมฤทธิ์ทางการเรียน
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const SSS_PP6_SHEET_TABS: Array<{ key: SssPp6SheetKey; label: string }> = [
   { key: 'student_reports', label: '📄 ใบรายงาน ปพ.6 รายบุคคล (เลขที่ 1–N ครบ 2 หน้า/คน)' },
   { key: 'all_workbook', label: '🗂️ พิมพ์ครบทุกชีตในไฟล์ ปพ6.xlsx (8 ชีตห้อง + รายบุคคล)' },
@@ -145,7 +146,7 @@ export default function SssPorPor6PrintBook({
 }: {
   classData: ClassAcademicData;
   targetStudents: AcademicStudentRecord[];
-  ranksMap: Record<string, { rank: number; total: number; gpa: number }>;
+  ranksMap: Record<string, { rank: number; total: number; gpa: number; hasGrades?: boolean }>;
   /** full-mark plans of this class by subject code (SGS); มัธยม ระหว่างเรียน 1/2 come from them */
   plans?: Record<string, SubjectPlan>;
   defaultSheet?: SssPp6SheetKey;
@@ -182,7 +183,7 @@ export default function SssPorPor6PrintBook({
 
   // แบ่งรายวิชาเป็นชุดละ 4 วิชาสำหรับชีต "สรุปผลสัมฤทธิ์ทางการเรียน" (เหมือน col_breaks ใน Excel)
   const subjectChunks = useMemo(() => {
-    const chunks: Array<typeof classData.subjects> = [];
+    const chunks: Array<ClassAcademicData['subjects']> = [];
     for (let i = 0; i < classData.subjects.length; i += 4) {
       chunks.push(classData.subjects.slice(i, i + 4));
     }
@@ -631,7 +632,7 @@ export default function SssPorPor6PrintBook({
                     ))}
                     <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>{levelCode(st.readThinkResult)}</td>
                     <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>{levelCode(st.traitResult)}</td>
-                    <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>-</td>
+                    <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>{levelCode(effectiveCompetencyResult(st))}</td>
                   </tr>
                 );
               })}
@@ -744,7 +745,8 @@ export default function SssPorPor6PrintBook({
       {showStudentReports && targetStudents.map((student, idx) => {
         const bio = findStudentDetails(studentDetails, student.code, student.name);
         const gpaStats = calculateStudentGPA(student, classData.subjects, true);
-        const rankInfo = ranksMap[student.code] || { rank: idx + 1, total: classData.students.length, gpa: gpaStats.gpa };
+        const rankInfo = ranksMap[student.code] || { rank: idx + 1, total: classData.students.length, gpa: gpaStats.gpa, hasGrades: gpaStats.totalCredits > 0 };
+        const compRes = effectiveCompetencyResult(student);
         const isLastStudent = idx === targetStudents.length - 1;
         const actResult = student.activityResult;
         const reportSubjectRow = (subj: (typeof classData.subjects)[number]) => {
@@ -913,7 +915,7 @@ export default function SssPorPor6PrintBook({
                   {/* แถวสรุประดับผลการเรียนเฉลี่ย (Row 34) */}
                   <tr style={{ background: '#F8FAFC', fontWeight: 900 }}>
                     <td colSpan={5} style={{ ...cellTd, textAlign: 'center' }}>
-                      ลำดับที่ในห้องเรียน: {rankInfo.rank} / {rankInfo.total}
+                      ลำดับที่ในห้องเรียน: {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
                     </td>
                     <td colSpan={5} style={{ ...cellTd, textAlign: 'right', paddingRight: 10 }}>
                       ระดับผลการเรียนเฉลี่ย (GPA)
@@ -971,9 +973,9 @@ export default function SssPorPor6PrintBook({
                       <th colSpan={3} style={cellTh}>สมรรถนะสำคัญของผู้เรียน</th>
                     </tr>
                     <tr>
-                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(false)}ดีเยี่ยม</td>
-                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(false)}ดี</td>
-                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(false)}ผ่าน</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ดีเยี่ยม')}ดีเยี่ยม</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ดี')}ดี</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ผ่าน')}ผ่าน</td>
                     </tr>
                   </tbody>
                 </table>
@@ -1082,10 +1084,18 @@ export default function SssPorPor6PrintBook({
                   <tbody>
                     <tr>
                       <td style={{ ...cellTd, padding: '14px 16px', verticalAlign: 'top', height: 210, lineHeight: 1.8 }}>
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        {student.homeroomComment1?.trim() ? (
+                          <div style={{ minHeight: 104, whiteSpace: 'pre-wrap', fontSize: '9.5pt', lineHeight: 1.65, color: '#000' }}>
+                            {student.homeroomComment1.trim()}
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                          </>
+                        )}
                         <div style={{ marginTop: 32, textAlign: 'center' }}>
                           <div>ลงชื่อ ...........................................................</div>
                           <div style={{ fontWeight: 800, marginTop: 4 }}>({classData.homeroomTeachers.join(' / ')})</div>
@@ -1094,10 +1104,18 @@ export default function SssPorPor6PrintBook({
                         </div>
                       </td>
                       <td style={{ ...cellTd, padding: '14px 16px', verticalAlign: 'top', height: 210, lineHeight: 1.8 }}>
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
-                        <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                        {student.homeroomComment2?.trim() ? (
+                          <div style={{ minHeight: 104, whiteSpace: 'pre-wrap', fontSize: '9.5pt', lineHeight: 1.65, color: '#000' }}>
+                            {student.homeroomComment2.trim()}
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                            <div style={{ borderBottom: '1px dotted #64748B', height: 26 }} />
+                          </>
+                        )}
                         <div style={{ marginTop: 32, textAlign: 'center' }}>
                           <div>ลงชื่อ ...........................................................</div>
                           <div style={{ fontWeight: 800, marginTop: 4 }}>({classData.homeroomTeachers.join(' / ')})</div>

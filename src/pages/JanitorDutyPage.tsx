@@ -1,4 +1,4 @@
-// ตารางเวรนักการภารโรง + รายงานการปฏิบัติงานประจำเดือน
+// ตารางเวรนักการภารโรง + รายงานการปฏิบัติงานประจำสัปดาห์
 // Roster lives in config/janitor_roster; daily work records come from janitor_tasks
 // (written by /janitor-tasks). Both printouts use the shared official layout.
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -27,7 +27,7 @@ const WEEK_ORDER = ['1', '2', '3', '4', '5', '6', '0']; // จันทร์ ..
 export default function JanitorDutyPage() {
   const auth = useTeacherAuth();
   if (!auth.authed) {
-    return <TeacherLoginGate title="🗓️ ตารางเวรนักการภารโรง" subtitle="จัดตารางเวร และพิมพ์รายงานการปฏิบัติงานประจำเดือน" />;
+    return <TeacherLoginGate title="🗓️ ตารางเวรนักการภารโรง" subtitle="จัดตารางเวร และพิมพ์รายงานการปฏิบัติงานประจำสัปดาห์" />;
   }
   return <JanitorDuty userName={auth.name} />;
 }
@@ -59,11 +59,17 @@ function JanitorDuty({ userName }: { userName: string }) {
   useEffect(() => { setReportStaff(prev => prev || staffList[0] || ''); }, [staffList]);
 
   useEffect(() => {
-    return onSnapshot(doc(db, 'config', 'janitor_roster'), snap => {
-      if (dirtyRef.current) return; // keep unsaved edits on screen
-      const data = snap.exists() ? (snap.data() as Partial<JanitorRoster>) : {};
-      setRoster({ weekly: data.weekly || {}, overrides: data.overrides || {}, updatedAt: data.updatedAt, updatedBy: data.updatedBy });
-    });
+    return onSnapshot(
+      doc(db, 'config', 'janitor_roster'),
+      snap => {
+        if (dirtyRef.current) return; // keep unsaved edits on screen
+        const data = snap.exists() ? (snap.data() as Partial<JanitorRoster>) : {};
+        setRoster({ weekly: data.weekly || {}, overrides: data.overrides || {}, updatedAt: data.updatedAt, updatedBy: data.updatedBy });
+      },
+      err => {
+        console.error('Failed to watch janitor_roster:', err);
+      },
+    );
   }, []);
 
   useEffect(() => {
@@ -77,11 +83,17 @@ function JanitorDuty({ userName }: { userName: string }) {
   }, [dirty]);
 
   useEffect(() => {
-    return onSnapshot(collection(db, 'janitor_tasks'), snap => {
-      const arr: JanitorDailyRecord[] = [];
-      snap.forEach(d => arr.push({ ...(d.data() as JanitorDailyRecord), id: d.id }));
-      setRecords(arr);
-    });
+    return onSnapshot(
+      collection(db, 'janitor_tasks'),
+      snap => {
+        const arr: JanitorDailyRecord[] = [];
+        snap.forEach(d => arr.push({ ...(d.data() as JanitorDailyRecord), id: d.id }));
+        setRecords(arr);
+      },
+      err => {
+        console.error('Failed to watch janitor_tasks:', err);
+      },
+    );
   }, []);
 
   const edit = (next: JanitorRoster) => { dirtyRef.current = true; setRoster(next); setDirty(true); };

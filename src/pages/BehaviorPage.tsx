@@ -1,23 +1,22 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
-import { arrayRemove, arrayUnion, doc, onSnapshot, setDoc, writeBatch } from 'firebase/firestore';
+import { arrayRemove, arrayUnion, doc, onSnapshot, runTransaction, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { sameStudent } from '../utils/studentKey';
 import { useSchoolRoster, type UnifiedClassRoster } from '../utils/useSchoolRoster';
 import {
   ShieldAlert, Award, PlusCircle, MinusCircle, Printer, Download,
   Search, History, FileWarning, ArrowLeft, Trash2, CheckCircle2,
-  Edit3, X,
+  Edit3, X, Copy, Users,
 } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
-import { useTeacherAuth } from '../utils/teacherAuth';
+import { useTeacherAuth, type Role } from '../utils/teacherAuth';
 import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
 import { OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, OFFICIAL_DATE_LINE, OFFICIAL_DOTS } from '../components/print/officialStyles';
 import { useStaffScope } from '../utils/staffScope';
 import { todayIso } from '../utils/dates';
-import type { Role } from '../utils/teacherAuth';
 
 const STORAGE_KEY = 'kmd_behavior_logs_v2_dmc';
 
@@ -56,6 +55,35 @@ const ADD_PRESETS = [
 
 type PrintDocMode = 'none' | 'warning' | 'award' | 'class_summary';
 
+function currentAcademicYearThai(): number {
+  const now = new Date();
+  const ceYear = now.getMonth() + 1 >= 5 ? now.getFullYear() : now.getFullYear() - 1;
+  return ceYear + 543;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fallback below */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function BehaviorPage() {
   const auth = useTeacherAuth();
   if (!auth.authed) {
@@ -81,13 +109,13 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw !== null) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed as BehaviorLogEntry[];
       }
     } catch { /* ignore */ }
     return []; // nothing cached yet: wait for Firestore, never show made-up entries
   });
 
-  // Action Modal state
+  // Single Action Modal state
   const [modalStudent, setModalStudent] = useState<{
     id: string;
     code: string;
@@ -95,20 +123,28 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
     no: number;
     mode: 'add' | 'deduct';
   } | null>(null);
+
+  // Bulk Select + Bulk Modal state
+  const [selectedStudentIds, setSelectedStudentIds] = useState<Set<string>>(() => new Set());
+  const [bulkMode, setBulkMode] = useState<'add' | 'deduct' | null>(null);
+
   const [customReason, setCustomReason] = useState<string>('');
   const [customPoints, setCustomPoints] = useState<number>(5);
-  const [logDate, setLogDate] = useState<string>(todayIso());
+  const [logDate, setLogDate] = useState<string>(todayIso);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const savingRef = useRef<boolean>(false);
   const logsRef = useRef<BehaviorLogEntry[]>(logs);
-  logsRef.current = logs;
   const toastTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    logsRef.current = logs;
+  }, [logs]);
 
   const showToast = (text: string, error = false) => {
     setToast({ text, error });
     if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), error ? 3500 : 2500);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), error ? 3500 : 2800);
   };
 
   useEffect(() => () => {
@@ -137,52 +173,41 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       }
     }, err => {
       console.error('BehaviorPage: failed to load behavior_logs', err);
-      showToast('⚠️ โหลดข้อมูลพฤติกรรมไม่สำเร็จ (ใช้ข้อมูลล่าสุดในเครื่อง)');
+      showToast('⚠️ โหลดข้อมูลพฤติกรรมไม่สำเร็จ (ใช้ข้อมูลล่าสุดในเครื่อง)', true);
     });
   }, []);
 
-  // Each change adds or removes only its own entry (arrayUnion / arrayRemove), so two teachers
-  // recording at the same time both keep their entries, and an old copy on one device can never
-  // overwrite the school's list. The snapshot above brings everyone's entries back.
   const BEHAVIOR_DOC = doc(db, 'config', 'behavior_logs');
-  const saveChange = async (remove: BehaviorLogEntry | null, add: BehaviorLogEntry | null): Promise<boolean> => {
+
+  // Add/remove entries using arrayUnion / arrayRemove so concurrent teachers never lose each other's records
+  const saveAddOrRemove = async (
+    remove: BehaviorLogEntry | null,
+    adds: BehaviorLogEntry[],
+  ): Promise<boolean> => {
     if (savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
     const prevLogs = logsRef.current;
-    const nextLogs = (() => {
-      const without = remove ? prevLogs.filter(l => l.id !== remove.id) : prevLogs;
-      return add ? [add, ...without.filter(l => l.id !== add.id)] : without;
-    })();
+    const addIds = new Set(adds.map(a => a.id));
+    const without = remove ? prevLogs.filter(l => l.id !== remove.id) : prevLogs;
+    const nextLogs = adds.length > 0 ? [...adds, ...without.filter(l => !addIds.has(l.id))] : without;
+
     logsRef.current = nextLogs;
     setLogs(nextLogs);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(nextLogs)); } catch { /* ignore */ }
+
     try {
-      if (remove && add) {
-        const batch = writeBatch(db);
-        batch.update(BEHAVIOR_DOC, { logs: arrayRemove(remove) });
-        batch.update(BEHAVIOR_DOC, { logs: arrayUnion(add), updatedAt: Date.now() });
-        await batch.commit();
-      } else if (add) {
-        await setDoc(BEHAVIOR_DOC, { logs: arrayUnion(add), updatedAt: Date.now() }, { merge: true });
+      if (adds.length > 0) {
+        await setDoc(BEHAVIOR_DOC, { logs: arrayUnion(...adds), updatedAt: Date.now() }, { merge: true });
       } else if (remove) {
         await setDoc(BEHAVIOR_DOC, { logs: arrayRemove(remove), updatedAt: Date.now() }, { merge: true });
       }
       return true;
     } catch (err) {
       console.error('Failed to save behavior log to Firestore:', err);
-      // Roll back optimistic state on write failure
-      setLogs(curr => {
-        let rolled = add ? curr.filter(l => l.id !== add.id) : curr;
-        if (remove && !rolled.some(l => l.id === remove.id)) {
-          const origIdx = prevLogs.findIndex(l => l.id === remove.id);
-          rolled = [...rolled];
-          rolled.splice(origIdx >= 0 && origIdx <= rolled.length ? origIdx : 0, 0, remove);
-        }
-        logsRef.current = rolled;
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(rolled)); } catch { /* ignore */ }
-        return rolled;
-      });
+      logsRef.current = prevLogs;
+      setLogs(prevLogs);
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(prevLogs)); } catch { /* ignore */ }
       showToast('บันทึกไม่สำเร็จ — ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่', true);
       return false;
     } finally {
@@ -244,6 +269,37 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
     return allClassBehaviorList.filter(st => st.name.includes(q) || st.code.includes(q));
   }, [allClassBehaviorList, search]);
 
+  // Keep only selections belonging to the currently active class
+  const activeSelectedIds = useMemo(() => {
+    const valid = new Set(allClassBehaviorList.map(s => s.id));
+    const filtered = new Set<string>();
+    selectedStudentIds.forEach(id => { if (valid.has(id)) filtered.add(id); });
+    return filtered;
+  }, [selectedStudentIds, allClassBehaviorList]);
+
+  const allVisibleSelected = studentBehaviorList.length > 0 && studentBehaviorList.every(s => activeSelectedIds.has(s.id));
+
+  const toggleSelectStudent = (id: string) => {
+    setSelectedStudentIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedStudentIds(prev => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        studentBehaviorList.forEach(s => next.delete(s.id));
+      } else {
+        studentBehaviorList.forEach(s => next.add(s.id));
+      }
+      return next;
+    });
+  };
+
   // Only show/edit/delete recent logs of classes this user is allowed to manage
   const visibleLogs = useMemo(
     () =>
@@ -262,14 +318,14 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       studentName: modalStudent.name,
       classId: currentClass.classId,
       classLabel: currentClass.label,
-      date: logDate,
+      date: logDate || todayIso(),
       type,
-      points: Math.abs(Number(points) || 5),
+      points: Math.max(1, Math.abs(Number(points) || 5)),
       reason: reason.trim(),
       teacher: userName || currentClass.homeroomTeacher || 'ครูเวรประจำวัน',
       createdAt: Date.now(),
     };
-    const ok = await saveChange(null, entry);
+    const ok = await saveAddOrRemove(null, [entry]);
     if (!ok) return;
     setModalStudent(null);
     setCustomReason('');
@@ -277,6 +333,38 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       type === 'add'
         ? `เพิ่มคะแนนความดี +${entry.points} ให้ ${modalStudent.name} แล้ว`
         : `บันทึกตัดคะแนน -${entry.points} (${modalStudent.name}) แล้ว`
+    );
+  };
+
+  const handleBulkRecordPoint = async (reason: string, points: number, type: 'add' | 'deduct') => {
+    if (savingRef.current || !bulkMode || !currentClass || !reason.trim()) return;
+    const targets = allClassBehaviorList.filter(s => activeSelectedIds.has(s.id));
+    if (targets.length === 0) return;
+    const now = Date.now();
+    const pts = Math.max(1, Math.abs(Number(points) || 5));
+    const entries: BehaviorLogEntry[] = targets.map((st, idx) => ({
+      id: `beh_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      studentCode: st.code,
+      studentId: st.id,
+      studentName: st.name,
+      classId: currentClass.classId,
+      classLabel: currentClass.label,
+      date: logDate || todayIso(),
+      type,
+      points: pts,
+      reason: reason.trim(),
+      teacher: userName || currentClass.homeroomTeacher || 'ครูเวรประจำวัน',
+      createdAt: now + idx,
+    }));
+    const ok = await saveAddOrRemove(null, entries);
+    if (!ok) return;
+    setBulkMode(null);
+    setCustomReason('');
+    setSelectedStudentIds(new Set());
+    showToast(
+      type === 'add'
+        ? `เพิ่มความดี +${pts} ให้ ${entries.length} คนพร้อมกันแล้ว`
+        : `บันทึกตัดคะแนน -${pts} ให้ ${entries.length} คนพร้อมกันแล้ว`
     );
   };
 
@@ -289,34 +377,103 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       setDeleteConfirmId(null);
       return;
     }
-    const ok = await saveChange(old, null);
+    const ok = await saveAddOrRemove(old, []);
     if (!ok) return;
     setDeleteConfirmId(null);
     showToast('ลบรายการประวัติความประพฤติเรียบร้อย');
   };
 
+  // Use Firestore runTransaction for atomic update (eliminates arrayRemove/arrayUnion duplicate risk)
   const handleUpdateLog = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingRef.current || !editingLog) return;
+    const trimmedReason = editingLog.reason.trim();
+    if (!trimmedReason) {
+      showToast('กรุณาระบุเหตุผล / รายละเอียดพฤติกรรมก่อนบันทึก', true);
+      return;
+    }
     const old = logsRef.current.find(l => l.id === editingLog.id);
     if (old && !staffScope.canManageClass(old.classId) && !staffScope.canManageClass(old.classLabel)) {
       showToast('ไม่มีสิทธิ์แก้ไขรายการของห้องเรียนอื่น', true);
       setEditingLog(null);
       return;
     }
-    const ok = await saveChange(old || null, editingLog);
-    if (!ok) return;
-    const studentName = editingLog.studentName;
-    setEditingLog(null);
-    showToast(`อัปเดตประวัติความประพฤติของ ${studentName} แล้ว`);
+
+    const updated: BehaviorLogEntry = {
+      ...editingLog,
+      reason: trimmedReason,
+      points: Math.max(1, Math.min(100, Math.abs(Number(editingLog.points) || 1))),
+      date: editingLog.date || todayIso(),
+    };
+
+    savingRef.current = true;
+    setSaving(true);
+    const prevLogs = logsRef.current;
+    const optimistic = prevLogs.some(l => l.id === updated.id)
+      ? prevLogs.map(l => (l.id === updated.id ? updated : l))
+      : [updated, ...prevLogs];
+    logsRef.current = optimistic;
+    setLogs(optimistic);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(optimistic)); } catch { /* ignore */ }
+
+    try {
+      await runTransaction(db, async tx => {
+        const snap = await tx.get(BEHAVIOR_DOC);
+        const existingLogs = snap.exists() && Array.isArray(snap.data().logs)
+          ? (snap.data().logs as BehaviorLogEntry[])
+          : [];
+        const exists = existingLogs.some(l => l.id === updated.id);
+        const nextServerLogs = exists
+          ? existingLogs.map(l => (l.id === updated.id ? updated : l))
+          : [updated, ...existingLogs];
+        tx.set(BEHAVIOR_DOC, { logs: nextServerLogs, updatedAt: Date.now() }, { merge: true });
+      });
+      const studentName = updated.studentName;
+      setEditingLog(null);
+      showToast(`อัปเดตประวัติความประพฤติของ ${studentName} แล้ว`);
+    } catch (err) {
+      console.error('Failed to update behavior log via transaction:', err);
+      logsRef.current = prevLogs;
+      setLogs(prevLogs);
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(prevLogs)); } catch { /* ignore */ }
+      showToast('แก้ไขไม่สำเร็จ — ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่', true);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   };
 
-  const triggerPrintDoc = (mode: PrintDocMode, studentCode?: string) => {
+  // Open print preview cleanly without auto-calling window.print()
+  const openPrintPreview = (mode: PrintDocMode, studentCode?: string) => {
     setPrintMode(mode);
     setPrintStudentCode(studentCode || null);
-    setTimeout(() => {
-      window.print();
-    }, 150);
+  };
+
+  const handleCopyParentLine = async (st: BehaviorPrintStudent) => {
+    if (!currentClass) return;
+    const greeting = st.guardianName && st.guardianName !== '-'
+      ? `เรียน ท่านผู้ปกครอง ${st.guardianName} (${st.guardianRelation || 'ผู้ปกครอง'})`
+      : 'เรียน ท่านผู้ปกครอง';
+    const recentLines = st.logs.slice(0, 3).map(l =>
+      `- ${fmtThai(l.date)}: ${l.reason} (${l.type === 'add' ? `+${l.points}` : `-${l.points}`} คะแนน)`
+    );
+    const body = [
+      `📋 แจ้งข้อมูลคะแนนความประพฤติ — ${SCHOOL_NAME}`,
+      greeting,
+      `นักเรียน: ${st.name} ชั้น ${currentClass.label} (เลขที่ ${st.no ?? '-'})`,
+      `คะแนนความประพฤติปัจจุบัน: ${st.netScore} คะแนน (ความดี +${st.added} / ถูกหัก -${st.deducted})`,
+      `สถานะ: ${st.statusLabel}`,
+      ...(recentLines.length > 0 ? ['ประวัติล่าสุด:', ...recentLines] : ['ยังไม่มีประวัติการถูกหักคะแนน']),
+      `จึงเรียนมาเพื่อโปรดทราบและร่วมดูแลช่วยเหลือนักเรียนต่อไป`,
+      `ครูประจำชั้น: ${currentClass.homeroomTeacher || userName}`,
+    ].join('\n');
+
+    const ok = await copyTextToClipboard(body);
+    if (ok) {
+      showToast(`📋 คัดลอกข้อความแจ้งผู้ปกครองของ ${st.name} แล้ว (วางส่ง LINE ได้เลย)`);
+    } else {
+      showToast('❌ คัดลอกข้อความไม่สำเร็จ กรุณาลองใหม่', true);
+    }
   };
 
   const exportBehaviorCsv = () => {
@@ -426,7 +583,29 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            {toast && (
+              <span style={{
+                background: toast.error ? '#FEE2E2' : '#DCFCE7',
+                color: toast.error ? '#B91C1C' : '#15803D',
+                padding: '6px 12px', borderRadius: 999, fontSize: '0.76rem', fontWeight: 800,
+              }}>
+                {toast.text}
+              </span>
+            )}
+            {printMode === 'warning' && printTargetStudent && (
+              <button
+                type="button"
+                onClick={() => void handleCopyParentLine(printTargetStudent)}
+                style={{
+                  background: '#06C755', color: 'white', border: 'none', borderRadius: 10,
+                  padding: '10px 14px', fontWeight: 800, fontSize: '0.84rem', cursor: 'pointer',
+                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                }}
+              >
+                <Copy size={15} /> คัดลอกแจ้งผู้ปกครองส่ง LINE
+              </button>
+            )}
             <WordExportButton
               fileName={
                 printMode === 'warning'
@@ -484,7 +663,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
               <ShieldAlert size={24} color="#DC2626" /> ระบบคะแนนความประพฤติ & ส่งเสริมความดี (กิจการนักเรียน)
             </h1>
             <div style={{ fontSize: '0.82rem', color: '#64748B', marginTop: 2 }}>
-              คะแนนตั้งต้น 100 คะแนน · บันทึกตัด-เพิ่มคะแนนพฤติกรรม สรุปแต้มอัตโนมัติ พร้อมออกใบแจ้งเตือนผู้ปกครองหรือเกียรติบัตรความดีทันที
+              คะแนนตั้งต้น 100 คะแนน · บันทึกทีละคนหรือเลือกหลายคนพร้อมกัน · คัดลอกแจ้งผู้ปกครองส่ง LINE ได้ทันที
             </div>
           </div>
 
@@ -502,7 +681,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             )}
             <button
               type="button"
-              onClick={() => triggerPrintDoc('class_summary')}
+              onClick={() => openPrintPreview('class_summary')}
               style={{
                 background: '#1E293B', color: 'white', border: 'none',
                 borderRadius: 999, padding: '9px 18px', fontWeight: 800, fontSize: '0.84rem',
@@ -525,7 +704,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
           </div>
         </div>
 
-        {/* Summary KPI Strip */}
+        {/* Summary KPI Strip — ALWAYS uses allClassBehaviorList (unfiltered by search) */}
         <div style={{
           display: 'grid',
           gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
@@ -541,7 +720,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 18px', border: '1px solid #E2E8F0', borderLeft: '5px solid #16A34A' }}>
             <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>🌟 คะแนนเกิน 100 (ทำความดีเด่น)</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#15803D', marginTop: 4 }}>
-              {studentBehaviorList.filter(s => s.netScore > 100).length} คน
+              {allClassBehaviorList.filter(s => s.netScore > 100).length} คน
             </div>
             <div style={{ fontSize: '0.74rem', color: '#16A34A', fontWeight: 700 }}>ออกเกียรติบัตรคนดีศรีคลองมดแดงได้</div>
           </div>
@@ -549,7 +728,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 18px', border: '1px solid #E2E8F0', borderLeft: '5px solid #F59E0B' }}>
             <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>⚠️ ถูกหักคะแนนสะสมในห้องนี้</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#D97706', marginTop: 4 }}>
-              {studentBehaviorList.filter(s => s.deducted > 0).length} คน
+              {allClassBehaviorList.filter(s => s.deducted > 0).length} คน
             </div>
             <div style={{ fontSize: '0.74rem', color: '#B45309', fontWeight: 700 }}>ติดตามตักเตือนและปรับพฤติกรรม</div>
           </div>
@@ -557,7 +736,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 18px', border: '1px solid #E2E8F0', borderLeft: '5px solid #DC2626' }}>
             <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#64748B' }}>🚨 ต่ำกว่าเกณฑ์ (&lt; 85 คะแนน)</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#DC2626', marginTop: 4 }}>
-              {studentBehaviorList.filter(s => s.netScore < 85).length} คน
+              {allClassBehaviorList.filter(s => s.netScore < 85).length} คน
             </div>
             <div style={{ fontSize: '0.74rem', color: '#DC2626', fontWeight: 700 }}>กดปุ่ม "ออกใบเตือน" เพื่อพิมพ์ทันที</div>
           </div>
@@ -566,14 +745,17 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
         {/* Filter Bar */}
         <div style={{
           background: '#FFFFFF', borderRadius: 14, padding: '16px 20px',
-          marginBottom: 16, border: '1px solid #E2E8F0',
+          marginBottom: 14, border: '1px solid #E2E8F0',
           display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12,
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <label style={{ fontWeight: 800, fontSize: '0.85rem', color: '#334155' }}>🏫 เลือกชั้นเรียน:</label>
             <select
               value={currentClass.classId}
-              onChange={e => setSelectedClassId(e.target.value)}
+              onChange={e => {
+                setSelectedClassId(e.target.value);
+                setSelectedStudentIds(new Set());
+              }}
               style={{
                 padding: '9px 14px', borderRadius: 10, border: '1.5px solid #CBD5E1',
                 fontWeight: 800, fontSize: '0.88rem', color: '#0F172A',
@@ -590,7 +772,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             </span>
           </div>
 
-          <div style={{ position: 'relative', minWidth: 250 }}>
+          <div style={{ position: 'relative', minWidth: 230 }}>
             <Search size={16} color="#94A3B8" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
             <input
               type="text"
@@ -605,6 +787,57 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
           </div>
         </div>
 
+        {/* Bulk Selection Action Bar */}
+        {activeSelectedIds.size > 0 && (
+          <div style={{
+            background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white',
+            borderRadius: 12, padding: '12px 16px', marginBottom: 14,
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
+            boxShadow: '0 6px 20px rgba(15,23,42,0.18)',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 800, fontSize: '0.9rem' }}>
+              <Users size={18} />
+              <span>เลือกแล้ว <b>{activeSelectedIds.size}</b> คน — บันทึกหลายคนพร้อมกัน:</span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => { setBulkMode('add'); setCustomPoints(5); setCustomReason(''); }}
+                style={{
+                  background: '#16A34A', color: 'white', border: 'none', borderRadius: 8,
+                  padding: '8px 14px', fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
+                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                }}
+              >
+                <PlusCircle size={14} /> เพิ่มความดี ({activeSelectedIds.size} คน)
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => { setBulkMode('deduct'); setCustomPoints(5); setCustomReason(''); }}
+                style={{
+                  background: '#DC2626', color: 'white', border: 'none', borderRadius: 8,
+                  padding: '8px 14px', fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
+                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                }}
+              >
+                <MinusCircle size={14} /> ตัดแต้ม ({activeSelectedIds.size} คน)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedStudentIds(new Set())}
+                style={{
+                  background: 'rgba(255,255,255,0.18)', color: 'white', border: '1px solid rgba(255,255,255,0.35)',
+                  borderRadius: 8, padding: '8px 12px', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer',
+                }}
+              >
+                ยกเลิกการเลือก
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Student Behavior Table */}
         <div style={{
           background: '#FFFFFF', borderRadius: 16, border: '1px solid #E2E8F0',
@@ -614,131 +847,164 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.86rem' }}>
               <thead>
                 <tr style={{ background: '#0F172A', color: 'white' }}>
-                  <th style={{ ...thStyle, width: 55 }}>เลขที่</th>
-                  <th style={{ ...thStyle, width: 90 }}>รหัส</th>
-                  <th style={{ ...thStyle, textAlign: 'left', position: 'sticky', left: 0, background: '#0F172A', zIndex: 2, minWidth: 190 }}>ชื่อ - นามสกุล</th>
-                  <th style={{ ...thStyle, width: 95 }}>ความดี (+)</th>
-                  <th style={{ ...thStyle, width: 95 }}>ถูกตัด (-)</th>
-                  <th style={{ ...thStyle, width: 110, background: '#1E293B' }}>คะแนนสุทธิ</th>
-                  <th style={{ ...thStyle, width: 190 }}>สถานะความประพฤติ</th>
-                  <th style={{ ...thStyle, width: 210 }}>บันทึกคะแนนด่วน</th>
-                  <th style={{ ...thStyle, width: 200 }}>พิมพ์ใบเตือน / เกียรติบัตร</th>
+                  <th style={{ ...thStyle, width: 38 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="เลือกนักเรียนทั้งหมด"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      style={{ cursor: 'pointer', width: 15, height: 15 }}
+                    />
+                  </th>
+                  <th style={{ ...thStyle, width: 50 }}>เลขที่</th>
+                  <th style={{ ...thStyle, width: 85 }}>รหัส</th>
+                  <th className="beh-sticky-col" style={{ ...thStyle, textAlign: 'left', position: 'sticky', left: 0, background: '#0F172A', zIndex: 2, minWidth: 185 }}>ชื่อ - นามสกุล</th>
+                  <th style={{ ...thStyle, width: 85 }}>ความดี (+)</th>
+                  <th style={{ ...thStyle, width: 85 }}>ถูกตัด (-)</th>
+                  <th style={{ ...thStyle, width: 95, background: '#1E293B' }}>คะแนนสุทธิ</th>
+                  <th style={{ ...thStyle, width: 175 }}>สถานะความประพฤติ</th>
+                  <th style={{ ...thStyle, width: 195 }}>บันทึกคะแนนด่วน</th>
+                  <th style={{ ...thStyle, width: 255 }}>พิมพ์ใบเตือน / เกียรติบัตร / LINE</th>
                 </tr>
               </thead>
               <tbody>
-                {studentBehaviorList.map(st => (
-                  <tr key={st.code} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                    <td style={{ ...tdStyle, fontWeight: 800 }}>{st.no}</td>
-                    <td style={{ ...tdStyle, color: '#64748B', fontWeight: 700 }}>{st.code}</td>
-                    <td style={{ ...tdStyle, textAlign: 'left', position: 'sticky', left: 0, background: '#FFFFFF', zIndex: 1, minWidth: 190, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>
-                      <div style={{ fontWeight: 800, color: '#0F172A' }}>{st.name}</div>
-                      {st.guardianName && st.guardianName !== '-' && (
-                        <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: 1 }}>
-                          👨‍👩‍👧 ผู้ปกครอง: {st.guardianName} ({st.guardianRelation || 'ผู้ปกครอง'})
+                {studentBehaviorList.map(st => {
+                  const checked = activeSelectedIds.has(st.id);
+                  return (
+                    <tr key={st.id} style={{ borderBottom: '1px solid #F1F5F9', background: checked ? '#EFF6FF' : '#FFFFFF' }}>
+                      <td style={tdStyle}>
+                        <input
+                          type="checkbox"
+                          aria-label={`เลือก ${st.name}`}
+                          checked={checked}
+                          onChange={() => toggleSelectStudent(st.id)}
+                          style={{ cursor: 'pointer', width: 15, height: 15 }}
+                        />
+                      </td>
+                      <td style={{ ...tdStyle, fontWeight: 800 }}>{st.no}</td>
+                      <td style={{ ...tdStyle, color: '#64748B', fontWeight: 700 }}>{st.code}</td>
+                      <td className="beh-sticky-col" style={{ ...tdStyle, textAlign: 'left', position: 'sticky', left: 0, background: checked ? '#EFF6FF' : '#FFFFFF', zIndex: 1, minWidth: 185, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>
+                        <div style={{ fontWeight: 800, color: '#0F172A' }}>{st.name}</div>
+                        {st.guardianName && st.guardianName !== '-' && (
+                          <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: 1 }}>
+                            👨‍👩‍👧 ผู้ปกครอง: {st.guardianName} ({st.guardianRelation || 'ผู้ปกครอง'})
+                          </div>
+                        )}
+                        {st.logs.length > 0 && (
+                          <div style={{ fontSize: '0.72rem', color: '#0284C7', marginTop: 2, fontWeight: 700 }}>
+                            ล่าสุด: {st.logs[0].reason} ({st.logs[0].type === 'add' ? `+${st.logs[0].points}` : `-${st.logs[0].points}`})
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ ...tdStyle, color: '#16A34A', fontWeight: 900 }}>
+                        {st.added > 0 ? `+${st.added}` : '-'}
+                      </td>
+                      <td style={{ ...tdStyle, color: '#DC2626', fontWeight: 900 }}>
+                        {st.deducted > 0 ? `-${st.deducted}` : '-'}
+                      </td>
+                      <td style={{ ...tdStyle, background: '#F8FAFC' }}>
+                        <span style={{
+                          fontSize: '1.05rem',
+                          fontWeight: 900,
+                          color: st.netScore >= 100 ? '#15803D' : st.netScore < 85 ? '#DC2626' : '#0284C7',
+                        }}>
+                          {st.netScore}
+                        </span>
+                      </td>
+                      <td style={tdStyle}>
+                        <span style={{
+                          background: st.statusBg,
+                          color: st.statusColor,
+                          padding: '4px 10px',
+                          borderRadius: 999,
+                          fontSize: '0.74rem',
+                          fontWeight: 800,
+                          display: 'inline-block',
+                        }}>
+                          {st.statusLabel}
+                        </span>
+                      </td>
+                      <td style={tdStyle}>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              setModalStudent({ id: st.id, code: st.code, name: st.name, no: st.no, mode: 'add' });
+                              setCustomPoints(5);
+                              setCustomReason('');
+                            }}
+                            style={{
+                              background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC',
+                              borderRadius: 8, padding: '6px 10px', fontSize: '0.76rem', fontWeight: 800,
+                              cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
+                              display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}
+                          >
+                            <PlusCircle size={13} /> เพิ่มความดี
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              setModalStudent({ id: st.id, code: st.code, name: st.name, no: st.no, mode: 'deduct' });
+                              setCustomPoints(5);
+                              setCustomReason('');
+                            }}
+                            style={{
+                              background: '#FEE2E2', color: '#B91C1C', border: '1px solid #FCA5A5',
+                              borderRadius: 8, padding: '6px 10px', fontSize: '0.76rem', fontWeight: 800,
+                              cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
+                              display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}
+                          >
+                            <MinusCircle size={13} /> ตัดแต้ม
+                          </button>
                         </div>
-                      )}
-                      {st.logs.length > 0 && (
-                        <div style={{ fontSize: '0.73rem', color: '#0284C7', marginTop: 2, fontWeight: 700 }}>
-                          ล่าสุด: {st.logs[0].reason} ({st.logs[0].type === 'add' ? `+${st.logs[0].points}` : `-${st.logs[0].points}`})
+                      </td>
+                      <td style={tdStyle}>
+                        <div style={{ display: 'inline-flex', gap: 5, flexWrap: 'wrap', justifyContent: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => openPrintPreview('warning', st.code)}
+                            title="พิมพ์หนังสือแจ้งเตือนความประพฤติส่งผู้ปกครอง"
+                            style={{
+                              background: '#FFF7ED', color: '#C2410C', border: '1px solid #FDBA74',
+                              borderRadius: 8, padding: '5px 8px', fontSize: '0.73rem', fontWeight: 800,
+                              cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}
+                          >
+                            <FileWarning size={12} /> ใบเตือน
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openPrintPreview('award', st.code)}
+                            title="พิมพ์เกียรติบัตรคนดีศรีคลองมดแดง"
+                            style={{
+                              background: '#FEF9C3', color: '#854D0E', border: '1px solid #FDE047',
+                              borderRadius: 8, padding: '5px 8px', fontSize: '0.73rem', fontWeight: 800,
+                              cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}
+                          >
+                            <Award size={12} /> เกียรติบัตร
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyParentLine(st)}
+                            title="คัดลอกข้อความแจ้งผู้ปกครองส่ง LINE"
+                            style={{
+                              background: '#DCFCE7', color: '#166534', border: '1px solid #86EFAC',
+                              borderRadius: 8, padding: '5px 8px', fontSize: '0.73rem', fontWeight: 800,
+                              cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                            }}
+                          >
+                            <Copy size={12} /> แจ้ง LINE
+                          </button>
                         </div>
-                      )}
-                    </td>
-                    <td style={{ ...tdStyle, color: '#16A34A', fontWeight: 900 }}>
-                      {st.added > 0 ? `+${st.added}` : '-'}
-                    </td>
-                    <td style={{ ...tdStyle, color: '#DC2626', fontWeight: 900 }}>
-                      {st.deducted > 0 ? `-${st.deducted}` : '-'}
-                    </td>
-                    <td style={{ ...tdStyle, background: '#F8FAFC' }}>
-                      <span style={{
-                        fontSize: '1.05rem',
-                        fontWeight: 900,
-                        color: st.netScore >= 100 ? '#15803D' : st.netScore < 80 ? '#DC2626' : '#0284C7',
-                      }}>
-                        {st.netScore}
-                      </span>
-                    </td>
-                    <td style={tdStyle}>
-                      <span style={{
-                        background: st.statusBg,
-                        color: st.statusColor,
-                        padding: '4px 10px',
-                        borderRadius: 999,
-                        fontSize: '0.74rem',
-                        fontWeight: 800,
-                        display: 'inline-block',
-                      }}>
-                        {st.statusLabel}
-                      </span>
-                    </td>
-                    <td style={tdStyle}>
-                      <div style={{ display: 'inline-flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => {
-                            setModalStudent({ id: st.id, code: st.code, name: st.name, no: st.no, mode: 'add' });
-                            setCustomPoints(5);
-                            setCustomReason('');
-                          }}
-                          style={{
-                            background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC',
-                            borderRadius: 8, padding: '6px 10px', fontSize: '0.76rem', fontWeight: 800,
-                            cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
-                            display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          <PlusCircle size={13} /> เพิ่มความดี
-                        </button>
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => {
-                            setModalStudent({ id: st.id, code: st.code, name: st.name, no: st.no, mode: 'deduct' });
-                            setCustomPoints(5);
-                            setCustomReason('');
-                          }}
-                          style={{
-                            background: '#FEE2E2', color: '#B91C1C', border: '1px solid #FCA5A5',
-                            borderRadius: 8, padding: '6px 10px', fontSize: '0.76rem', fontWeight: 800,
-                            cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
-                            display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          <MinusCircle size={13} /> ตัดแต้ม
-                        </button>
-                      </div>
-                    </td>
-                    <td style={tdStyle}>
-                      <div style={{ display: 'inline-flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          onClick={() => triggerPrintDoc('warning', st.code)}
-                          title="พิมพ์หนังสือแจ้งเตือนความประพฤติส่งผู้ปกครอง"
-                          style={{
-                            background: '#FFF7ED', color: '#C2410C', border: '1px solid #FDBA74',
-                            borderRadius: 8, padding: '6px 10px', fontSize: '0.74rem', fontWeight: 800,
-                            cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          <FileWarning size={13} /> ใบเตือน
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => triggerPrintDoc('award', st.code)}
-                          title="พิมพ์เกียรติบัตรคนดีศรีคลองมดแดง"
-                          style={{
-                            background: '#FEF9C3', color: '#854D0E', border: '1px solid #FDE047',
-                            borderRadius: 8, padding: '6px 10px', fontSize: '0.74rem', fontWeight: 800,
-                            cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
-                          }}
-                        >
-                          <Award size={13} /> เกียรติบัตร
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -791,7 +1057,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                         <button
                           type="button"
                           disabled={saving}
-                          onClick={() => handleDeleteLog(item.id)}
+                          onClick={() => void handleDeleteLog(item.id)}
                           style={{
                             background: '#DC2626', color: 'white', border: 'none', borderRadius: 6,
                             padding: '4px 8px', cursor: saving ? 'not-allowed' : 'pointer',
@@ -876,7 +1142,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                 </button>
               </div>
 
-              <form onSubmit={handleUpdateLog} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <form onSubmit={e => void handleUpdateLog(e)} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div>
                   <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 800, color: '#475569', marginBottom: 4 }}>
                     นักเรียน
@@ -925,21 +1191,30 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                   <input
                     type="date"
                     value={editingLog.date}
-                    onChange={e => setEditingLog({ ...editingLog, date: e.target.value })}
+                    onChange={e => { if (e.target.value) setEditingLog({ ...editingLog, date: e.target.value }); }}
                     style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1px solid #CBD5E1' }}
                   />
                 </div>
 
                 <div>
                   <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 800, color: '#475569', marginBottom: 4 }}>
-                    เหตุผล / รายละเอียดพฤติกรรม
+                    เหตุผล / รายละเอียดพฤติกรรม *
                   </label>
                   <textarea
                     rows={3}
+                    required
                     value={editingLog.reason}
                     onChange={e => setEditingLog({ ...editingLog, reason: e.target.value })}
-                    style={{ width: '100%', padding: '9px 12px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.88rem' }}
+                    style={{
+                      width: '100%', padding: '9px 12px', borderRadius: 8,
+                      border: `1px solid ${!editingLog.reason.trim() ? '#EF4444' : '#CBD5E1'}`, fontSize: '0.88rem',
+                    }}
                   />
+                  {!editingLog.reason.trim() && (
+                    <div style={{ fontSize: '0.74rem', color: '#DC2626', marginTop: 4, fontWeight: 700 }}>
+                      กรุณาระบุเหตุผล (ห้ามเว้นว่าง)
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 8 }}>
@@ -957,11 +1232,12 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                   </button>
                   <button
                     type="submit"
-                    disabled={saving}
+                    disabled={saving || !editingLog.reason.trim()}
                     style={{
                       padding: '9px 20px', borderRadius: 8, border: 'none',
                       background: '#0284C7', color: 'white', fontWeight: 800,
-                      cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
+                      cursor: saving || !editingLog.reason.trim() ? 'not-allowed' : 'pointer',
+                      opacity: saving || !editingLog.reason.trim() ? 0.55 : 1,
                     }}
                   >
                     {saving ? 'กำลังบันทึก...' : '💾 บันทึกการแก้ไข'}
@@ -971,6 +1247,8 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             </div>
           </div>
         )}
+
+        {/* Single Student Record Modal */}
         {modalStudent && (
           <div
             onClick={() => !saving && setModalStudent(null)}
@@ -1005,7 +1283,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                     type="date"
                     value={logDate}
                     disabled={saving}
-                    onChange={e => setLogDate(e.target.value)}
+                    onChange={e => { if (e.target.value) setLogDate(e.target.value); }}
                     style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.82rem' }}
                   />
                   <button
@@ -1037,7 +1315,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                     key={idx}
                     type="button"
                     disabled={saving}
-                    onClick={() => handleRecordPoint(preset.label, preset.points, modalStudent.mode)}
+                    onClick={() => void handleRecordPoint(preset.label, preset.points, modalStudent.mode)}
                     style={{
                       display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                       padding: '10px 14px', borderRadius: 10,
@@ -1089,7 +1367,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
                   <button
                     type="button"
                     disabled={saving || !customReason.trim()}
-                    onClick={() => handleRecordPoint(customReason, customPoints, modalStudent.mode)}
+                    onClick={() => void handleRecordPoint(customReason, customPoints, modalStudent.mode)}
                     style={{
                       background: modalStudent.mode === 'add' ? '#16A34A' : '#DC2626',
                       color: 'white', border: 'none', borderRadius: 8,
@@ -1105,15 +1383,150 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
             </div>
           </div>
         )}
+
+        {/* Bulk Multi-Student Record Modal */}
+        {bulkMode && (
+          <div
+            onClick={() => !saving && setBulkMode(null)}
+            style={{
+              position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.6)',
+              zIndex: 2000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
+            }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              style={{
+                background: '#FFFFFF', borderRadius: 18, maxWidth: 560, width: '100%',
+                maxHeight: '90vh', overflowY: 'auto',
+                padding: 24, boxShadow: '0 25px 60px rgba(0,0,0,0.3)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                <div style={{ flex: 1, minWidth: 180 }}>
+                  <span style={{
+                    fontSize: '0.74rem', fontWeight: 800, padding: '3px 10px', borderRadius: 999,
+                    background: bulkMode === 'add' ? '#DCFCE7' : '#FEE2E2',
+                    color: bulkMode === 'add' ? '#15803D' : '#B91C1C',
+                  }}>
+                    {bulkMode === 'add' ? '🌟 เพิ่มความดีหลายคนพร้อมกัน' : '⚠️ ตัดแต้มหลายคนพร้อมกัน'}
+                  </span>
+                  <h3 style={{ margin: '6px 0 0', fontSize: '1.1rem', fontWeight: 900, color: '#0F172A' }}>
+                    เลือกแล้ว {activeSelectedIds.size} คน (ชั้น {currentClass.label})
+                  </h3>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="date"
+                    value={logDate}
+                    disabled={saving}
+                    onChange={e => { if (e.target.value) setLogDate(e.target.value); }}
+                    style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.82rem' }}
+                  />
+                  <button
+                    type="button"
+                    disabled={saving}
+                    aria-label="ปิดหน้าต่าง"
+                    onClick={() => setBulkMode(null)}
+                    style={{
+                      width: 34, height: 34, borderRadius: 8,
+                      border: '1px solid #CBD5E1', background: '#F8FAFC', color: '#475569',
+                      fontSize: '1rem', fontWeight: 800, cursor: saving ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 10, padding: '8px 10px', marginBottom: 14, maxHeight: 88, overflowY: 'auto', fontSize: '0.76rem', color: '#334155' }}>
+                {allClassBehaviorList.filter(s => activeSelectedIds.has(s.id)).map(s => s.name).join(' · ')}
+              </div>
+
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#475569', marginBottom: 8 }}>
+                ⚡ คลิกเลือกรายการมาตรฐาน (บันทึกทุกคนพร้อมกัน):
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
+                {(bulkMode === 'add' ? ADD_PRESETS : DEDUCT_PRESETS).map((preset, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleBulkRecordPoint(preset.label, preset.points, bulkMode)}
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                      padding: '10px 14px', borderRadius: 10,
+                      border: `1px solid ${bulkMode === 'add' ? '#BBF7D0' : '#FECACA'}`,
+                      background: bulkMode === 'add' ? '#F0FDF4' : '#FEF2F2',
+                      cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.6 : 1,
+                      textAlign: 'left', fontWeight: 700, fontSize: '0.85rem', color: '#0F172A',
+                    }}
+                  >
+                    <span>{preset.label}</span>
+                    <span style={{ fontWeight: 900, color: bulkMode === 'add' ? '#15803D' : '#DC2626' }}>
+                      {bulkMode === 'add' ? `+${preset.points}` : `-${preset.points}`} คะแนน
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ borderTop: '1px solid #E2E8F0', paddingTop: 14 }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#475569', marginBottom: 8 }}>
+                  ✍️ หรือระบุสาเหตุและคะแนนด้วยตนเอง:
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    disabled={saving}
+                    placeholder="ระบุรายละเอียดพฤติกรรม..."
+                    value={customReason}
+                    onChange={e => setCustomReason(e.target.value)}
+                    style={{ flex: 1, minWidth: 160, padding: '9px 12px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.85rem' }}
+                  />
+                  <input
+                    type="number"
+                    disabled={saving}
+                    min={1}
+                    max={50}
+                    value={customPoints}
+                    onChange={e => setCustomPoints(Number(e.target.value))}
+                    style={{ width: 75, padding: '9px 10px', borderRadius: 8, border: '1px solid #CBD5E1', fontSize: '0.85rem', textAlign: 'center', fontWeight: 800 }}
+                  />
+                  <button
+                    type="button"
+                    disabled={saving || !customReason.trim()}
+                    onClick={() => void handleBulkRecordPoint(customReason, customPoints, bulkMode)}
+                    style={{
+                      background: bulkMode === 'add' ? '#16A34A' : '#DC2626',
+                      color: 'white', border: 'none', borderRadius: 8,
+                      padding: '9px 16px', fontWeight: 800,
+                      cursor: saving || !customReason.trim() ? 'not-allowed' : 'pointer',
+                      opacity: saving || !customReason.trim() ? 0.6 : 1,
+                    }}
+                  >
+                    {saving ? 'กำลังบันทึก...' : `บันทึก (${activeSelectedIds.size} คน)`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Fallback when pressing Ctrl+P directly on /behavior */}
+      {/* Fallback when pressing Ctrl+P directly on /behavior — ALWAYS full unfiltered class */}
       <div className="only-print-behavior print-area">
-        <BehaviorClassSummaryPrintSheet students={studentBehaviorList} currentClass={currentClass} />
+        <BehaviorClassSummaryPrintSheet students={allClassBehaviorList} currentClass={currentClass} />
       </div>
 
       <style>{`
         .only-print-behavior { display: none; }
+        @media (max-width: 640px) {
+          .beh-sticky-col {
+            min-width: 126px !important;
+            max-width: 142px !important;
+            width: 132px !important;
+            font-size: 0.76rem !important;
+          }
+        }
         @media print {
           .only-print-behavior { display: block !important; }
         }
@@ -1147,6 +1560,7 @@ function BehaviorWarningPrintSheet({
   currentClass: UnifiedClassRoster;
 }) {
   const deductLogs = student.logs.filter(l => l.type === 'deduct');
+  const academicYear = currentAcademicYearThai();
 
   return (
     <div className="beh-a4-sheet official-doc official-portrait">
@@ -1169,30 +1583,30 @@ function BehaviorWarningPrintSheet({
             <div><b>ที่อยู่ตามทะเบียน DMC</b> {student.address}</div>
           )}
           <div style={{ textIndent: '2.5em', marginTop: 6 }}>
-            ด้วยฝ่ายกิจการนักเรียนและครูประจำชั้น{currentClass.fullClassName} {SCHOOL_NAME} ได้ดำเนินการส่งเสริมระเบียบวินัยและบันทึกคะแนนความประพฤตินักเรียนประจำปีการศึกษา 2569 (คะแนนตั้งต้น 100 คะแนน) โดยปัจจุบัน {student.name} มีสรุปผลคะแนนความประพฤติดังต่อไปนี้
+            ด้วยฝ่ายกิจการนักเรียนและครูประจำชั้น{currentClass.fullClassName} {SCHOOL_NAME} ได้ดำเนินการส่งเสริมระเบียบวินัยและบันทึกคะแนนความประพฤตินักเรียนประจำปีการศึกษา {academicYear} (คะแนนตั้งต้น 100 คะแนน) โดยปัจจุบัน {student.name} มีสรุปผลคะแนนความประพฤติดังต่อไปนี้
           </div>
         </div>
 
         <table className="beh-print-table" style={{ marginBottom: 12 }}>
-        <thead>
-          <tr>
-            <th>คะแนนตั้งต้น</th>
-            <th>คะแนนความดีสะสม (+)</th>
-            <th>คะแนนที่ถูกหักสะสม (-)</th>
-            <th>คะแนนความประพฤติคงเหลือ</th>
-            <th>ผลการประเมิน</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td style={{ textAlign: 'center', fontWeight: 700 }}>100 คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 700 }}>+{student.added} คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 700 }}>-{student.deducted} คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.netScore} คะแนน</td>
-            <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.statusLabel}</td>
-          </tr>
-        </tbody>
-      </table>
+          <thead>
+            <tr>
+              <th>คะแนนตั้งต้น</th>
+              <th>คะแนนความดีสะสม (+)</th>
+              <th>คะแนนที่ถูกหักสะสม (-)</th>
+              <th>คะแนนความประพฤติคงเหลือ</th>
+              <th>ผลการประเมิน</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>100 คะแนน</td>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>+{student.added} คะแนน</td>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>-{student.deducted} คะแนน</td>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.netScore} คะแนน</td>
+              <td style={{ textAlign: 'center', fontWeight: 700 }}>{student.statusLabel}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div style={{ fontWeight: 700, fontSize: '16pt', marginBottom: 4 }}>
@@ -1238,7 +1652,7 @@ function BehaviorWarningPrintSheet({
         ]} />
       </div>
 
-      {/* Tear-off Parent Reply Slip */}
+      {/* Tear-off Parent Reply Slip wrapped in .official-signatures for print & Word export */}
       <div className="beh-avoid-break" style={{ marginTop: 20, borderTop: '1.5px dashed #000', paddingTop: 10, fontSize: '15pt', lineHeight: 1.45 }}>
         <div style={{ textAlign: 'center', fontWeight: 700, fontSize: '16pt', marginBottom: 4 }}>
           ส่วนตอบรับจากผู้ปกครอง (กรุณาส่งคืนครูประจำชั้น)
@@ -1247,17 +1661,19 @@ function BehaviorWarningPrintSheet({
           ข้าพเจ้า {student.guardianName && student.guardianName !== '-' ? student.guardianName : OFFICIAL_DOTS} ผู้ปกครองของ {student.name} ชั้น{currentClass.fullClassName}
           {' '}ได้รับทราบผลการประเมินคะแนนความประพฤติ (คงเหลือ {student.netScore} คะแนน) เรียบร้อยแล้ว และยินดีร่วมมือกับทางโรงเรียนในการดูแลนักเรียน
         </div>
-        <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-          <div className="official-signer-inner" style={{ fontSize: '15pt' }}>
-            <div className="official-signer-head" style={{ marginTop: 0, gridTemplateColumns: 'auto max-content auto' }}>
-              <span className="official-signer-prefix">ลงชื่อ</span>
-              <span className="official-signer-dots">{OFFICIAL_DOTS}</span>
-              <span style={{ whiteSpace: 'nowrap' }}>ผู้ปกครอง &nbsp; โทร...........................</span>
-              <span aria-hidden="true" />
-              <span className="official-signer-name">({student.guardianName && student.guardianName !== '-' ? student.guardianName : OFFICIAL_DOTS.slice(3)})</span>
-              <span aria-hidden="true" />
+        <div className="official-signatures" style={{ gridTemplateColumns: '1fr', marginTop: 12 }}>
+          <div className="official-signer" style={{ justifyContent: 'flex-end' }}>
+            <div className="official-signer-inner" style={{ fontSize: '15pt' }}>
+              <div className="official-signer-head" style={{ marginTop: 0, gridTemplateColumns: 'auto max-content auto' }}>
+                <span className="official-signer-prefix">ลงชื่อ</span>
+                <span className="official-signer-dots">{OFFICIAL_DOTS}</span>
+                <span style={{ whiteSpace: 'nowrap' }}>ผู้ปกครอง &nbsp; โทร...........................</span>
+                <span aria-hidden="true" />
+                <span className="official-signer-name">({student.guardianName && student.guardianName !== '-' ? student.guardianName : OFFICIAL_DOTS.slice(3)})</span>
+                <span aria-hidden="true" />
+              </div>
+              <div className="official-signer-date">{OFFICIAL_DATE_LINE}</div>
             </div>
-            <div className="official-signer-date">{OFFICIAL_DATE_LINE}</div>
           </div>
         </div>
       </div>
@@ -1308,19 +1724,23 @@ function BehaviorAwardPrintSheet({
         (คะแนนความประพฤติและคุณธรรมสะสม {student.netScore} คะแนน)
       </div>
 
-      <div style={{ fontSize: '12.5pt', marginBottom: 42 }}>
+      <div style={{ fontSize: '12.5pt', marginBottom: 32 }}>
         ขอให้รักษาคุณงามความดีนี้ไว้ และเจริญก้าวหน้าในการศึกษาสืบไป<br />
         ให้ไว้ ณ วันที่ {fmtThai(todayIso())}
       </div>
 
-      <div style={{ fontSize: '13pt', lineHeight: 1.7 }}>
-        <div className="official-signer-head" style={{ marginTop: 0 }}>
-          <span className="official-signer-prefix">ลงชื่อ</span>
-          <span className="official-signer-dots">..........................................................</span>
-          <span aria-hidden="true" />
-          <span className="official-signer-name" style={{ fontWeight: 900, marginTop: 0 }}>({DIRECTOR_NAME})</span>
+      <div className="official-signatures" style={{ gridTemplateColumns: '1fr', marginTop: 12 }}>
+        <div className="official-signer">
+          <div className="official-signer-inner" style={{ fontSize: '13pt', lineHeight: 1.7, textAlign: 'center' }}>
+            <div className="official-signer-head" style={{ marginTop: 0 }}>
+              <span className="official-signer-prefix">ลงชื่อ</span>
+              <span className="official-signer-dots">..........................................................</span>
+              <span aria-hidden="true" />
+              <span className="official-signer-name" style={{ fontWeight: 900, marginTop: 0 }}>({DIRECTOR_NAME})</span>
+            </div>
+            <div className="official-signer-pos" style={{ textAlign: 'center' }}>ผู้อำนวยการ{SCHOOL_NAME}</div>
+          </div>
         </div>
-        <div>ผู้อำนวยการ{SCHOOL_NAME}</div>
       </div>
 
       <BehaviorPrintStyles />
@@ -1338,11 +1758,12 @@ function BehaviorClassSummaryPrintSheet({
   students: BehaviorPrintStudent[];
   currentClass: UnifiedClassRoster;
 }) {
+  const academicYear = currentAcademicYearThai();
   return (
     <div className="beh-a4-sheet official-doc official-portrait">
       <OfficialHeader
         title="แบบสรุปผลการประเมินคะแนนความประพฤตินักเรียนประจำชั้น (ฝ่ายกิจการนักเรียน)"
-        lines={[`ระดับชั้น${currentClass.fullClassName} (${currentClass.label})   ปีการศึกษา 2569`]}
+        lines={[`ระดับชั้น${currentClass.fullClassName} (${currentClass.label})   ปีการศึกษา ${academicYear}`]}
       />
 
       <table className="beh-print-table">

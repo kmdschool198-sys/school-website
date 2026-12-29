@@ -48,6 +48,37 @@ export interface AcademicStudentRecord {
   activityResult: 'ผ่าน' | 'ไม่ผ่าน';
   /** ผ / มผ per activity code (แนะแนว, ลูกเสือ, ชุมนุม, กิจกรรมเพื่อสังคม) */
   activities?: Record<string, ActivityMark>;
+  /** ความคิดเห็นของครูประจำชั้น ระหว่างเรียน 1 และ 2 (พิมพ์ลงแผ่นที่ 2 ปพ.6) */
+  homeroomComment1?: string;
+  homeroomComment2?: string;
+  /** สมรรถนะสำคัญของผู้เรียน 5 ด้าน (สื่อสาร, คิด, แก้ปัญหา, ทักษะชีวิต, เทคโนโลยี) */
+  competencies?: boolean[];
+  /** สรุปผลสมรรถนะสำคัญของผู้เรียน */
+  competencyResult?: 'ดีเยี่ยม' | 'ดี' | 'ผ่าน' | 'ไม่ผ่าน';
+}
+
+export const COMPETENCY_ITEMS = [
+  'ความสามารถในการสื่อสาร',
+  'ความสามารถในการคิด',
+  'ความสามารถในการแก้ปัญหา',
+  'ความสามารถในการใช้ทักษะชีวิต',
+  'ความสามารถในการใช้เทคโนโลยี',
+] as const;
+
+export const PORPOR6_EXCLUDED_TECH_CODES: readonly string[] = [
+  'ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104',
+];
+
+export function effectiveCompetencyResult(
+  st: Pick<AcademicStudentRecord, 'competencies' | 'competencyResult'>,
+): AcademicStudentRecord['competencyResult'] | undefined {
+  if (st.competencyResult) return st.competencyResult;
+  if (!st.competencies || !st.competencies.length) return undefined;
+  const passed = st.competencies.filter(Boolean).length;
+  if (passed >= 5) return 'ดีเยี่ยม';
+  if (passed === 4) return 'ดี';
+  if (passed === 3) return 'ผ่าน';
+  return 'ไม่ผ่าน';
 }
 
 export interface ClassAcademicData {
@@ -179,7 +210,7 @@ export function calculateStudentGPA(
   porPor6Core12Only = false
 ) {
   const targetSubjects = porPor6Core12Only
-    ? subjects.filter(s => !['ว21103', 'ว21104', 'ว22103', 'ว22104', 'ว23103', 'ว23104'].includes(s.code))
+    ? subjects.filter(s => !PORPOR6_EXCLUDED_TECH_CODES.includes(s.code))
     : subjects;
 
   let coreCredits = 0;

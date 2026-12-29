@@ -319,6 +319,10 @@ export default function SmartSchoolLayout({
               {grp.items.map(item => {
                 const active = location.pathname === item.to;
                 const activeBg = item.highlightColor || '#0284C7';
+                const itemLabel =
+                  item.to === '/supervision' && canManageStaffUsers(auth.role)
+                    ? 'การนิเทศภายใน'
+                    : item.label;
                 return (
                   <Link
                     key={item.to}
@@ -345,7 +349,7 @@ export default function SmartSchoolLayout({
                       {item.icon}
                     </span>
                     <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {item.label}
+                      {itemLabel}
                     </span>
                     {item.badge && (
                       <span style={{

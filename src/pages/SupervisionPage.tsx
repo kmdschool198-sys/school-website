@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from
 import {
   collection, deleteDoc, doc, getDocs, onSnapshot, query, setDoc, where,
 } from 'firebase/firestore';
-import { ClipboardList, ExternalLink, Pencil, Printer, Save, Trash2, X } from 'lucide-react';
+import { ClipboardList, ExternalLink, Pencil, Printer, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { db } from '../firebase';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
@@ -22,7 +22,32 @@ import {
 
 const CURRENT_YEAR = 2569;
 const YEARS = [CURRENT_YEAR + 1, CURRENT_YEAR, CURRENT_YEAR - 1, CURRENT_YEAR - 2];
+const COMMITTEE_STORAGE_KEY = 'kmd_supervision_last_committee_v1';
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+
+function readLastCommittee(): { chair: string; member: string; secretary: string } {
+  try {
+    const raw = localStorage.getItem(COMMITTEE_STORAGE_KEY);
+    if (!raw) return { chair: '', member: '', secretary: '' };
+    const parsed = JSON.parse(raw) as Partial<{ chair: string; member: string; secretary: string }>;
+    return {
+      chair: typeof parsed.chair === 'string' ? parsed.chair : '',
+      member: typeof parsed.member === 'string' ? parsed.member : '',
+      secretary: typeof parsed.secretary === 'string' ? parsed.secretary : '',
+    };
+  } catch {
+    return { chair: '', member: '', secretary: '' };
+  }
+}
+
+function saveLastCommittee(committee: { chair: string; member: string; secretary: string }) {
+  if (!committee.chair && !committee.member && !committee.secretary) return;
+  try {
+    localStorage.setItem(COMMITTEE_STORAGE_KEY, JSON.stringify(committee));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
 
 const thaiDate = (iso: string) => {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
@@ -501,57 +526,24 @@ function PrintOverviewSummary({ teachers, records, year, adminName }: {
 
 function TeacherView({ email, name }: { email: string; name: string }) {
   const [year, setYear] = useState(CURRENT_YEAR);
-  const [emailRecords, setEmailRecords] = useState<SupervisionRecord[]>([]);
-  const [nameRecords, setNameRecords] = useState<SupervisionRecord[]>([]);
-  const [emailLoaded, setEmailLoaded] = useState(false);
-  const [nameLoaded, setNameLoaded] = useState(false);
+  const [records, setRecords] = useState<SupervisionRecord[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [round, setRound] = useState<SupervisionRound | null>(null);
   const myEmail = normalizeEmail(email);
-  const myNormName = normalizeSupervisionName(name);
 
   useEffect(() => {
     if (!myEmail) {
-      setEmailRecords([]);
-      setEmailLoaded(true);
+      setRecords([]);
+      setLoaded(true);
       return;
     }
-    setEmailLoaded(false);
+    setLoaded(false);
     const q = query(collection(db, SUPERVISION_COLLECTION), where('teacherEmail', '==', myEmail));
     return onSnapshot(q, snap => {
-      setEmailRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id })));
-      setEmailLoaded(true);
-    }, err => { console.error('supervision load failed', err); setEmailLoaded(true); });
+      setRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id })));
+      setLoaded(true);
+    }, err => { console.error('supervision load failed', err); setLoaded(true); });
   }, [myEmail]);
-
-  // Fallback: จับคู่ด้วยชื่อที่ตัดคำนำหน้าแล้ว เพื่อรองรับครูที่ถูกบันทึกผลก่อนมี Gmail
-  // หาก Firestore rules ยังจำกัดให้อ่านเฉพาะเอกสารที่ teacherEmail ตรงกัน จะไม่กระทบผลจากอีเมลข้างต้น
-  useEffect(() => {
-    if (!myNormName) {
-      setNameRecords([]);
-      setNameLoaded(true);
-      return;
-    }
-    setNameLoaded(false);
-    return onSnapshot(collection(db, SUPERVISION_COLLECTION), snap => {
-      const matched = snap.docs
-        .map(d => ({ ...(d.data() as SupervisionRecord), id: d.id }))
-        .filter(r => isRecordForTeacher(r, myEmail, name));
-      setNameRecords(matched);
-      setNameLoaded(true);
-    }, () => {
-      setNameRecords([]);
-      setNameLoaded(true);
-    });
-  }, [myEmail, myNormName, name]);
-
-  const records = useMemo(() => {
-    const byId = new Map<string, SupervisionRecord>();
-    for (const r of emailRecords) byId.set(r.id, r);
-    for (const r of nameRecords) byId.set(r.id, r);
-    return [...byId.values()].filter(r => isRecordForTeacher(r, myEmail, name));
-  }, [emailRecords, nameRecords, myEmail, name]);
-
-  const loaded = emailLoaded && nameLoaded;
 
   const yearRecords = records.filter(r => r.year === year);
   const selected = round ? yearRecords.find(r => r.round === round) : undefined;
@@ -570,8 +562,8 @@ function TeacherView({ email, name }: { email: string; name: string }) {
       <div className="sup-screen">
         {!loaded ? (
           <div style={card}>กำลังโหลด...</div>
-        ) : !myEmail && !myNormName ? (
-          <div style={card}>บัญชีนี้ไม่มีอีเมลหรือชื่อผู้ใช้งาน จึงจับคู่ผลการนิเทศไม่ได้ กรุณาแจ้งผู้ดูแลระบบ</div>
+        ) : !myEmail ? (
+          <div style={card}>บัญชีนี้ไม่มีอีเมลผู้ใช้งาน จึงจับคู่ผลการนิเทศไม่ได้ กรุณาแจ้งผู้ดูแลระบบ</div>
         ) : (
           <>
             <div style={card}>
@@ -653,24 +645,27 @@ interface Draft {
   secretary: string;
 }
 
-const emptyDraft = (round: SupervisionRound = 1, teacher?: TeacherOption): Draft => ({
-  teacherKey: teacher?.key || '',
-  teacherEmail: teacher?.email || '',
-  teacherName: teacher?.name || '',
-  round,
-  aspect: aspectForRound(round).id,
-  date: todayIso(),
-  teaching: '',
-  homeroom: '',
-  scores: {},
-  itemNotes: {},
-  suggestion: '',
-  otherWork: '',
-  photoText: '',
-  chair: '',
-  member: '',
-  secretary: '',
-});
+const emptyDraft = (round: SupervisionRound = 1, teacher?: TeacherOption): Draft => {
+  const lastCommittee = readLastCommittee();
+  return {
+    teacherKey: teacher?.key || '',
+    teacherEmail: teacher?.email || '',
+    teacherName: teacher?.name || '',
+    round,
+    aspect: aspectForRound(round).id,
+    date: todayIso(),
+    teaching: '',
+    homeroom: '',
+    scores: {},
+    itemNotes: {},
+    suggestion: '',
+    otherWork: '',
+    photoText: '',
+    chair: lastCommittee.chair,
+    member: lastCommittee.member,
+    secretary: lastCommittee.secretary,
+  };
+};
 
 const draftFromRecord = (r: SupervisionRecord): Draft => ({
   teacherKey: r.teacherKey || r.teacherEmail,
@@ -699,6 +694,7 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
   const [viewing, setViewing] = useState<SupervisionRecord | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [syncingEmails, setSyncingEmails] = useState(false);
 
   useEffect(() => {
     const q = query(collection(db, SUPERVISION_COLLECTION), where('year', '==', year));
@@ -726,10 +722,60 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
     [teachers, adminEmail, adminName]
   );
   const keyOf = (r: SupervisionRecord) => r.teacherKey || r.teacherEmail;
-  const recordFor = (key: string, round: SupervisionRound) => records.find(r => keyOf(r) === key && r.round === round);
+  const recordsForTeacher = (t: TeacherOption) =>
+    records.filter(r => keyOf(r) === t.key || isRecordForTeacher(r, t.email, t.name));
+  const recordFor = (key: string, round: SupervisionRound) =>
+    records.find(r => keyOf(r) === key && r.round === round);
+  const recordForTeacher = (t: TeacherOption, round: SupervisionRound) =>
+    recordsForTeacher(t).find(r => r.round === round);
+
+  const syncLegacyEmails = async () => {
+    setSyncingEmails(true);
+    setMsg(null);
+    try {
+      const [staffSnap, supSnap] = await Promise.all([
+        getDocs(collection(db, STAFF_USERS_COLLECTION)),
+        getDocs(collection(db, SUPERVISION_COLLECTION)),
+      ]);
+      const latestStaff = staffSnap.docs
+        .map(d => d.data() as { email?: string; name?: string; active?: boolean })
+        .filter(s => s.active !== false && s.email)
+        .map(s => ({ email: normalizeEmail(s.email!), name: s.name || s.email! }));
+      const latestTeachers = buildTeacherList(liveTeachers, latestStaff);
+
+      let updated = 0;
+      for (const docSnap of supSnap.docs) {
+        const rec = { ...(docSnap.data() as SupervisionRecord), id: docSnap.id };
+        const existingEmail = normalizeEmail(rec.teacherEmail || '');
+        if (existingEmail) continue;
+
+        const matchedTeacher = latestTeachers.find(
+          t => (t.key && rec.teacherKey && t.key === rec.teacherKey) || sameNormalizedName(t.name, rec.teacherName),
+        );
+        const matchedStaff = latestStaff.find(s => sameNormalizedName(s.name, rec.teacherName));
+        const resolvedEmail = normalizeEmail(matchedTeacher?.email || matchedStaff?.email || '');
+        if (!resolvedEmail) continue;
+
+        await setDoc(doc(db, SUPERVISION_COLLECTION, docSnap.id), { teacherEmail: resolvedEmail }, { merge: true });
+        updated += 1;
+      }
+
+      setMsg({
+        ok: true,
+        text: updated > 0
+          ? `ซิงค์อีเมลครูเข้าผลนิเทศเดิมเรียบร้อยแล้ว ${updated} รายการ (ครูสามารถเข้าดูผลของตนเองได้ทันที)`
+          : 'ผลนิเทศทั้งหมดที่มีอีเมลครูในระบบถูกซิงค์ครบถ้วนแล้ว',
+      });
+    } catch (err) {
+      console.error('Failed to sync legacy supervision emails:', err);
+      setMsg({ ok: false, text: 'ซิงค์อีเมลไม่สำเร็จ กรุณาลองใหม่อีกครั้ง' });
+    } finally {
+      setSyncingEmails(false);
+    }
+  };
 
   const openCell = (t: TeacherOption, round: SupervisionRound) => {
-    const r = recordFor(t.key, round);
+    const r = recordForTeacher(t, round);
     const isSelf = isSamePerson(t, adminEmail, adminName);
     setMsg(null);
     if (r) {
@@ -768,6 +814,15 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
             <div style={{ fontWeight: 800, fontSize: 17 }}>ภาพรวมผลการนิเทศรายบุคคล ปีการศึกษา {year}</div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                disabled={syncingEmails}
+                onClick={() => void syncLegacyEmails()}
+                style={{ ...btn('#0F766E'), opacity: syncingEmails ? 0.65 : 1 }}
+                title="เติมอีเมลครูจากรายชื่อผู้ใช้เข้าเอกสารผลนิเทศเดิมที่ยังไม่มี teacherEmail"
+              >
+                <RefreshCw size={15} /> {syncingEmails ? 'กำลังซิงค์อีเมล...' : 'ซิงค์อีเมลครูเข้าผลนิเทศเดิม (1 คลิก)'}
+              </button>
               <WordExportButton
                 fileName={`สรุปภาพรวมการนิเทศ_${year}`}
                 selector=".sup-print .official-doc"
@@ -801,7 +856,7 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
               <tbody>
                 {teachers.length === 0 && <tr><td style={td} colSpan={6}>ยังไม่มีรายชื่อครู (เพิ่มได้ที่ จัดการเว็บไซต์ › ผู้ใช้งาน) หรือกด "บันทึกผลการนิเทศ" แล้วกรอกอีเมลครู</td></tr>}
                 {teachers.map(t => {
-                  const s = summarizeSupervision(records.filter(r => keyOf(r) === t.key), year);
+                  const s = summarizeSupervision(recordsForTeacher(t), year);
                   const isSelf = isSamePerson(t, adminEmail, adminName);
                   return (
                     <tr key={t.key}>
@@ -871,10 +926,15 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                 </div>
               </div>
               <SummaryTable
-                records={records.filter(r => keyOf(r) === keyOf(viewing))}
+                records={records.filter(r => keyOf(r) === keyOf(viewing) || isRecordForTeacher(r, viewing.teacherEmail, viewing.teacherName))}
                 year={year}
                 selectedRound={viewing.round}
-                onOpen={round => { const r = recordFor(keyOf(viewing), round); if (r) setViewing(r); }}
+                onOpen={round => {
+                  const r = records.find(
+                    x => x.round === round && (keyOf(x) === keyOf(viewing) || isRecordForTeacher(x, viewing.teacherEmail, viewing.teacherName)),
+                  ) || recordFor(keyOf(viewing), round);
+                  if (r) setViewing(r);
+                }}
               />
               <div style={{ height: 18 }} />
               <RecordDetail record={viewing} />
@@ -917,6 +977,11 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                 setSaving(true);
                 try {
                   await setDoc(doc(db, SUPERVISION_COLLECTION, id), record);
+                  saveLastCommittee({
+                    chair: d.chair.trim(),
+                    member: d.member.trim(),
+                    secretary: d.secretary.trim(),
+                  });
                   setDraft(null);
                   setViewing(record);
                   setMsg({ ok: true, text: `บันทึกผลการนิเทศครั้งที่ ${d.round} ของ ${record.teacherName} แล้ว (ร้อยละ ${formatPercent(record.percent)} ${record.level})` });

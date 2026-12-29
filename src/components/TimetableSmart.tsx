@@ -17,7 +17,7 @@ import { DIRECTOR_SIGNER } from './print/officialStyles';
 import {
   Printer, Save, AlertTriangle, X, Users, BookOpen, Calendar as Cal,
   Coffee, UserPlus, Download, Upload, RotateCcw, Database, CloudOff,
-  ArrowLeftRight, Sparkles, CheckCircle2, Clock, Grid, Trash2,
+  ArrowLeftRight, Sparkles, CheckCircle2, Clock, Grid, Trash2, Copy,
 } from 'lucide-react';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -288,8 +288,10 @@ function formatThaiFullDate(dateStr: string): string {
 type View = 'class' | 'teacher' | 'master' | 'sub' | 'overview' | 'data';
 type CloudStatus = 'connecting' | 'ready' | 'missing' | 'saving' | 'error';
 
+const EMPTY_APPROVED_LEAVES: ApprovedLeaveItem[] = [];
+
 const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(function TimetableSmart(
-  { readOnly = false, approvedLeaves = [], initialSubTeacher, initialSubDate },
+  { readOnly = false, approvedLeaves = EMPTY_APPROVED_LEAVES, initialSubTeacher, initialSubDate },
   ref
 ) {
   const signedIn = useSignedIn();
@@ -606,17 +608,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           }
         }
       })();
-      const timeoutPromise = new Promise<'offline_cached'>(resolve =>
-        setTimeout(() => resolve('offline_cached'), 1800)
-      );
-      const res = await Promise.race([writePromise.then(() => 'synced' as const), timeoutPromise]);
+      await writePromise;
       setSavedAt(new Date());
       setCloudStatus('ready');
-      if (res === 'offline_cached') {
-        showToast('📴 บันทึกลงเครื่องแล้ว (ระบบจะซิงค์ขึ้นระบบกลางอัตโนมัติเมื่อมีสัญญาณอินเทอร์เน็ต)');
-      } else {
-        showToast(successMsg);
-      }
+      showToast(successMsg);
       return true;
     } catch (e: unknown) {
       setCloudStatus('error');
@@ -759,18 +754,21 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
 
       const effT = getEffectiveTeacher(cell);
       if (effT && !cell.substitute && effT !== 'ครูที่ปรึกษา') {
-        weeklyLoad[effT] = weeklyLoad[effT] || { main: 0, sub: 0 };
-        weeklyLoad[effT].main++;
+        const effKey = normalizePersonName(effT) || effT;
+        weeklyLoad[effKey] = weeklyLoad[effKey] || { main: 0, sub: 0 };
+        weeklyLoad[effKey].main++;
       }
       if (cell.substitute) {
-        weeklyLoad[cell.substitute] = weeklyLoad[cell.substitute] || { main: 0, sub: 0 };
-        weeklyLoad[cell.substitute].sub++;
+        const subKey = normalizePersonName(cell.substitute) || cell.substitute;
+        weeklyLoad[subKey] = weeklyLoad[subKey] || { main: 0, sub: 0 };
+        weeklyLoad[subKey].sub++;
       }
 
       const activeT = cell.substitute || effT;
       if (!activeT || activeT === 'ครูที่ปรึกษา') return;
 
-      const k = `${activeT}${SEP}${slot}${SEP}${day}`;
+      const normActiveT = normalizePersonName(activeT) || activeT;
+      const k = `${normActiveT}${SEP}${slot}${SEP}${day}`;
       if (!map[k]) map[k] = { rooms: [], slot, day, teacher: activeT };
       map[k].rooms.push(roomId);
 
@@ -785,9 +783,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     // Include kindergarten homeroom teachers (อ.2/1–อ.3/1) across periods 1–7 so they aren't falsely marked free
     allTeachers.forEach(t => {
       const tName = teacherName(t);
+      const normName = normalizePersonName(tName) || tName;
       const matchedKg = kindergartenClasses.filter(c => namesInclude(c.homeroomTeacher, tName));
       if (matchedKg.length === 0) return;
-      const hasExplicitLoad = (weeklyLoad[tName]?.main || 0) > 0;
+      const hasExplicitLoad = (weeklyLoad[normName]?.main || 0) > 0;
       if (hasExplicitLoad) return;
       const kgRoomId = matchedKg.length === 1 ? matchedKg[0].classId : 'kg_a2_a3';
       const kgLabel = matchedKg.map(c => c.label).join('–');
@@ -801,7 +800,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           });
         });
       });
-      weeklyLoad[tName] = { main: data.days.length * data.slots.length, sub: 0 };
+      weeklyLoad[normName] = { main: data.days.length * data.slots.length, sub: 0 };
     });
 
     const cells = new Set<string>();
@@ -832,6 +831,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     if (direct && direct.length > 0) return direct;
     return teacherSlotMap[`${normalizePersonName(tName)}${SEP}${slotId}${SEP}${day}`] || [];
   };
+
+  const getWeeklyLoad = (tName: string) =>
+    teacherWeeklyLoad[normalizePersonName(tName) || tName] || teacherWeeklyLoad[tName] || { main: 0, sub: 0 };
 
   // ─── Stats ──────────────────────────────────────────────────────────────
   const stats = useMemo(() => {
@@ -1047,7 +1049,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         const subbingRooms = subbingOtherMap.get(norm) || [];
         const isSubbingOther = subbingRooms.length > 0;
         const dayPeriods = dayLoadMap[name] || 0;
-        const weekPeriods = (teacherWeeklyLoad[name]?.main || 0) + (teacherWeeklyLoad[name]?.sub || 0);
+        const wl = getWeeklyLoad(name);
+        const weekPeriods = wl.main + wl.sub;
 
         const isUnavailableAbsent = isSelf || isRecordedAbsentOnDate || !!onApprovedLeave || isPhattaraOff;
         const isBusyConflict = busyList.length > 0 || busyClubs.length > 0 || isSubbingOther;
@@ -1546,7 +1549,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                           )}
                           {!cell?.free && !cell?.subject && !readOnly && (
                             <div className="tt-no-print" style={{ fontSize: '0.72rem', color: '#CBD5E1', textAlign: 'center', padding: '8px 0' }}>
-                              + คลิกเพื่มวิชา
+                              + คลิกเพิ่มวิชา
                             </div>
                           )}
                           {conflict && (
@@ -1581,12 +1584,15 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     type Mark = 'main' | 'sub' | 'covered';
     const tSched: Record<string, { room: Room; cell: SchedCell; mark: Mark }> = {};
 
+    const activeNorm = normalizePersonName(activeTeacher);
     Object.entries(data.sched).forEach(([key, cell]) => {
       if (cell.free) return;
       let mark: Mark | null = null;
-      if (cell.substitute === activeTeacher) mark = 'sub';
-      else if (cell.teacher === activeTeacher && !cell.substitute) mark = 'main';
-      else if (cell.teacher === activeTeacher && cell.substitute) mark = 'covered';
+      const subNorm = cell.substitute ? normalizePersonName(cell.substitute) : '';
+      const tNorm = cell.teacher ? normalizePersonName(cell.teacher) : '';
+      if (subNorm && subNorm === activeNorm) mark = 'sub';
+      else if (tNorm && tNorm === activeNorm && !cell.substitute) mark = 'main';
+      else if (tNorm && tNorm === activeNorm && cell.substitute) mark = 'covered';
       if (!mark) return;
       const [roomId, slot, day] = parseKey(key);
       const room = data.rooms.find(r => r.id === roomId);
@@ -1609,8 +1615,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       }
     }
 
-    const teacherObj = allTeachers.find(t => teacherName(t) === activeTeacher);
-    const totalLoad = (teacherWeeklyLoad[activeTeacher]?.main || 0) + (teacherWeeklyLoad[activeTeacher]?.sub || 0);
+    const teacherObj = allTeachers.find(t => normalizePersonName(teacherName(t)) === activeNorm);
+    const activeLoad = getWeeklyLoad(activeTeacher);
+    const totalLoad = activeLoad.main + activeLoad.sub;
 
     return (
       <div>
@@ -1715,6 +1722,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                     </td>
                     {data.days.map(day => {
                       const entry = tSched[`${slot.id}${SEP}${day}`];
+                      const isRealRoom = !!entry && data.rooms.some(r => r.id === entry.room.id);
                       const covered = entry?.mark === 'covered';
                       const isPhattaraOff = activeTeacher.includes('ภัทรสุดา') && (day === 'พฤหัสบดี' || day === 'ศุกร์');
                       const teacherClubs = !isPhattaraOff ? getClubsForTeacherAtSlotFromList(clubs, activeTeacher, day, slot.id) : [];
@@ -1724,10 +1732,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                         <td
                           key={day}
                           onClick={() => {
-                            if (readOnly) return;
-                            if (entry) {
-                              setEditing({ roomId: entry.room.id, slot: slot.id, day });
-                            }
+                            if (readOnly || !isRealRoom || !entry) return;
+                            setEditing({ roomId: entry.room.id, slot: slot.id, day });
                           }}
                           style={{
                             ...td,
@@ -1740,7 +1746,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                               : schoolAct
                               ? '#FFFBEB'
                               : 'white',
-                            cursor: !readOnly && entry ? 'pointer' : 'default',
+                            cursor: !readOnly && isRealRoom ? 'pointer' : 'default',
                             borderLeft: entry?.mark === 'sub'
                               ? '4px solid #7C3AED'
                               : entry?.mark === 'covered'
@@ -1748,7 +1754,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                               : '1px solid #E2E8F0',
                             opacity: covered ? 0.78 : 1,
                           }}
-                          title={!readOnly && entry ? 'คลิกเพื่อแก้ไขคาบสอนหรือตั้งค่าครูสอนแทน' : undefined}
+                          title={!readOnly && isRealRoom ? 'คลิกเพื่อแก้ไขคาบสอนหรือตั้งค่าครูสอนแทน' : undefined}
                         >
                           {entry && (
                             <>
@@ -1759,7 +1765,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                 }}>
                                   {entry.room.label}
                                 </span>
-                                {!readOnly && (
+                                {!readOnly && isRealRoom && (
                                   <span className="tt-no-print" style={{ fontSize: '0.66rem', color: '#64748B' }}>แก้ไข ✎</span>
                                 )}
                               </div>
@@ -1950,7 +1956,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(280px,1fr))', gap: 14 }}>
         {filtered.map(t => {
           const name = teacherName(t);
-          const l = teacherWeeklyLoad[name] || { main: 0, sub: 0 };
+          const l = getWeeklyLoad(name);
           const total = l.main + l.sub;
           return (
             <div
@@ -2069,6 +2075,83 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     });
 
     const subsForSelectedDate = allSavedSubs.filter(s => s.dateStr === subDate);
+    const hasDraftSubs = Object.values(draftSubMap).some(Boolean);
+
+    const copyDailySubForLine = async () => {
+      // Combine saved entries for subDate + current unsaved draft for selectedAbsentTeacher
+      const grouped = new Map<string, { reason: string; lines: Array<{ slotId: number; text: string }> }>();
+      const savedDay = data.substitute?.[subDate]?.absentList || [];
+      const selectedNorm = normalizePersonName(selectedAbsentName);
+
+      savedDay.forEach(ab => {
+        const abName = ab.teacherName || teacherName(allTeachers.find(t => t.id === ab.teacherId)) || '-';
+        const isCurrentWithDraft = hasDraftSubs && (ab.teacherId === subAbsentTeacherId || (selectedNorm && normalizePersonName(abName) === selectedNorm));
+        if (isCurrentWithDraft) return;
+        const periods = (ab.periods || []).filter(p => p.subTeacher);
+        if (!periods.length) return;
+        const entry = grouped.get(abName) || { reason: ab.reason || 'ไปราชการ / ลา', lines: [] };
+        periods.forEach(p => {
+          const sInfo = data.slots.find(s => s.id === p.slotId);
+          const rLabel = findRoomById(p.roomId)?.label || p.roomId;
+          const timeTxt = sInfo ? ` (${sInfo.start}–${sInfo.end})` : '';
+          entry.lines.push({
+            slotId: p.slotId,
+            text: `  • ${sInfo?.label || `คาบ ${p.slotId}`}${timeTxt} ชั้น ${rLabel} ${p.subject} ➔ ${p.subTeacher}`,
+          });
+        });
+        grouped.set(abName, entry);
+      });
+
+      if (hasDraftSubs && selectedAbsentName) {
+        const entry = grouped.get(selectedAbsentName) || { reason: subReason, lines: [] };
+        absentTeacherPeriods.forEach(item => {
+          const subT = draftSubMap[`${item.room.id}_${item.slot.id}`];
+          if (!subT) return;
+          entry.lines.push({
+            slotId: item.slot.id,
+            text: `  • ${item.slot.label} (${item.slot.start}–${item.slot.end}) ชั้น ${item.room.label} ${item.subject} ➔ ${subT}`,
+          });
+        });
+        if (entry.lines.length) grouped.set(selectedAbsentName, entry);
+      }
+
+      if (grouped.size === 0) {
+        showToast('ยังไม่มีรายการจัดสอนแทนสำหรับวันที่เลือก');
+        return;
+      }
+
+      let totalPeriods = 0;
+      const blocks: string[] = [];
+      grouped.forEach((val, absentName) => {
+        const sortedLines = [...val.lines].sort((a, b) => a.slotId - b.slotId).map(l => l.text);
+        totalPeriods += sortedLines.length;
+        blocks.push(`👤 ครูผู้ลา: ${absentName} (${val.reason})\n${sortedLines.join('\n')}`);
+      });
+
+      const text = [
+        `📢 แจ้งจัดครูสอนแทน ${data.school.name || SCHOOL_NAME}`,
+        `📅 ${formatThaiFullDate(subDate)}`,
+        '━━━━━━━━━━━━━━',
+        blocks.join('\n\n'),
+        '━━━━━━━━━━━━━━',
+        `รวม ${totalPeriods} คาบ · ขอบคุณคุณครูทุกท่านครับ 🙏`,
+      ].join('\n');
+
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`📋 คัดลอกสรุปสอนแทน (${totalPeriods} คาบ) สำหรับส่ง LINE แล้ว`);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(`📋 คัดลอกสรุปสอนแทน (${totalPeriods} คาบ) สำหรับส่ง LINE แล้ว`);
+      }
+    };
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -2101,17 +2184,31 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                     <Sparkles size={15} /> ⚡ จัดครูสอนแทนอัตโนมัติทั้งวัน
                   </button>
                 )}
-                {(subsForSelectedDate.length > 0 || hasUnsavedDraft) && (
-                  <button
-                    onClick={printDailySubSheet}
-                    style={{
-                      background: '#0F172A', color: 'white', border: 'none', padding: '9px 14px',
-                      borderRadius: 10, fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
-                      display: 'inline-flex', alignItems: 'center', gap: 6,
-                    }}
-                  >
-                    <Printer size={14} /> พิมพ์ใบแจ้งสอนแทน ({subDate})
-                  </button>
+                {(subsForSelectedDate.length > 0 || hasUnsavedDraft || hasDraftSubs) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void copyDailySubForLine()}
+                      style={{
+                        background: '#06C755', color: 'white', border: 'none', padding: '9px 14px',
+                        borderRadius: 10, fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                        boxShadow: '0 3px 10px rgba(6,199,85,0.28)',
+                      }}
+                    >
+                      <Copy size={14} /> 📋 คัดลอกสรุปสอนแทนส่ง LINE
+                    </button>
+                    <button
+                      onClick={printDailySubSheet}
+                      style={{
+                        background: '#0F172A', color: 'white', border: 'none', padding: '9px 14px',
+                        borderRadius: 10, fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer',
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                      }}
+                    >
+                      <Printer size={14} /> พิมพ์ใบแจ้งสอนแทน ({subDate})
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -2632,6 +2729,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
 
   // Helper: Summary of subjects taught by a teacher
   const getTeacherSubjectSummary = (tName: string) => {
+    const tNorm = normalizePersonName(tName);
     const summaryMap: Record<string, { code: string; name: string; rooms: Set<string>; count: number }> = {};
     Object.entries(data.sched).forEach(([k, cell]) => {
       if (cell.free || !cell.subject) return;
@@ -2639,7 +2737,11 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       const room = data.rooms.find(r => r.id === roomId);
       const roomLabel = room?.label || roomId;
       const effT = getEffectiveTeacher(cell);
-      if (cell.substitute === tName || cell.teacher === tName || effT === tName) {
+      const matches =
+        (cell.substitute && normalizePersonName(cell.substitute) === tNorm) ||
+        (cell.teacher && normalizePersonName(cell.teacher) === tNorm) ||
+        (effT && normalizePersonName(effT) === tNorm);
+      if (matches) {
         const subj = data.subjects.find(s => s.name === cell.subject);
         const code = subj?.code || '-';
         const key = `${cell.subject}_${roomLabel}`;
@@ -2689,7 +2791,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     // 1. OFFICIAL TEACHER TIMETABLE (ตารางสอนรายบุคคล แบบฟอร์มราชการ สพฐ.)
     // ════════════════════════════════════════════════════════════════════════
     if (view === 'teacher') {
-      const teacherObj = allTeachers.find(t => teacherName(t) === activeTeacher);
+      const activeNorm = normalizePersonName(activeTeacher);
+      const teacherObj = allTeachers.find(t => normalizePersonName(teacherName(t)) === activeNorm);
       const isPhattara = activeTeacher.includes('ภัทรสุดา');
       const subjSummary = getTeacherSubjectSummary(activeTeacher);
       const totalHours = subjSummary.reduce((sum, s) => sum + s.count, 0);
@@ -2706,9 +2809,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
             const cell = data.sched[k];
             if (!cell || cell.free) return;
             const effT = getEffectiveTeacher(cell);
-            if (cell.substitute === activeTeacher) {
+            if (cell.substitute && normalizePersonName(cell.substitute) === activeNorm) {
               match = { roomLabel: r.label, subject: cell.subject || '-', isSub: true };
-            } else if (cell.teacher === activeTeacher || effT === activeTeacher) {
+            } else if ((cell.teacher && normalizePersonName(cell.teacher) === activeNorm) || (effT && normalizePersonName(effT) === activeNorm)) {
               match = { roomLabel: r.label, subject: cell.subject || '-', isSub: false };
             }
           });
@@ -2735,7 +2838,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           <div style={{ textAlign: 'center', marginBottom: 4 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12 }}>
               <img
-                src="/school_logo_kmd.png"
+                src={`${import.meta.env.BASE_URL}images/school-logo.png`}
                 alt="ตราโรงเรียน"
                 style={{ width: 44, height: 44, objectFit: 'contain' }}
                 onError={e => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
@@ -2936,7 +3039,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           <div style={{ textAlign: 'center', marginBottom: 4 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12 }}>
               <img
-                src="/school_logo_kmd.png"
+                src={`${import.meta.env.BASE_URL}images/school-logo.png`}
                 alt="ตราโรงเรียน"
                 style={{ width: 44, height: 44, objectFit: 'contain' }}
                 onError={e => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
@@ -3430,10 +3533,21 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         )}
 
         <WordExportButton
-          fileName={view === 'sub' ? `ใบจัดสอนแทน_${subDate}` : view === 'teacher' ? `ตารางสอน_${activeTeacher}` : `ตารางเรียน_${activeRoom}`}
+          fileName={
+            view === 'sub'
+              ? `ใบจัดสอนแทน_${subDate}`
+              : view === 'teacher'
+                ? `ตารางสอน_${activeTeacher}`
+                : view === 'master'
+                  ? `ตารางเรียนรวม_วัน${masterDay}`
+                  : view === 'overview'
+                    ? 'สรุปภาระงานสอนคณะครู'
+                    : `ตารางเรียน_${(data.rooms.find(r => r.id === activeRoom)?.label || activeRoom).replace(/\//g, '-')}`
+          }
           selector=".tt-print-portal .tt-official-print-doc"
           landscape={view !== 'sub'}
           label="Word (.docx)"
+          onBeforeExport={view === 'sub' && hasUnsavedDraft && !readOnly ? async () => { await saveDailySubAssignment(); } : undefined}
           style={{ padding: '8px 12px', borderRadius: 10, fontSize: '0.82rem' }}
         />
         <button
@@ -3491,7 +3605,11 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           background: '#FFF7ED', border: '1px solid #FFEDD5', color: '#9A3412',
           fontSize: '0.84rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8,
         }}>
-          <span>💡 <strong>คำแนะนำสำหรับนักเรียนและผู้ปกครอง:</strong> คลิกเลือกระดับชั้นเรียน (ป.1 – ม.3) ด้านล่างเพื่อดูตารางเรียนประจำสัปดาห์</span>
+          <span>
+            {signedIn
+              ? <>💡 <strong>โหมดดูตารางสอนสำหรับครู:</strong> เลือกระดับชั้น (ป.1–ม.3) หรือแท็บ &ldquo;ตารางสอน (รายครู)&rdquo; เพื่อดูตารางและสั่งพิมพ์ A4 / Word</>
+              : <>💡 <strong>คำแนะนำสำหรับนักเรียนและผู้ปกครอง:</strong> คลิกเลือกระดับชั้นเรียน (ป.1 – ม.3) ด้านล่างเพื่อดูตารางเรียนประจำสัปดาห์</>}
+          </span>
         </div>
       )}
 
@@ -3712,7 +3830,8 @@ function CellEditor({
       );
       const busyClubs = getClubsForTeacherAtSlotFromList(clubs, name, editing.day, editing.slot);
       const isSuggested = subject ? !!t.subjects?.includes(subject) : false;
-      const weekTotal = (teacherWeeklyLoad[name]?.main || 0) + (teacherWeeklyLoad[name]?.sub || 0);
+      const wl = teacherWeeklyLoad[normalizePersonName(name) || name] || teacherWeeklyLoad[name] || { main: 0, sub: 0 };
+      const weekTotal = wl.main + wl.sub;
       const isFree = !isPhattaraOff && busyEntries.length === 0 && busyClubs.length === 0;
 
       const reasons: string[] = [];
@@ -4053,6 +4172,7 @@ export interface TimetableSlot {
 
 export type SchoolTimetableMap = Record<string, TimetableSlot[]>;
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function findTimetableConflicts(allClassSchedules: SchoolTimetableMap) {
   const occupied = new Map<string, { classId: string; subjectName: string }>();
   const conflicts: Array<{
@@ -4085,6 +4205,7 @@ export function findTimetableConflicts(allClassSchedules: SchoolTimetableMap) {
   return conflicts;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function getAvailableSubstituteTeachers(
   day: number,
   period: number,

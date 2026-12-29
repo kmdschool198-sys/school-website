@@ -861,14 +861,21 @@ function RecordsTab(props: Parameters<typeof Dashboard>[0]) {
   };
 
   const setApproval = (r: ProcurementRecord, status: ProcurementApprovalStatus, note?: string) => {
+    const isSubmitOrDraft = status === 'draft' || status === 'pending';
     const next: ProcurementRecord = {
       ...r,
       approvalStatus: status,
-      approvalNote: note ?? r.approvalNote ?? '',
-      approvedBy: status === 'draft' || status === 'pending' ? r.approvedBy : props.currentUser.name,
-      approvedAt: status === 'draft' || status === 'pending' ? r.approvedAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+    if (note !== undefined) {
+      next.approvalNote = note;
+    } else if (!isSubmitOrDraft && r.approvalNote === undefined) {
+      next.approvalNote = '';
+    }
+    if (!isSubmitOrDraft) {
+      next.approvedBy = props.currentUser.name;
+      next.approvedAt = new Date().toISOString();
+    }
     props.setRecords((list) => list.map((x) => (x.id === r.id ? next : x)));
     props.showToast(`อัปเดตสถานะเป็น "${PROCUREMENT_APPROVAL_LABEL[status]}" แล้ว`);
   };
@@ -1383,21 +1390,24 @@ function SettingsTab(props: Parameters<typeof Dashboard>[0]) {
   ];
 
   const saveSettings = () => {
-    const emails = props.isAdmin
-      ? [
-          ...new Set(
-            officerEmailsDraft
-              .split(/[\n,;]+/)
-              .map((s) => s.trim().toLowerCase())
-              .filter((s) => s.includes('@')),
-          ),
-        ]
-      : config.officerEmails;
-    const next: SchoolConfig = {
-      ...draftConfig,
-      officerEmails: emails,
-    };
-    setConfig(next);
+    if (props.isAdmin) {
+      const emails = [
+        ...new Set(
+          officerEmailsDraft
+            .split(/[\n,;]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter((s) => s.includes('@')),
+        ),
+      ];
+      setConfig({
+        ...draftConfig,
+        officerEmails: emails,
+      });
+    } else {
+      const next: SchoolConfig = { ...draftConfig };
+      delete next.officerEmails;
+      setConfig(next);
+    }
     setDirty(false);
     props.showToast('บันทึกการตั้งค่าแล้ว');
   };

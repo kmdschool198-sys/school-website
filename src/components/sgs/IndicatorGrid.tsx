@@ -9,7 +9,10 @@ import { parseClipboardTable, cleanNumeric, isTabularPaste } from '../../utils/e
 // Marks above the full mark are cut to it; Enter moves down, Tab across, Ctrl+V pastes a block from Excel.
 
 type View = 'pre' | 'post' | 'all';
-type Patch = Pick<ScorePatch, 'detail' | 'coursework' | 'finalExam' | 'term2Coursework' | 'term2FinalExam'>;
+type Patch = Pick<
+  ScorePatch,
+  'detail' | 'coursework' | 'finalExam' | 'term2Coursework' | 'term2FinalExam' | 'attendedHours' | 'attendedHoursManual' | 'specialGrade'
+>;
 
 interface Column { key: string; label: string; full: number; half: 'pre' | 'post' }
 
@@ -54,7 +57,10 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
     const d: TermDetail = detailOf(st);
     const patch: Patch = {};
     for (const { key, value } of cells) {
-      if (key === 'final') {
+      if (key === 'hours') {
+        patch.attendedHours = Math.max(0, Math.min(subjectHours, value ?? 0));
+        patch.attendedHoursManual = true;
+      } else if (key === 'final') {
         if (term === 0) patch.finalExam = value ?? 0;
         else patch.term2FinalExam = value === null ? null : value;
       } else if (key === 'mid') {
@@ -63,7 +69,7 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
         (key[0] === 'b' ? d.before : d.after)[Number(key.slice(1))] = value;
       }
     }
-    if (cells.some(c => c.key !== 'final')) {
+    if (cells.some(c => c.key !== 'final' && c.key !== 'hours')) {
       const fitted = fitDetail(d, tp);
       // keep the other term's marks as they are; a term never entered stays an empty plan-shaped record
       const all = plan.map((p, i) => (i === term ? fitted : fitDetail(st.scores[subjectCode]?.detail?.[i], p)));
@@ -79,7 +85,7 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
       }
     }
     return patch;
-  }, [detailOf, plan, subjectCode, term, tp]);
+  }, [detailOf, plan, subjectCode, subjectHours, term, tp]);
 
   const flushPending = useCallback(() => {
     if (timerRef.current) {
@@ -193,6 +199,7 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
               <th style={{ ...th, background: '#0F172A' }}>ระหว่างเรียน<div style={{ fontWeight: 600, opacity: 0.9 }}>{scheme.courseworkMax}</div></th>
               <th style={{ ...th, background: '#0F172A' }}>{scheme.yearly ? 'รวมทั้งปี' : 'รวม'}<div style={{ fontWeight: 600, opacity: 0.9 }}>100</div></th>
               <th style={{ ...th, background: '#15803D' }}>เกรด</th>
+              <th style={{ ...th, width: 84 }}>สถานะพิเศษ<div style={{ fontWeight: 600, opacity: 0.9 }}>ปกติ/ร/มส</div></th>
             </tr>
           </thead>
           <tbody>
@@ -201,11 +208,28 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
               const d = detailOf(st);
               const termCoursework = detailHasMarks(d) ? courseworkFromDetail(d) : (term === 0 ? sc?.coursework : sc?.term2Coursework);
               const rowDraft = drafts[st.code];
+              const hoursVal = rowDraft && 'hours' in rowDraft ? rowDraft.hours : (sc?.attendedHours ?? subjectHours);
+              const hoursNum = typeof hoursVal === 'number' ? hoursVal : Number(hoursVal);
+              const specialVal = sc?.grade === 'ร' || sc?.grade === 'มส' ? sc.grade : '';
               return (
                 <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0', background: '#FFFFFF' }}>
                   <td style={{ ...td, fontWeight: 800 }}>{st.no}</td>
                   <td style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, zIndex: 2, background: '#FFFFFF', boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{st.name}</td>
-                  <td style={{ ...td, fontWeight: 800, color: sc && sc.attendedHours < subjectHours * 0.8 ? '#B91C1C' : '#0F172A' }}>{sc?.attendedHours ?? '-'}</td>
+                  <td style={td}>
+                    <input
+                      type="number" min={0} max={subjectHours} step="any" inputMode="decimal"
+                      value={hoursVal} disabled={locked}
+                      aria-label={`${st.name} เวลาเรียน เต็ม ${subjectHours} ชม.`}
+                      onFocus={e => e.target.select()}
+                      onChange={e => {
+                        const raw = e.target.value;
+                        const parsed = raw.trim() === '' ? 0 : Math.max(0, Math.min(subjectHours, Number(raw)));
+                        if (!Number.isNaN(parsed)) queueCellEdit(st, 'hours', raw, parsed);
+                      }}
+                      onBlur={() => flushPending()}
+                      style={{ ...cell, width: 56, color: Number.isFinite(hoursNum) && hoursNum < subjectHours * 0.8 ? '#B91C1C' : '#0F172A' }}
+                    />
+                  </td>
                   {shown.map((c, col) => {
                     const v = read(st, c.key);
                     const displayVal = rowDraft && c.key in rowDraft ? rowDraft[c.key] : (v ?? '');
@@ -235,8 +259,24 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
                   })}
                   <td style={{ ...td, fontWeight: 800 }}>{termCoursework ?? ''}</td>
                   <td style={{ ...td, fontWeight: 900 }}>{sc?.total ?? ''}</td>
-                  <td style={{ ...td, fontWeight: 900, color: sc?.grade === '0' || sc?.grade === 'ร' || sc?.grade === 'มส' ? '#B91C1C' : '#15803D' }}>
-                    {sc?.grade || (scheme.yearly ? <span style={{ fontSize: '0.72rem', color: '#64748B', fontWeight: 700 }}>รอภาค 2</span> : '')}
+                  <td style={{ ...td, fontWeight: 900, color: !sc?.grade ? '#64748B' : sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#B91C1C' : '#15803D' }}>
+                    {sc?.grade || (scheme.yearly ? <span style={{ fontSize: '0.72rem', color: '#64748B', fontWeight: 700 }}>รอภาค 2</span> : '-')}
+                  </td>
+                  <td style={td}>
+                    <select
+                      value={specialVal}
+                      disabled={locked}
+                      aria-label={`${st.name} สถานะพิเศษ`}
+                      onChange={e => {
+                        flushPending();
+                        onSave(st.code, { specialGrade: e.target.value || null });
+                      }}
+                      style={{ ...cell, width: 72, fontSize: '0.82rem', color: specialVal ? '#B91C1C' : '#475569' }}
+                    >
+                      <option value="">ปกติ</option>
+                      <option value="ร">ติด ร</option>
+                      <option value="มส">ติด มส</option>
+                    </select>
                   </td>
                 </tr>
               );

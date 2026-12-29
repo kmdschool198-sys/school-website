@@ -14,10 +14,12 @@ import {
   resolveSchoolDay,
   type SchoolDayOverride,
 } from '../data/schoolCalendar';
+import { academicYearOfDate } from '../data/homeroom';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { todayIso } from '../utils/dates';
 
 const COLOR = '#0EA5E9';
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
 const THAI_DAYS = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
 
@@ -31,15 +33,36 @@ export default function SchoolCalendarPage() {
 
 function App({ userName, onLogout }: { userName: string; onLogout: () => void }) {
   const today = todayIso();
-  const [month, setMonth] = useState(today.slice(0, 7));
+  const thisMonth = today.slice(0, 7);
+  const [month, setMonth] = useState(thisMonth);
   const { holidays, schoolDays: overrides } = useSchoolDays();
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [busy, setBusy] = useState('');
+  const [overrideFilter, setOverrideFilter] = useState<'academicYear' | 'month' | 'all'>('academicYear');
 
   const [year, mon] = month.split('-').map(Number);
+  const selectedAcademicYear = academicYearOfDate(`${month}-01`);
   const daysInMonth = new Date(year, mon, 0).getDate();
   const firstDow = new Date(year, mon - 1, 1).getDay();
+
+  const allOverridesSorted = useMemo(
+    () => Object.values(overrides).sort((a, b) => a.date.localeCompare(b.date)),
+    [overrides],
+  );
+  const academicYearOverrides = useMemo(
+    () => allOverridesSorted.filter(o => academicYearOfDate(o.date) === selectedAcademicYear),
+    [allOverridesSorted, selectedAcademicYear],
+  );
+  const monthOverrides = useMemo(
+    () => allOverridesSorted.filter(o => o.date.startsWith(month)),
+    [allOverridesSorted, month],
+  );
+  const displayedOverrides = overrideFilter === 'month'
+    ? monthOverrides
+    : overrideFilter === 'all'
+      ? allOverridesSorted
+      : academicYearOverrides;
 
   const stats = useMemo(() => {
     let open = 0, closed = 0, special = 0;
@@ -82,8 +105,8 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
       await setDoc(doc(db, SCHOOL_CALENDAR_COLLECTION, date), payload);
       setNoteDraft(payload.note || '');
       toast.success(`${thaiDate(date)} → ${open ? 'เปิดเรียน (ชดเชย/พิเศษ)' : 'ปิดเรียน (วันหยุด)'}`);
-    } catch (error: any) {
-      toast.error('บันทึกไม่สำเร็จ: ' + (error?.message || error));
+    } catch (error: unknown) {
+      toast.error('บันทึกไม่สำเร็จ: ' + errMsg(error));
     } finally {
       setBusy('');
     }
@@ -97,8 +120,8 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
       const base = resolveSchoolDay(date, {}, holidays);
       setNoteDraft(base.open ? 'ปิดเรียนกรณีพิเศษ' : 'เปิดเรียนชดเชย / กรณีพิเศษ');
       toast.info(`คืนค่า ${thaiDate(date)} เป็นค่าปกติ (${base.open ? 'เปิดเรียน' : `ปิดเรียน: ${base.label}`}) แล้ว`);
-    } catch (error: any) {
-      toast.error('คืนค่าไม่สำเร็จ: ' + (error?.message || error));
+    } catch (error: unknown) {
+      toast.error('คืนค่าไม่สำเร็จ: ' + errMsg(error));
     } finally {
       setBusy('');
     }
@@ -282,11 +305,23 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
 
         <div style={{ background: 'white', borderRadius: 14, padding: '1.1rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14, flexWrap: 'wrap' }}>
-            <button onClick={() => shiftMonth(-1)} style={navBtn}><ChevronLeft size={16} /></button>
+            <button type="button" onClick={() => shiftMonth(-1)} style={navBtn} aria-label="เดือนก่อนหน้า"><ChevronLeft size={16} /></button>
             <div style={{ fontWeight: 900, fontSize: '1.1rem', minWidth: 180, textAlign: 'center' }}>
               {THAI_MONTHS[mon - 1]} {year + 543}
             </div>
-            <button onClick={() => shiftMonth(1)} style={navBtn}><ChevronRight size={16} /></button>
+            <button type="button" onClick={() => shiftMonth(1)} style={navBtn} aria-label="เดือนถัดไป"><ChevronRight size={16} /></button>
+            {month !== thisMonth && (
+              <button
+                type="button"
+                onClick={() => { setMonth(thisMonth); setSelectedDate(null); }}
+                style={{
+                  border: `1px solid ${COLOR}`, background: '#E0F2FE', color: '#0369A1',
+                  borderRadius: 9, padding: '6px 12px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer',
+                }}
+              >
+                กลับเดือนนี้
+              </button>
+            )}
             <div style={{ flex: 1 }} />
             <div style={{ fontSize: '0.82rem', color: '#475569' }}>
               เปิดเรียน <b style={{ color: '#059669' }}>{stats.open}</b> วัน ·
@@ -363,18 +398,54 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
           </div>
         </div>
 
-        {Object.keys(overrides).filter(d => d.startsWith(month)).length > 0 && (
+        {allOverridesSorted.length > 0 && (
           <div style={{ background: 'white', borderRadius: 14, padding: '1.1rem', marginTop: 14 }}>
-            <div style={{ fontWeight: 900, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <CalendarDays size={16} color={COLOR} />วันที่กำหนดเองในเดือนนี้
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+              <div style={{ fontWeight: 900, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <CalendarDays size={16} color={COLOR} />
+                วันที่กำหนดเอง
+                {overrideFilter === 'academicYear'
+                  ? ` (ปีการศึกษา ${selectedAcademicYear})`
+                  : overrideFilter === 'month'
+                    ? ` (${THAI_MONTHS[mon - 1]} ${year + 543})`
+                    : ' (ทั้งหมด)'}
+              </div>
+              <div style={{ marginLeft: 'auto', display: 'inline-flex', background: '#F1F5F9', borderRadius: 999, padding: 3, gap: 2, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => setOverrideFilter('academicYear')}
+                  style={filterPill(overrideFilter === 'academicYear')}
+                >
+                  ทั้งปีการศึกษา {selectedAcademicYear} ({academicYearOverrides.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOverrideFilter('month')}
+                  style={filterPill(overrideFilter === 'month')}
+                >
+                  เดือนนี้ ({monthOverrides.length})
+                </button>
+                {allOverridesSorted.length > academicYearOverrides.length && (
+                  <button
+                    type="button"
+                    onClick={() => setOverrideFilter('all')}
+                    style={filterPill(overrideFilter === 'all')}
+                  >
+                    ทั้งหมด ({allOverridesSorted.length})
+                  </button>
+                )}
+              </div>
             </div>
-            {Object.values(overrides)
-              .filter(o => o.date.startsWith(month))
-              .sort((a, b) => a.date.localeCompare(b.date))
-              .map(o => (
+            {displayedOverrides.length === 0 ? (
+              <div style={{ padding: '0.8rem', textAlign: 'center', color: '#94A3B8', fontSize: '0.84rem' }}>
+                ไม่มีวันที่กำหนดเองในช่วงที่เลือก
+              </div>
+            ) : (
+              displayedOverrides.map(o => (
                 <div key={o.date} style={{
                   display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', flexWrap: 'wrap',
                   borderRadius: 9, background: o.open ? '#EFF6FF' : '#FEF2F2', marginBottom: 6,
+                  border: o.date.startsWith(month) ? `1px solid ${o.open ? '#93C5FD' : '#FCA5A5'}` : '1px solid transparent',
                 }}>
                   <span style={{ fontWeight: 800, minWidth: 120 }}>{thaiDate(o.date)}</span>
                   <span style={{
@@ -384,20 +455,21 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
                     {o.open ? 'เปิดเรียน' : 'ปิดเรียน (วันหยุด)'}
                   </span>
                   <span style={{ flex: 1, fontSize: '0.82rem', color: '#475569', minWidth: 140 }}>{o.note}</span>
-                  <button onClick={() => selectDate(o.date)} style={{
+                  <button type="button" onClick={() => { setMonth(o.date.slice(0, 7)); selectDate(o.date); }} style={{
                     border: '1px solid #CBD5E1', background: 'white', borderRadius: 7, padding: '4px 9px',
                     cursor: 'pointer', color: '#334155', fontSize: '0.76rem', fontWeight: 700,
                   }}>
                     แก้ไข
                   </button>
-                  <button onClick={() => resetToDefault(o.date)} disabled={busy === o.date} style={{
+                  <button type="button" onClick={() => resetToDefault(o.date)} disabled={busy === o.date} style={{
                     border: 'none', background: 'transparent', cursor: 'pointer',
                     color: '#64748B', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.78rem',
                   }}>
                     <RotateCcw size={13} />คืนค่า
                   </button>
                 </div>
-              ))}
+              ))
+            )}
           </div>
         )}
       </main>
@@ -424,3 +496,8 @@ const lnk: React.CSSProperties = { color: 'white', display: 'inline-flex', align
 const btnGhost: React.CSSProperties = { background: 'rgba(255,255,255,0.2)', color: 'white', border: '1px solid rgba(255,255,255,0.4)', padding: '6px 12px', borderRadius: 8, fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 };
 const navBtn: React.CSSProperties = { width: 34, height: 34, borderRadius: 9, border: '1px solid #E2E8F0', background: 'white', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' };
 const actionBtn: React.CSSProperties = { border: 'none', borderRadius: 9, padding: '8px 14px', fontWeight: 800, fontSize: '0.82rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 };
+const filterPill = (active: boolean): React.CSSProperties => ({
+  border: 'none', borderRadius: 999, padding: '5px 11px', fontSize: '0.76rem', fontWeight: 800, cursor: 'pointer',
+  background: active ? COLOR : 'transparent',
+  color: active ? 'white' : '#475569',
+});

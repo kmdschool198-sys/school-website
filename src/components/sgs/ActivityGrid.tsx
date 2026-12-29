@@ -3,16 +3,22 @@ import { activityOverall, type ActivityMark } from '../../utils/assessment';
 
 // SGS "บันทึกผลการเรียน วิชากิจกรรม": ผ / มผ for each activity. "ผ่านทั้งห้อง" marks every
 // student ผ for that activity; individual students are changed afterwards.
-export default function ActivityGrid({ classData, locked, onSave }: {
+export default function ActivityGrid({ classData, locked, onSave, onBatchSave }: {
   classData: ClassAcademicData;
   locked: boolean;
   onSave: (studentCode: string, activities: Record<string, ActivityMark>) => void;
+  onBatchSave?: (items: Array<{ studentCode: string; activities: Record<string, ActivityMark> }>) => void;
 }) {
   const codes = classData.activities.map(a => a.code);
 
   const passWholeClass = (code: string, name: string) => {
     if (!window.confirm(`บันทึก "ผ" กิจกรรม${name} ให้นักเรียนทั้งห้อง (${classData.students.length} คน)?`)) return;
-    classData.students.forEach(st => onSave(st.code, { ...(st.activities || {}), [code]: 'ผ' }));
+    const batch = classData.students.map(st => ({
+      studentCode: st.code,
+      activities: { ...(st.activities || {}), [code]: 'ผ' as ActivityMark },
+    }));
+    if (onBatchSave) onBatchSave(batch);
+    else batch.forEach(item => onSave(item.studentCode, item.activities));
   };
 
   if (!codes.length) return <p style={{ color: '#475569' }}>ชั้นนี้ยังไม่มีรายการกิจกรรมพัฒนาผู้เรียน</p>;

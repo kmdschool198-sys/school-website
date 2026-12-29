@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { collection, doc, onSnapshot, setDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import { sameStudent } from '../utils/studentKey';
@@ -21,6 +21,8 @@ import { depositAmount, isWithdrawal, signedAmount, withdrawalAmount } from '../
 import type { Role } from '../utils/teacherAuth';
 
 const COLOR = '#10B981';
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 interface Student { id: string; code?: string; name: string; emoji?: string; }
 interface LogEntry { id: string; classLabel?: string; studentName?: string; studentId?: string; studentCode?: string; amount?: number; date?: string; type?: 'deposit' | 'withdraw'; createdAt?: number; }
@@ -34,19 +36,30 @@ export default function SavingGridPage() {
 }
 
 function App({ userName, role, onLogout }: { userName: string; role: Role; onLogout: () => void }) {
-  const { classes: allRosterClasses } = useSchoolRoster();
+  const [searchParams] = useSearchParams();
+  const paramClassId = searchParams.get('classId') || '';
+  const paramDate = searchParams.get('date') || '';
+
+  const { classes: allRosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   // a teacher sees and changes only the classes they are homeroom teacher of; admins see every class
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const availableClasses = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
   const [classId, setClassId] = useState('');
-  const [date, setDate] = useState(todayIso());
+  const [date, setDate] = useState(() => (ISO_DATE_RE.test(paramDate) ? paramDate : todayIso()));
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsLoaded, setLogsLoaded] = useState(false);
+  const [attRecords, setAttRecords] = useState<Record<string, { status?: string }>>({});
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [showPasteModal, setShowPasteModal] = useState(false);
   const busyRef = useRef<Set<string>>(new Set());
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+
+  const handleDateChange = (nextDate: string) => {
+    if (!ISO_DATE_RE.test(nextDate)) return;
+    setDate(nextDate);
+  };
 
   const setStudentBusy = (sid: string, busy: boolean) => {
     if (busy) busyRef.current.add(sid);
@@ -64,8 +77,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       collection(db, 'log_saving'),
       snap => {
         const arr: LogEntry[] = [];
-        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
+        snap.forEach(d => arr.push({ ...(d.data() as Omit<LogEntry, 'id'>), id: d.id }));
         setLogs(arr);
+        setLogsLoaded(true);
       },
       err => {
         console.error('[SavingGrid] onSnapshot error:', err);
@@ -74,46 +88,84 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     );
   }, []);
 
+  // Fix C4: immediately sync classId whenever roster finishes loading or classId becomes stale
   useEffect(() => {
-    if (!classId && availableClasses.length) setClassId(availableClasses[0].id);
-  }, [availableClasses, classId]);
+    if (availableClasses.length === 0) return;
+    if (classId && availableClasses.some(c => c.id === classId)) return;
+    if (paramClassId && availableClasses.some(c => c.id === paramClassId)) {
+      setClassId(paramClassId);
+    } else {
+      setClassId(availableClasses[0].id);
+    }
+  }, [availableClasses, classId, paramClassId]);
+
+  // Read-only subscribe to selected class & date's attendance doc to flag absent/leave students
+  useEffect(() => {
+    if (!rosterLoaded || !classId || !ISO_DATE_RE.test(date)) {
+      setAttRecords({});
+      return;
+    }
+    return onSnapshot(
+      doc(db, 'attendance', `${classId}_${date}`),
+      snap => {
+        setAttRecords(snap.exists() ? ((snap.data() as { records?: Record<string, { status?: string }> }).records || {}) : {});
+      },
+      err => {
+        console.error('[SavingGrid] failed to load attendance:', err);
+        setAttRecords({});
+      },
+    );
+  }, [rosterLoaded, classId, date]);
 
   const current = availableClasses.find(c => c.id === classId);
-  const students = current?.students || [];
+  const students = useMemo(() => current?.students || [], [current]);
   const currentMonth = date.slice(0, 7);
+  const canWrite = rosterLoaded && logsLoaded && !!current && ISO_DATE_RE.test(date);
 
-  // Match by id, then code, then name (handles old data without studentId)
-  const matchesInClass = (l: LogEntry, s: Student, classLabel?: string) =>
-    (l.classLabel === classLabel || !l.classLabel) &&
-    sameStudent(l, s);
+  // Match by id/code across grade promotions (never require classLabel when studentId or studentCode exists);
+  // only fall back to classLabel filter for legacy name-only entries
+  const matchesInClass = (l: LogEntry, s: Student, classLabel?: string) => {
+    if (l.studentId || l.studentCode) return sameStudent(l, s);
+    return (l.classLabel === classLabel || !l.classLabel) && sameStudent(l, s);
+  };
   const matches = (l: LogEntry, s: Student) => matchesInClass(l, s, current?.label);
 
-  // the day's deposit (withdrawals are separate records)
-  const findEntry = (s: Student) => logs.find(l => matches(l, s) && l.date === date && !isWithdrawal(l));
+  // Sum ALL same-day deposits instead of logs.find() so duplicate same-day records are never lost
+  const todayDepositsOf = (s: Student) => logs.filter(l => matches(l, s) && l.date === date && !isWithdrawal(l));
+  const todayDepositAmountOf = (s: Student) => todayDepositsOf(s).reduce((sum, l) => sum + depositAmount(l), 0);
+
   const withdrawalsOf = (s: Student) => logs.filter(l => matches(l, s) && isWithdrawal(l))
     .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || 0) - (b.createdAt || 0));
   const todayWithdrawalsOf = (s: Student) => withdrawalsOf(s).filter(l => l.date === date);
   const monthWithdrawnOf = (s: Student) => withdrawalsOf(s)
-    .filter(l => l.date?.startsWith(currentMonth)).reduce((sum, l) => sum + withdrawalAmount(l), 0);
+    .filter(l => l.date?.startsWith(currentMonth) && (!l.date || l.date <= date))
+    .reduce((sum, l) => sum + withdrawalAmount(l), 0);
 
-  // deposits this month
+  // deposits this month up to selected date
   const monthBalanceOf = (s: Student) => logs
-    .filter(l => matches(l, s) && l.date?.startsWith(currentMonth))
+    .filter(l => matches(l, s) && l.date?.startsWith(currentMonth) && (!l.date || l.date <= date))
     .reduce((sum, l) => sum + depositAmount(l), 0);
 
-  // money the student has now: every deposit minus every withdrawal
-  const balanceOf = (s: Student) => logs
-    .filter(l => matches(l, s))
+  // Date-scoped balance (as of selected `date`) so viewing/printing/CSV for a past date is accurate
+  const balanceOf = (s: Student, asOfDate: string | null = date) => logs
+    .filter(l => matches(l, s) && (!asOfDate || !l.date || l.date <= asOfDate))
     .reduce((sum, l) => sum + signedAmount(l), 0);
 
-  const balanceOfInClass = (s: Student, classLabel?: string) => logs
-    .filter(l => matchesInClass(l, s, classLabel))
+  const balanceOfInClass = (s: Student, classLabel?: string, asOfDate: string | null = date) => logs
+    .filter(l => matchesInClass(l, s, classLabel) && (!asOfDate || !l.date || l.date <= asOfDate))
     .reduce((sum, l) => sum + signedAmount(l), 0);
+
+  const attStatusOf = (sid: string) => attRecords[sid]?.status;
 
   // A withdrawal is its own record, so the deposit history stays as it was
   const withdraw = async (s: Student) => {
-    if (!current) return;
-    const bal = balanceOf(s);
+    if (!canWrite || !current) {
+      toast.info('กำลังโหลดข้อมูลออมเงิน กรุณารอสักครู่');
+      return;
+    }
+    if (busyRef.current.has(s.id)) return;
+    // Cap withdrawal at actual current balance (across all dates) to prevent overdrawing
+    const bal = Math.min(balanceOf(s, null), balanceOf(s, date));
     if (bal <= 0) { toast.warn(`${s.name} ไม่มียอดเงินคงเหลือให้ถอน`); return; }
     const input = prompt(`ถอนเงินของ ${s.name}\nยอดคงเหลือ ${bal.toLocaleString('th-TH')} บาท\n\nจำนวนเงินที่ถอน (บาท):`, String(bal));
     if (input === null) return;
@@ -121,6 +173,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     if (!Number.isFinite(amount) || amount <= 0) { toast.warn('จำนวนเงินไม่ถูกต้อง'); return; }
     if (amount > bal) { toast.warn(`ถอนได้ไม่เกินยอดคงเหลือ ${bal.toLocaleString('th-TH')} บาท`); return; }
     const id = `wd_${classId}_${date}_${s.id}_${Date.now()}`;
+    setStudentBusy(s.id, true);
     try {
       await setDoc(doc(db, 'log_saving', id), {
         id, type: 'withdraw', classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
@@ -128,73 +181,157 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       });
       setSavedAt(new Date());
       toast.success(`บันทึกการถอน ${s.name} ${amount.toLocaleString('th-TH')} บาท · คงเหลือ ${(bal - amount).toLocaleString('th-TH')} บาท`);
-    } catch (e: any) { toast.error('บันทึกการถอนไม่สำเร็จ: ' + (e?.message || e)); }
-  };
-
-  const cancelWithdrawal = async (l: LogEntry, s: Student) => {
-    if (!confirm(`ยกเลิกการถอน ${Number(l.amount).toLocaleString('th-TH')} บาท ของ ${s.name}?`)) return;
-    try { await deleteDoc(doc(db, 'log_saving', l.id)); setSavedAt(new Date()); }
-    catch (e: any) { toast.error('ยกเลิกไม่สำเร็จ: ' + (e?.message || e)); }
-  };
-
-  const updateAmount = async (s: Student, amount: number | undefined) => {
-    if (!current) return;
-    if (busyRef.current.has(s.id)) return;
-    if (amount !== undefined && (!Number.isFinite(amount) || Number.isNaN(amount) || amount < 0)) {
-      toast.warn('จำนวนเงินต้องมากกว่า 0');
-      return;
-    }
-    const existing = findEntry(s);
-    const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
-    setStudentBusy(s.id, true);
-    try {
-      if (amount === undefined || amount === 0) {
-        if (existing) {
-          await deleteDoc(doc(db, 'log_saving', existing.id));
-          setSavedAt(new Date());
-        }
-        return;
-      }
-      await setDoc(doc(db, 'log_saving', id), {
-        id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
-        studentName: s.name, amount, date, teacherName: userName,
-        createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
-      });
-      setSavedAt(new Date());
-    } catch (e: any) {
-      alert('❌ ' + (e?.message || e));
+    } catch (e: unknown) {
+      toast.error('บันทึกการถอนไม่สำเร็จ: ' + errMsg(e));
     } finally {
       setStudentBusy(s.id, false);
     }
   };
 
-  // Bulk fill all students in current class for today
+  const cancelWithdrawal = async (l: LogEntry, s: Student) => {
+    if (!canWrite) return;
+    if (busyRef.current.has(s.id)) return;
+    if (!confirm(`ยกเลิกการถอน ${Number(l.amount).toLocaleString('th-TH')} บาท ของ ${s.name}?`)) return;
+    setStudentBusy(s.id, true);
+    try {
+      await deleteDoc(doc(db, 'log_saving', l.id));
+      setSavedAt(new Date());
+    } catch (e: unknown) {
+      toast.error('ยกเลิกไม่สำเร็จ: ' + errMsg(e));
+    } finally {
+      setStudentBusy(s.id, false);
+    }
+  };
+
+  const updateAmount = async (s: Student, amount: number | undefined) => {
+    if (!canWrite || !current) {
+      toast.info('กำลังโหลดข้อมูลออมเงิน กรุณารอสักครู่');
+      return;
+    }
+    if (busyRef.current.has(s.id)) return;
+    if (amount !== undefined && (!Number.isFinite(amount) || Number.isNaN(amount) || amount < 0)) {
+      toast.warn('จำนวนเงินต้องมากกว่า 0');
+      return;
+    }
+    const existingList = todayDepositsOf(s);
+    const primary = existingList[0];
+    const extras = existingList.slice(1);
+    const id = primary?.id || `sv_${classId}_${date}_${s.id}`;
+    setStudentBusy(s.id, true);
+    try {
+      if (amount === undefined || amount === 0) {
+        if (existingList.length > 0) {
+          if (existingList.length === 1) {
+            await deleteDoc(doc(db, 'log_saving', existingList[0].id));
+          } else {
+            const batch = writeBatch(db);
+            existingList.forEach(entry => batch.delete(doc(db, 'log_saving', entry.id)));
+            await batch.commit();
+          }
+          setSavedAt(new Date());
+        }
+        return;
+      }
+      const payload = {
+        id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
+        studentName: s.name, amount, date, teacherName: userName,
+        createdAt: primary?.createdAt || Date.now(),
+      };
+      if (extras.length > 0) {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'log_saving', id), payload);
+        extras.forEach(entry => batch.delete(doc(db, 'log_saving', entry.id)));
+        await batch.commit();
+      } else {
+        await setDoc(doc(db, 'log_saving', id), payload);
+      }
+      setSavedAt(new Date());
+    } catch (e: unknown) {
+      toast.error('บันทึกไม่สำเร็จ: ' + errMsg(e));
+    } finally {
+      setStudentBusy(s.id, false);
+    }
+  };
+
+  // Bulk fill ONLY unfilled & non-absent students (never overwrite existing deposits or absent/leave students)
   const bulkSetAmountForClass = async (amount: number) => {
-    if (!current || students.length === 0) return;
-    if (amount > 0 && !confirm(`บันทึกยอดออมวันนี้ คนละ ${amount} บาท ให้กับนักเรียนทุกคนในชั้น ${current.label} (${students.length} คน)?`)) return;
-    if (amount === 0 && !confirm(`ล้างยอดออมวันนี้ของชั้น ${current.label} ทั้งหมด?`)) return;
+    if (!canWrite || !current || students.length === 0) {
+      toast.info('กำลังโหลดข้อมูลออมเงิน กรุณารอสักครู่');
+      return;
+    }
+    if (amount === 0) {
+      const toDelete = students.flatMap(s => todayDepositsOf(s));
+      if (toDelete.length === 0) {
+        toast.info('ยังไม่มีรายการออมของวันนี้ให้ล้าง');
+        return;
+      }
+      if (!confirm(`ล้างยอดออมวันนี้ของชั้น ${current.label} ทั้งหมด (${toDelete.length} รายการ)?`)) return;
+      const batch = writeBatch(db);
+      toDelete.forEach(entry => batch.delete(doc(db, 'log_saving', entry.id)));
+      try {
+        await batch.commit();
+        setSavedAt(new Date());
+        toast.success('ล้างยอดออมวันนี้เรียบร้อย');
+      } catch (err: unknown) {
+        toast.error('ล้างยอดไม่สำเร็จ: ' + errMsg(err));
+      }
+      return;
+    }
+
+    const alreadyFilled: Student[] = [];
+    const absentOrLeave: Student[] = [];
+    const targets: Student[] = [];
+    students.forEach(s => {
+      if (todayDepositAmountOf(s) > 0) {
+        alreadyFilled.push(s);
+        return;
+      }
+      const st = attStatusOf(s.id);
+      if (st === 'absent' || st === 'leave') {
+        absentOrLeave.push(s);
+        return;
+      }
+      targets.push(s);
+    });
+
+    if (targets.length === 0) {
+      const parts: string[] = [];
+      if (alreadyFilled.length > 0) parts.push(`มียอดแล้ว ${alreadyFilled.length} คน`);
+      if (absentOrLeave.length > 0) parts.push(`ขาด/ลา ${absentOrLeave.length} คน`);
+      toast.info(`ไม่มีนักเรียนที่ต้องเติมยอด (${parts.join(', ') || 'ครบแล้ว'})`);
+      return;
+    }
+
+    const skipNote: string[] = [];
+    if (alreadyFilled.length > 0) skipNote.push(`ข้ามคนที่มียอดแล้ว ${alreadyFilled.length} คน (ไม่ทับยอดเดิม)`);
+    if (absentOrLeave.length > 0) skipNote.push(`ข้ามนักเรียนที่ขาด/ลา ${absentOrLeave.length} คน`);
+
+    const msg = `บันทึกยอดออมวันนี้ คนละ ${amount} บาท ให้กับนักเรียนที่ยังไม่กรอก ${targets.length} คน ในชั้น ${current.label}?`
+      + (skipNote.length ? `\n\n• ${skipNote.join('\n• ')}` : '');
+    if (!confirm(msg)) return;
 
     const batch = writeBatch(db);
-    students.forEach(s => {
-      const existing = findEntry(s);
-      const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
-      if (amount <= 0) {
-        if (existing) batch.delete(doc(db, 'log_saving', existing.id));
-      } else {
-        batch.set(doc(db, 'log_saving', id), {
-          id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
-          studentName: s.name, amount, date, teacherName: userName,
-          createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
-        });
-      }
+    targets.forEach(s => {
+      const id = `sv_${classId}_${date}_${s.id}`;
+      batch.set(doc(db, 'log_saving', id), {
+        id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
+        studentName: s.name, amount, date, teacherName: userName,
+        createdAt: Date.now(),
+      });
     });
 
     try {
       await batch.commit();
       setSavedAt(new Date());
-      toast.success(amount > 0 ? `บันทึกออมเงินทั้งห้อง คนละ ${amount} บาท เรียบร้อย` : 'ล้างยอดออมวันนี้เรียบร้อย');
-    } catch (err: any) {
-      toast.error('บันทึกไม่สำเร็จ: ' + (err?.message || err));
+      const skippedSummary: string[] = [];
+      if (alreadyFilled.length > 0) skippedSummary.push(`มียอดเดิม ${alreadyFilled.length} คน`);
+      if (absentOrLeave.length > 0) skippedSummary.push(`ขาด/ลา ${absentOrLeave.length} คน`);
+      toast.success(
+        `บันทึกออมเงิน ${targets.length} คน (คนละ ${amount} ฿)`
+        + (skippedSummary.length ? ` · ข้าม ${skippedSummary.join(', ')}` : ''),
+      );
+    } catch (err: unknown) {
+      toast.error('บันทึกไม่สำเร็จ: ' + errMsg(err));
     }
   };
 
@@ -202,7 +339,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     const text = e.clipboardData.getData('text');
     if (!isTabularPaste(text)) return;
     e.preventDefault();
-    if (!current) return;
+    if (!canWrite || !current) return;
 
     const rows = parseClipboardTable(text);
     if (rows.length === 0) return;
@@ -215,8 +352,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const sIdx = startIdx + r;
       if (sIdx >= students.length) break;
       const s = students[sIdx];
-      const existing = findEntry(s);
-      const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
+      const existingList = todayDepositsOf(s);
+      const primary = existingList[0];
+      const id = primary?.id || `sv_${classId}_${date}_${s.id}`;
 
       const rawCell = String(rows[r][0] ?? '').trim();
       const amount = cleanNumeric(rawCell);
@@ -229,8 +367,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       batch.set(doc(db, 'log_saving', id), {
         id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
         studentName: s.name, amount, date, teacherName: userName,
-        createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
+        createdAt: primary?.createdAt || Date.now(),
       });
+      existingList.slice(1).forEach(extra => batch.delete(doc(db, 'log_saving', extra.id)));
       updatedCount++;
     }
 
@@ -247,13 +386,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       } else {
         toast.success(`วางข้อมูลเงินออมจาก Excel สำเร็จ ${updatedCount} คน`);
       }
-    } catch (err: any) {
-      toast.error('วางข้อมูลไม่สำเร็จ: ' + (err?.message || err));
+    } catch (err: unknown) {
+      toast.error('วางข้อมูลไม่สำเร็จ: ' + errMsg(err));
     }
   };
 
   const handleModalApply = async (records: Array<{ studentId: string; values: Record<string, number | null> }>) => {
-    if (!current) return;
+    if (!canWrite || !current) return;
     const batch = writeBatch(db);
     let count = 0;
     let rejectedCount = 0;
@@ -261,8 +400,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     for (const rec of records) {
       const s = students.find(st => st.id === rec.studentId);
       if (!s) continue;
-      const existing = findEntry(s);
-      const id = existing?.id || `sv_${classId}_${date}_${s.id}`;
+      const existingList = todayDepositsOf(s);
+      const primary = existingList[0];
+      const id = primary?.id || `sv_${classId}_${date}_${s.id}`;
       const amount = rec.values.amount;
 
       if (amount === null || amount === undefined || !Number.isFinite(amount) || Number.isNaN(amount) || amount <= 0) {
@@ -273,8 +413,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       batch.set(doc(db, 'log_saving', id), {
         id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
         studentName: s.name, amount, date, teacherName: userName,
-        createdAt: existing ? (existing as any).createdAt || Date.now() : Date.now(),
+        createdAt: primary?.createdAt || Date.now(),
       });
+      existingList.slice(1).forEach(extra => batch.delete(doc(db, 'log_saving', extra.id)));
       count++;
     }
 
@@ -291,31 +432,38 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       } else {
         toast.success(`บันทึกยอดเงินออม ${count} คน เรียบร้อย`);
       }
-    } catch (err: any) {
-      toast.error('บันทึกไม่สำเร็จ: ' + (err?.message || err));
+    } catch (err: unknown) {
+      toast.error('บันทึกไม่สำเร็จ: ' + errMsg(err));
     }
   };
 
   const pasteStudentRows = useMemo(() => {
     return students.map(s => {
-      const e = findEntry(s);
+      const amt = logs
+        .filter(l => {
+          const match = (l.studentId || l.studentCode)
+            ? sameStudent(l, s)
+            : (l.classLabel === current?.label || !l.classLabel) && sameStudent(l, s);
+          return match && l.date === date && !isWithdrawal(l);
+        })
+        .reduce((sum, l) => sum + depositAmount(l), 0);
       return {
         id: s.id,
         code: s.code,
         name: s.name,
         currentValues: {
-          amount: e?.amount ?? null,
+          amount: amt > 0 ? amt : null,
         },
       };
     });
   }, [students, logs, date, current]);
 
-  const todayTotal = students.reduce((s, st) => s + (findEntry(st)?.amount || 0), 0);
+  const todayTotal = students.reduce((s, st) => s + todayDepositAmountOf(st), 0);
   const monthTotal = students.reduce((s, st) => s + monthBalanceOf(st), 0);
-  const allTimeTotal = students.reduce((s, st) => s + balanceOf(st), 0);
+  const allTimeTotal = students.reduce((s, st) => s + balanceOf(st, date), 0);
   const todayWithdrawnTotal = students.reduce((s, st) => s + todayWithdrawalsOf(st).reduce((n, l) => n + withdrawalAmount(l), 0), 0);
   const monthWithdrawnTotal = students.reduce((s, st) => s + monthWithdrawnOf(st), 0);
-  const filledCount = students.filter(s => findEntry(s)).length;
+  const filledCount = students.filter(s => todayDepositAmountOf(s) > 0).length;
 
   const exportCsv = () => {
     if (!current) return;
@@ -331,14 +479,15 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           let monthSum = 0;
           days.forEach(d => {
             const dateStr = `${month}-${String(d).padStart(2, '0')}`;
-            const log = logs.find(l => matchesInClass(l, s, classItem.label) && l.date === dateStr && !isWithdrawal(l));
-            const amt = log ? depositAmount(log) : 0;
+            const amt = logs
+              .filter(l => matchesInClass(l, s, classItem.label) && l.date === dateStr && !isWithdrawal(l))
+              .reduce((sum, l) => sum + depositAmount(l), 0);
             row.push(amt > 0 ? String(amt) : '-');
             monthSum += amt;
           });
-          const monthOut = logs.filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(month))
+          const monthOut = logs.filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(month) && (!l.date || l.date <= date))
             .reduce((n, l) => n + withdrawalAmount(l), 0);
-          row.push(String(monthSum), String(monthOut), String(balanceOfInClass(s, classItem.label)));
+          row.push(String(monthSum), String(monthOut), String(balanceOfInClass(s, classItem.label, date)));
           return row;
         })
         : classItem.students.map((s, i) => {
@@ -347,21 +496,21 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           Array.from({ length: 12 }, (_, idx) => idx + 1).forEach(m => {
             const monthPrefix = `${year}-${String(m).padStart(2, '0')}`;
             const sum = logs
-              .filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(monthPrefix))
+              .filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(monthPrefix) && (!l.date || l.date <= date))
               .reduce((total, log) => total + depositAmount(log), 0);
             row.push(sum > 0 ? String(sum) : '-');
             yearSum += sum;
           });
-          const yearOut = logs.filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(year))
+          const yearOut = logs.filter(l => matchesInClass(l, s, classItem.label) && l.date?.startsWith(year) && (!l.date || l.date <= date))
             .reduce((n, l) => n + withdrawalAmount(l), 0);
-          row.push(String(yearSum), String(yearOut), String(balanceOfInClass(s, classItem.label)));
+          row.push(String(yearSum), String(yearOut), String(balanceOfInClass(s, classItem.label, date)));
           return row;
         });
       return {
         title: `ชั้น ${classItem.label}`,
         headers: csvPeriod === 'month'
-          ? ['ที่', 'รหัส', 'ชื่อ-สกุล', ...days.map(String), 'ฝากเดือนนี้', 'ถอนเดือนนี้', 'คงเหลือ']
-          : ['ที่', 'รหัส', 'ชื่อ-สกุล', ...THAI_MONTHS_FULL, 'ฝากปีนี้', 'ถอนปีนี้', 'คงเหลือ'],
+          ? ['ที่', 'รหัส', 'ชื่อ-สกุล', ...days.map(String), 'ฝากเดือนนี้', 'ถอนเดือนนี้', `คงเหลือ ณ ${date}`]
+          : ['ที่', 'รหัส', 'ชื่อ-สกุล', ...THAI_MONTHS_FULL, 'ฝากปีนี้', 'ถอนปีนี้', `คงเหลือ ณ ${date}`],
         rows: rows.length ? rows : [['-', '-', 'ยังไม่มีรายชื่อนักเรียน']],
       };
     });
@@ -370,13 +519,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       subtitle: csvPeriod === 'month' ? `รายเดือน ${monthLabel(month)}` : `รายปี ${yearLabel(year)}`,
       meta: [['ขอบเขต', csvScope === 'all' ? 'ทุกชั้น' : `ชั้น ${current.label}`], ['ผู้ส่งออก', userName], ['วันที่สร้างไฟล์', new Date().toLocaleString('th-TH')]],
       sections,
-      footerRows: [['หมายเหตุ', (csvPeriod === 'month' ? 'ช่องวันที่เป็นจำนวนเงินที่ฝากในวันนั้น' : 'ช่องเดือนเป็นยอดเงินฝากของเดือนนั้น') + ' · คงเหลือ = ฝากทั้งหมด - ถอนทั้งหมด']],
+      footerRows: [['หมายเหตุ', (csvPeriod === 'month' ? 'ช่องวันที่เป็นจำนวนเงินที่ฝากในวันนั้น' : 'ช่องเดือนเป็นยอดเงินฝากของเดือนนั้น') + ` · คงเหลือคำนวณถึงวันที่ ${date}`]],
     });
     downloadCsvReport(`ออมเงิน_${csvScope === 'all' ? 'ทุกชั้น' : current.label}_${csvPeriod === 'month' ? `รายเดือน_${month}` : `รายปี_${year}`}`, reportRows);
   };
 
-  const [yStr, mStr, dStr] = date.split('-');
-  const thaiDateLabel = `${Number(dStr)} ${THAI_MONTHS_FULL[Number(mStr) - 1]} พ.ศ. ${Number(yStr) + 543}`;
+  const [yStr, mStr, dStr] = ISO_DATE_RE.test(date) ? date.split('-') : todayIso().split('-');
+  const thaiDateLabel = `${Number(dStr)} ${THAI_MONTHS_FULL[Number(mStr) - 1] || ''} พ.ศ. ${Number(yStr) + 543}`;
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF7ED' }}>
@@ -392,10 +541,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
             selector=".saving-print-doc"
             style={{ background: 'white', color: '#1D4ED8', padding: '6px 12px', fontSize: '0.8rem' }}
           />
-          <button onClick={() => window.print()} style={{ ...btnLogout, background: 'white', color: '#065F46', border: 'none' }}>
+          <button type="button" onClick={() => window.print()} style={{ ...btnLogout, background: 'white', color: '#065F46', border: 'none' }}>
             <Printer size={14} /> พิมพ์ฟอร์มราชการ (A4)
           </button>
-          <button onClick={onLogout} style={btnLogout}><LogOut size={12} />ออก</button>
+          <button type="button" onClick={onLogout} style={btnLogout}><LogOut size={12} />ออก</button>
         </div>
       </header>
 
@@ -407,7 +556,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
               {availableClasses.map(c => <option key={c.id} value={c.id}>{c.label} ({c.students.length} คน)</option>)}
             </select>
           </div>
-          <QuickDate value={date} onChange={setDate} color={COLOR} />
+          <QuickDate value={date} onChange={handleDateChange} color={COLOR} />
           <div>
             <label style={lbl}>ช่วง CSV</label>
             <select value={csvPeriod} onChange={e => setCsvPeriod(e.target.value as CsvPeriod)} style={inp}>
@@ -424,12 +573,15 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
+              type="button"
+              disabled={!canWrite}
               onClick={() => setShowPasteModal(true)}
               style={{
                 ...btnSecondary,
                 background: '#0F172A',
                 color: 'white',
                 border: 'none',
+                opacity: canWrite ? 1 : 0.5,
               }}
             >
               <ClipboardPaste size={14} /> วางจาก Excel
@@ -439,41 +591,56 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
               selector=".saving-print-doc"
               label="โหลด Word (.docx)"
             />
-            <button onClick={() => window.print()} style={{ ...btnSecondary, background: '#1D4ED8', color: 'white', border: 'none' }}>
+            <button type="button" onClick={() => window.print()} style={{ ...btnSecondary, background: '#1D4ED8', color: 'white', border: 'none' }}>
               <Printer size={14} /> พิมพ์ใบสรุปออมทรัพย์ (A4)
             </button>
-            <button onClick={exportCsv} style={{ ...btnSecondary, background: COLOR, color: 'white', border: 'none' }}>
+            <button type="button" onClick={exportCsv} style={{ ...btnSecondary, background: COLOR, color: 'white', border: 'none' }}>
               <Download size={14} /> โหลด CSV
             </button>
           </div>
         </div>
 
-        {/* 1-Click Bulk Fill Bar */}
+        {(!rosterLoaded || !logsLoaded) && (
+          <div style={{
+            background: '#E0F2FE', border: '1px solid #BAE6FD', color: '#075985',
+            borderRadius: 10, padding: '10px 14px', marginBottom: 12, fontSize: '0.84rem', fontWeight: 700,
+          }}>
+            ⏳ กำลังโหลดข้อมูลรายชื่อและประวัติออมเงินจากระบบ… กรุณารอสักครู่ก่อนแก้ไข
+          </div>
+        )}
+
+        {/* 1-Click Bulk Fill Bar (only unfilled & non-absent students) */}
         <div style={{
           background: '#ECFDF5', border: '1px solid #A7F3D0', borderRadius: 12,
           padding: '10px 14px', marginBottom: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10,
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 800, color: '#065F46', fontSize: '0.84rem' }}>
-            <Sparkles size={16} /> ⚡ ทางลัดกรอกเร็วทั้งห้อง ({current?.label}):
+            <Sparkles size={16} /> ⚡ ทางลัดกรอกเร็ว ({current?.label} · ไม่ทับยอดเดิม · ข้ามคนขาด/ลา):
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {[5, 10, 20].map(amt => (
               <button
                 key={amt}
+                type="button"
+                disabled={!canWrite}
                 onClick={() => bulkSetAmountForClass(amt)}
                 style={{
                   background: 'white', color: '#047857', border: '1px solid #6EE7B7',
-                  borderRadius: 8, padding: '5px 12px', fontWeight: 800, fontSize: '0.78rem', cursor: 'pointer',
+                  borderRadius: 8, padding: '5px 12px', fontWeight: 800, fontSize: '0.78rem',
+                  cursor: canWrite ? 'pointer' : 'not-allowed', opacity: canWrite ? 1 : 0.5,
                 }}
               >
-                ออมทุกคน +{amt} ฿
+                ออมทุกคนที่ยังไม่กรอก {amt} ฿
               </button>
             ))}
             <button
+              type="button"
+              disabled={!canWrite}
               onClick={() => bulkSetAmountForClass(0)}
               style={{
                 background: '#FEF2F2', color: '#DC2626', border: '1px solid #FECACA',
-                borderRadius: 8, padding: '5px 12px', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer',
+                borderRadius: 8, padding: '5px 12px', fontWeight: 700, fontSize: '0.78rem',
+                cursor: canWrite ? 'pointer' : 'not-allowed', opacity: canWrite ? 1 : 0.5,
               }}
             >
               ล้างยอดวันนี้
@@ -482,7 +649,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         </div>
 
         {/* Stats */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginBottom: 14 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, marginBottom: 14 }}>
           <Stat label="ออมวันนี้" value={`${todayTotal.toLocaleString('th-TH')} ฿`} color={COLOR} sub={`${filledCount}/${students.length} คน`} />
           <Stat label="ฝากเดือนนี้" value={`${monthTotal.toLocaleString('th-TH')} ฿`} color="#0284C7" />
           <Stat label="ถอนเดือนนี้" value={`${monthWithdrawnTotal.toLocaleString('th-TH')} ฿`} color="#DC2626" sub={todayWithdrawnTotal ? `วันนี้ ${todayWithdrawnTotal.toLocaleString('th-TH')} ฿` : undefined} />
@@ -494,17 +661,17 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
         {students.length === 0 ? (
           <div style={{ background: 'white', padding: '3rem', textAlign: 'center', color: '#94A3B8', borderRadius: 12 }}>
-            ยังไม่มีรายชื่อในชั้นนี้
+            {!rosterLoaded ? 'กำลังโหลดรายชื่อนักเรียน…' : 'ยังไม่มีรายชื่อในชั้นนี้'}
           </div>
         ) : (
           <div style={{ background: 'white', borderRadius: 12, overflow: 'hidden', border: '1px solid #E2E8F0' }}>
             <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+              <table className="saving-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
                 <thead>
                   <tr style={{ background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white' }}>
                     <th style={th}>เลขที่</th>
                     <th style={th}>รหัส</th>
-                    <th style={{ ...th, textAlign: 'left', minWidth: 200, position: 'sticky', left: 0, background: '#0F172A', zIndex: 3, boxShadow: '2px 0 4px rgba(0,0,0,0.12)' }}>ชื่อ-สกุล</th>
+                    <th className="saving-sticky-name" style={{ ...th, textAlign: 'left', position: 'sticky', left: 0, background: '#0F172A', zIndex: 3, boxShadow: '2px 0 4px rgba(0,0,0,0.12)' }}>ชื่อ-สกุล</th>
                     <th style={th}>💰 ออมวันนี้ (฿)</th>
                     <th style={th}>⚡ กดเพิ่มด่วน (1 คลิก)</th>
                     <th style={th}>📅 ฝากเดือนนี้ (฿)</th>
@@ -514,24 +681,42 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                 </thead>
                 <tbody>
                   {students.map((s, i) => {
-                    const e = findEntry(s);
-                    const curAmt = e?.amount || 0;
+                    const curAmt = todayDepositAmountOf(s);
+                    const hasTodayDeposit = curAmt > 0;
                     const mBal = monthBalanceOf(s);
-                    const bal = balanceOf(s);
-                    const isBusy = !!busyIds[s.id];
+                    const bal = balanceOf(s, date);
+                    const attSt = attStatusOf(s.id);
+                    const isBusy = !!busyIds[s.id] || !canWrite;
                     const rowBg = i % 2 ? '#FFFFFF' : '#F8FAFC';
                     return (
                       <tr key={s.id} style={{ borderBottom: '1px solid #F1F5F9', background: rowBg }}>
                         <td style={td}>{i + 1}</td>
                         <td style={{ ...td, fontSize: '0.78rem', color: '#64748B', fontWeight: 700 }}>{s.code}</td>
-                        <td style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: rowBg, zIndex: 1, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>{s.emoji} {s.name}</td>
+                        <td className="saving-sticky-name" style={{ ...td, textAlign: 'left', fontWeight: 700, position: 'sticky', left: 0, background: rowBg, zIndex: 1, boxShadow: '2px 0 4px rgba(15,23,42,0.06)' }}>
+                          <span>{s.emoji} {s.name}</span>
+                          {(attSt === 'absent' || attSt === 'leave') && (
+                            <span style={{
+                              marginLeft: 6,
+                              display: 'inline-block',
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              fontSize: '0.68rem',
+                              fontWeight: 800,
+                              background: attSt === 'absent' ? '#FEE2E2' : '#FEF3C7',
+                              color: attSt === 'absent' ? '#B91C1C' : '#B45309',
+                              verticalAlign: 'middle',
+                            }}>
+                              {attSt === 'absent' ? 'ขาด' : 'ลา'}
+                            </span>
+                          )}
+                        </td>
                         <td style={td}>
                           <input
                             type="number"
                             min={0}
                             step={1}
-                            key={`amt_${s.id}_${e?.amount ?? ''}`}
-                            defaultValue={e?.amount ?? ''}
+                            key={`amt_${s.id}_${hasTodayDeposit ? curAmt : ''}`}
+                            defaultValue={hasTodayDeposit ? curAmt : ''}
                             disabled={isBusy}
                             onPaste={ev => handleDirectPaste(ev, i)}
                             onBlur={ev => {
@@ -539,15 +724,15 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                               const nextVal = raw === '' ? undefined : Number(raw);
                               if (nextVal !== undefined && (!Number.isFinite(nextVal) || Number.isNaN(nextVal) || nextVal < 0)) {
                                 toast.warn('จำนวนเงินต้องมากกว่า 0');
-                                ev.target.value = e?.amount !== undefined ? String(e.amount) : '';
+                                ev.target.value = hasTodayDeposit ? String(curAmt) : '';
                                 return;
                               }
-                              if (nextVal === (e?.amount ?? undefined)) return;
+                              if ((nextVal ?? 0) === curAmt) return;
                               updateAmount(s, nextVal);
                             }}
                             placeholder="0"
                             title="สามารถกด Ctrl+V เพื่อวางยอดเงินจาก Excel ได้"
-                            style={{ ...inpNum, width: 90, fontWeight: 800, color: e?.amount ? COLOR : '#94A3B8', borderColor: e?.amount ? '#10B981' : '#CBD5E1', opacity: isBusy ? 0.6 : 1 }}
+                            style={{ ...inpNum, width: 84, fontWeight: 800, color: hasTodayDeposit ? COLOR : '#94A3B8', borderColor: hasTodayDeposit ? '#10B981' : '#CBD5E1', opacity: isBusy ? 0.6 : 1 }}
                           />
                         </td>
                         <td style={td}>
@@ -589,13 +774,13 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                         <td style={td}>
                           <div style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center' }}>
                             {todayWithdrawalsOf(s).map(l => (
-                              <button key={l.id} type="button" onClick={() => cancelWithdrawal(l, s)} title="กดเพื่อยกเลิกการถอนนี้"
-                                style={{ padding: '2px 7px', borderRadius: 6, border: '1px solid #FECACA', background: '#FEF2F2', color: '#B91C1C', fontWeight: 800, fontSize: '0.74rem', cursor: 'pointer' }}>
+                              <button key={l.id} type="button" disabled={isBusy} onClick={() => cancelWithdrawal(l, s)} title="กดเพื่อยกเลิกการถอนนี้"
+                                style={{ padding: '2px 7px', borderRadius: 6, border: '1px solid #FECACA', background: '#FEF2F2', color: '#B91C1C', fontWeight: 800, fontSize: '0.74rem', cursor: isBusy ? 'wait' : 'pointer', opacity: isBusy ? 0.5 : 1 }}>
                                 −{Number(l.amount).toLocaleString('th-TH')} ✕
                               </button>
                             ))}
-                            <button type="button" onClick={() => withdraw(s)} disabled={bal <= 0}
-                              style={{ padding: '3px 9px', borderRadius: 6, border: '1px solid #FCA5A5', background: 'white', color: bal > 0 ? '#DC2626' : '#CBD5E1', fontWeight: 800, fontSize: '0.74rem', cursor: bal > 0 ? 'pointer' : 'not-allowed' }}>
+                            <button type="button" onClick={() => withdraw(s)} disabled={bal <= 0 || isBusy}
+                              style={{ padding: '3px 9px', borderRadius: 6, border: '1px solid #FCA5A5', background: 'white', color: bal > 0 && !isBusy ? '#DC2626' : '#CBD5E1', fontWeight: 800, fontSize: '0.74rem', cursor: bal > 0 && !isBusy ? 'pointer' : 'not-allowed' }}>
                               ถอน
                             </button>
                           </div>
@@ -660,15 +845,15 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           </thead>
           <tbody>
             {students.map((s, i) => {
-              const e = findEntry(s);
+              const curAmt = todayDepositAmountOf(s);
               const mBal = monthBalanceOf(s);
-              const bal = balanceOf(s);
+              const bal = balanceOf(s, date);
               return (
                 <tr key={s.id}>
                   <td style={officialTd}>{i + 1}</td>
                   <td style={officialTd}>{s.code || '-'}</td>
                   <td style={{ ...officialTdLeft, paddingLeft: 8 }}>{s.name}</td>
-                  <td style={officialTd}>{e?.amount ? e.amount.toLocaleString('th-TH') : '-'}</td>
+                  <td style={officialTd}>{curAmt > 0 ? curAmt.toLocaleString('th-TH') : '-'}</td>
                   <td style={officialTd}>{mBal > 0 ? mBal.toLocaleString('th-TH') : '-'}</td>
                   <td style={officialTd}>{monthWithdrawnOf(s) > 0 ? monthWithdrawnOf(s).toLocaleString('th-TH') : '-'}</td>
                   <td style={{ ...officialTd, fontWeight: 700 }}>{bal > 0 ? bal.toLocaleString('th-TH') : '-'}</td>
@@ -694,6 +879,25 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       </OfficialDocument>
 
       <style>{`
+        .saving-sticky-name {
+          min-width: 170px;
+          max-width: 240px;
+        }
+        @media (max-width: 640px) {
+          .saving-sticky-name {
+            min-width: 115px !important;
+            max-width: 150px !important;
+            width: 132px;
+            font-size: 0.78rem !important;
+            padding: 6px 6px !important;
+            white-space: normal;
+            word-break: break-word;
+            line-height: 1.25;
+          }
+          .saving-table td, .saving-table th {
+            padding: 6px 6px !important;
+          }
+        }
         @media print {
           @page { size: A4 portrait; margin: 20mm 20mm 20mm 30mm; }
           body { background: white !important; }

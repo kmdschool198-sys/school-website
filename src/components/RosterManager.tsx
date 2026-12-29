@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   doc, onSnapshot, getDoc, getDocs, collection, writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { buildSeedRosters } from '../utils/useSchoolRoster';
-import { UserMinus, RotateCcw, ChevronDown, ChevronRight, UserPlus, Upload, Download, RefreshCw, Save } from 'lucide-react';
+import { UserMinus, RotateCcw, ChevronDown, ChevronRight, UserPlus, Upload, Download, RefreshCw, Save, X, AlertTriangle } from 'lucide-react';
 import { PageLoading } from './PageState';
 import { toast } from './GlobalToast';
 import { todayIso } from '../utils/dates';
@@ -30,6 +30,11 @@ type ClassRoster = Omit<RosterClass, 'students'> & {
   students: Student[];
 };
 
+interface PendingCsvImport {
+  fileName: string;
+  students: Student[];
+}
+
 const BATCH_LIMIT = 400;
 
 async function commitChunkedBatch(ops: Array<(batch: ReturnType<typeof writeBatch>) => void>) {
@@ -41,6 +46,9 @@ async function commitChunkedBatch(ops: Array<(batch: ReturnType<typeof writeBatc
     await batch.commit();
   }
 }
+
+const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 const isArchived = (s: Student) => s.status === 'transferred';
 const isIncompleteRow = (s: Student) => !isArchived(s) && (!String(s.name || '').trim() || !String(s.code || '').trim());
@@ -98,13 +106,19 @@ const seedClasses = (): ClassRoster[] => {
 export default function RosterManager() {
   const [classes, setClasses] = useState<ClassRoster[]>(seedClasses);
   const [classId, setClassId] = useState<string>('');
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [pendingImport, setPendingImport] = useState<PendingCsvImport | null>(null);
   const isDirtyRef = useRef(false);
   const hasIncompleteRef = useRef(false);
+  const cloudLoadedRef = useRef(false);
   const lastSavedRef = useRef<ClassRoster[]>(sanitizeForSave(classes));
+
+  const activeClassId = classes.some(c => c.classId === classId) ? classId : (classes[0]?.classId || '');
 
   const incompleteCount = classes.reduce(
     (sum, c) => sum + c.students.filter(isIncompleteRow).length,
@@ -120,48 +134,50 @@ export default function RosterManager() {
   }, [incompleteCount]);
 
   useEffect(() => {
+    cloudLoadedRef.current = cloudLoaded;
+  }, [cloudLoaded]);
+
+  useEffect(() => {
     return onSnapshot(
       doc(db, 'config', 'attendance_classes'),
       snap => {
+        setLoadError(null);
         if (snap.exists()) {
-          const d = snap.data() as { classes: ClassRoster[] };
+          const d = snap.data() as { classes?: ClassRoster[] };
           if (d.classes?.length) {
-            if (isDirtyRef.current || hasIncompleteRef.current) return;
-            // keep the saved class ids: attendance history is keyed by them
-            setClasses(prev => {
-              const merged = mergeSavedRoster(prev, d.classes) as ClassRoster[];
-              lastSavedRef.current = sanitizeForSave(merged);
-              return merged;
-            });
+            if (!isDirtyRef.current && !hasIncompleteRef.current) {
+              // keep the saved class ids: attendance history is keyed by them
+              setClasses(prev => {
+                const merged = mergeSavedRoster(prev, d.classes || []) as ClassRoster[];
+                lastSavedRef.current = sanitizeForSave(merged);
+                return merged;
+              });
+            }
           }
         }
+        cloudLoadedRef.current = true;
+        setCloudLoaded(true);
       },
       err => {
         console.error('[RosterManager] onSnapshot error:', err);
-        toast.error('โหลดรายชื่อนักเรียนไม่สำเร็จ: ' + (err?.message || err));
+        const msg = 'โหลดรายชื่อนักเรียนจากฐานข้อมูลไม่สำเร็จ: ' + errorMessage(err);
+        setLoadError(msg);
+        toast.error(msg);
       }
     );
   }, []);
 
-  useEffect(() => {
-    // also when the saved roster replaces the built-in ids, so the selection never points nowhere
-    if (classes.length && !classes.some(c => c.classId === classId)) setClassId(classes[0].classId);
-  }, [classes]);
-
-  // Debounced auto-save
-  useEffect(() => {
-    if (!isDirty) return;
-    const timer = setTimeout(() => {
-      save(classes, false, true);
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [classes, isDirty]);
-
-  const current = classes.find(c => c.classId === classId);
+  const current = classes.find(c => c.classId === activeClassId);
   const activeStudents = current ? current.students.filter(s => !isArchived(s)) : [];
   const archivedStudents = current ? current.students.filter(isArchived) : [];
 
-  const save = async (nextToSave?: ClassRoster[], forceSync = false, isAutoSave = false) => {
+  const save = useCallback(async (nextToSave?: ClassRoster[], forceSync = false, isAutoSave = false): Promise<boolean> => {
+    if (!cloudLoadedRef.current) {
+      if (!isAutoSave) {
+        toast.warn('กรุณารอข้อมูลรายชื่อจากฐานข้อมูลโหลดเสร็จก่อนบันทึก');
+      }
+      return false;
+    }
     const rawTarget = nextToSave || classes;
     const skippedIncomplete = rawTarget.reduce(
       (sum, cls) => sum + (cls.students || []).filter(isIncompleteRow).length,
@@ -179,7 +195,7 @@ export default function RosterManager() {
         setIsDirty(false);
         isDirtyRef.current = false;
       }
-      return;
+      return true;
     }
 
     const activeClean = activeOnly(cleanClasses);
@@ -247,39 +263,54 @@ export default function RosterManager() {
       if (!isAutoSave && skippedIncomplete > 0) {
         toast.warn(`บันทึกแล้ว (ข้าม ${skippedIncomplete} แถวที่ยังกรอกรหัสหรือชื่อไม่ครบ)`);
       }
-    } catch (e: any) {
-      alert('❌ บันทึกไม่สำเร็จ: ' + (e?.message || e));
+      return true;
+    } catch (e: unknown) {
+      toast.error('❌ บันทึกไม่สำเร็จ: ' + errorMessage(e));
+      return false;
     } finally {
       setSaving(false);
     }
-  };
+  }, [classes]);
+
+  // Debounced auto-save (never runs until cloud snapshot has loaded)
+  useEffect(() => {
+    if (!cloudLoaded || !isDirty) return;
+    const timer = setTimeout(() => {
+      void save(classes, false, true);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [classes, isDirty, cloudLoaded, save]);
 
   const updateStudents = (fn: (students: Student[]) => Student[]) => {
+    if (!cloudLoaded) return;
     setIsDirty(true);
     isDirtyRef.current = true;
-    setClasses(prev => prev.map(c => c.classId === classId ? { ...c, students: fn(c.students) } : c));
+    setClasses(prev => prev.map(c => c.classId === activeClassId ? { ...c, students: fn(c.students) } : c));
   };
 
   const addStudent = () => {
+    if (!cloudLoaded) return;
     updateStudents(s => [...s, {
-      id: `${classId}_s${Date.now()}`,
+      id: `${activeClassId}_s${Date.now()}`,
       code: '', name: 'นักเรียนใหม่', emoji: '🧒',
     }]);
   };
 
-  const removeStudent = (sid: string) => {
+  const removeStudent = async (sid: string) => {
+    if (!cloudLoaded) return;
     const target = current?.students.find(x => x.id === sid);
     if (!target) return;
     const wasSaved = lastSavedRef.current.some(c => c.students.some(s => s.id === sid));
     // Unsaved incomplete draft row can simply be discarded locally
     if (!wasSaved && isIncompleteRow(target)) {
-      setClasses(prev => prev.map(c => c.classId === classId ? { ...c, students: c.students.filter(x => x.id !== sid) } : c));
+      setClasses(prev => prev.map(c => c.classId === activeClassId ? { ...c, students: c.students.filter(x => x.id !== sid) } : c));
       return;
     }
     if (typeof window !== 'undefined' && window.confirm && !window.confirm(`ยืนยันย้ายออก/จำหน่าย "${target.name}"?\n(ข้อมูลประวัติเช็คชื่อ ออมเงิน น้ำหนัก-ส่วนสูง และชุมนุมจะยังถูกเก็บรักษาไว้)`)) return;
+    const prevClasses = classes;
     const exitDate = todayIso();
     const next = classes.map(c =>
-      c.classId === classId
+      c.classId === activeClassId
         ? {
             ...c,
             students: c.students.map(x =>
@@ -289,32 +320,51 @@ export default function RosterManager() {
         : c
     );
     setClasses(next);
-    save(next);
+    const ok = await save(next);
+    if (!ok) {
+      setClasses(prevClasses);
+      setIsDirty(false);
+      isDirtyRef.current = false;
+    }
   };
 
-  const restoreStudent = (sid: string) => {
+  const restoreStudent = async (sid: string) => {
+    if (!cloudLoaded) return;
+    const prevClasses = classes;
     const next = classes.map(c =>
-      c.classId === classId
+      c.classId === activeClassId
         ? {
             ...c,
             students: c.students.map(x => {
               if (x.id !== sid) return x;
-              const { status: _st, exitDate: _ed, ...rest } = x;
-              return rest;
+              const restored: Student = {
+                id: x.id,
+                code: x.code,
+                name: x.name,
+                emoji: x.emoji,
+              };
+              return restored;
             }),
           }
         : c
     );
     setClasses(next);
-    save(next);
+    const ok = await save(next);
+    if (!ok) {
+      setClasses(prevClasses);
+      setIsDirty(false);
+      isDirtyRef.current = false;
+    }
   };
 
   const updateStudent = (sid: string, patch: Partial<Student>) => {
+    if (!cloudLoaded) return;
     updateStudents(s => s.map(x => x.id === sid ? { ...x, ...patch } : x));
   };
 
-  // ─── CSV import ───
+  // ─── CSV import (opens 3-button modal: แทนที่ทั้งหมด / เพิ่มต่อท้าย / ยกเลิก) ───
   const importCsv = (file: File) => {
+    if (!cloudLoaded) return;
     const reader = new FileReader();
     reader.onload = () => {
       try {
@@ -343,7 +393,7 @@ export default function RosterManager() {
           let id = existing?.id;
           if (!id || usedIds.has(id)) {
             const safeCode = (code || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-            id = safeCode ? `student_${safeCode}` : `${classId}_s${Date.now()}_${i}`;
+            id = safeCode ? `student_${safeCode}` : `${activeClassId}_s${Date.now()}_${i}`;
             while (usedIds.has(id)) id = `${id}_${i}`;
           }
           usedIds.add(id);
@@ -357,35 +407,49 @@ export default function RosterManager() {
 
         if (newStudents.length === 0) throw new Error('ไม่พบรายชื่อในไฟล์');
 
-        const mode = confirm(
-          `พบ ${newStudents.length} รายชื่อในไฟล์\n\n` +
-          `[OK] = แทนที่รายชื่อเดิมทั้งหมด\n` +
-          `[Cancel] = ต่อท้ายรายชื่อเดิม`
-        );
-        const currentStudents = classes.find(item => item.classId === classId)?.students || [];
-        // Preserve already archived students even when replacing active list (unless re-imported)
-        const baseStudents = mode ? currentStudents.filter(isArchived) : currentStudents;
-        const mergedStudents = new Map(
-          baseStudents.map(student => [student.id, student]),
-        );
-        newStudents.forEach(student => mergedStudents.set(student.id, student));
-        const importedIds = new Set(newStudents.map(student => student.id));
-        const nextClasses = classes.map(rosterClass => {
-          if (rosterClass.classId === classId) {
-            return { ...rosterClass, students: Array.from(mergedStudents.values()) };
-          }
-          return {
-            ...rosterClass,
-            students: rosterClass.students.filter(student => !importedIds.has(student.id)),
-          };
-        });
-        setClasses(nextClasses);
-        save(nextClasses);
-      } catch (e: any) {
-        alert('❌ อ่านไฟล์ไม่สำเร็จ: ' + (e?.message || e));
+        setPendingImport({ fileName: file.name, students: newStudents });
+      } catch (e: unknown) {
+        toast.error('❌ อ่านไฟล์ไม่สำเร็จ: ' + errorMessage(e));
       }
     };
     reader.readAsText(file, 'utf-8');
+  };
+
+  const applyPendingImport = async (mode: 'replace' | 'append') => {
+    if (!pendingImport || !cloudLoaded) return;
+    const { students: newStudents } = pendingImport;
+    setPendingImport(null);
+    const prevClasses = classes;
+    const currentStudents = classes.find(item => item.classId === activeClassId)?.students || [];
+    // Preserve already archived students even when replacing active list (unless re-imported)
+    const baseStudents = mode === 'replace' ? currentStudents.filter(isArchived) : currentStudents;
+    const mergedStudents = new Map(
+      baseStudents.map(student => [student.id, student]),
+    );
+    newStudents.forEach(student => mergedStudents.set(student.id, student));
+    const importedIds = new Set(newStudents.map(student => student.id));
+    const nextClasses = classes.map(rosterClass => {
+      if (rosterClass.classId === activeClassId) {
+        return { ...rosterClass, students: Array.from(mergedStudents.values()) };
+      }
+      return {
+        ...rosterClass,
+        students: rosterClass.students.filter(student => !importedIds.has(student.id)),
+      };
+    });
+    setClasses(nextClasses);
+    const ok = await save(nextClasses);
+    if (!ok) {
+      setClasses(prevClasses);
+      setIsDirty(false);
+      isDirtyRef.current = false;
+    } else {
+      toast.success(
+        mode === 'replace'
+          ? `แทนที่รายชื่อด้วย ${newStudents.length} คนเรียบร้อย`
+          : `เพิ่มต่อท้าย ${newStudents.length} คนเรียบร้อย`
+      );
+    }
   };
 
   const exportCsv = () => {
@@ -412,12 +476,37 @@ export default function RosterManager() {
   if (!current) return <PageLoading compact title="กำลังโหลดรายชื่อ" message="กำลังเตรียมข้อมูลชั้นเรียน" />;
 
   const totalActiveCount = classes.reduce((s, c) => s + c.students.filter(st => !isArchived(st)).length, 0);
+  const editLocked = !cloudLoaded || saving;
 
   return (
     <div>
+      {/* Cloud load status guard banner */}
+      {!cloudLoaded && (
+        <div style={{
+          background: loadError ? '#FEF2F2' : '#EFF6FF',
+          border: `1px solid ${loadError ? '#FCA5A5' : '#BFDBFE'}`,
+          color: loadError ? '#991B1B' : '#1E40AF',
+          borderRadius: 10,
+          padding: '10px 14px',
+          marginBottom: 12,
+          fontSize: '0.84rem',
+          fontWeight: 700,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+        }}>
+          <AlertTriangle size={16} />
+          <span>
+            {loadError
+              ? `${loadError} — ล็อกการแก้ไขชั่วคราวเพื่อป้องกันไม่ให้ข้อมูลตั้งต้นเขียนทับฐานข้อมูลจริง`
+              : '⏳ กำลังโหลดรายชื่อนักเรียนล่าสุดจากฐานข้อมูล… (ล็อกการแก้ไขและปุ่มซิงก์จนกว่าจะโหลดเสร็จ)'}
+          </span>
+        </div>
+      )}
+
       {/* Class picker + status */}
       <div style={{ display: 'flex', gap: 12, marginBottom: 14, flexWrap: 'wrap', alignItems: 'center' }}>
-        <select value={classId} onChange={e => setClassId(e.target.value)}
+        <select value={activeClassId} onChange={e => setClassId(e.target.value)}
           style={{ padding: '10px 14px', borderRadius: 10, border: '1px solid #FFEDD5', fontWeight: 700, minWidth: 180 }}>
           {classes.map(c => {
             const activeLen = c.students.filter(st => !isArchived(st)).length;
@@ -429,13 +518,14 @@ export default function RosterManager() {
         </span>
         {isDirty && (
           <button
-            onClick={() => save(classes)}
-            disabled={saving}
+            onClick={() => void save(classes)}
+            disabled={editLocked}
             style={{
               padding: '7px 14px', borderRadius: 8,
               border: 'none', background: 'linear-gradient(135deg,#FF6A01,#FB923C)',
               color: 'white', fontWeight: 800, fontSize: '0.82rem',
-              cursor: saving ? 'wait' : 'pointer',
+              cursor: editLocked ? 'not-allowed' : 'pointer',
+              opacity: editLocked ? 0.55 : 1,
               display: 'inline-flex', alignItems: 'center', gap: 6,
               boxShadow: '0 2px 8px rgba(255,106,1,0.3)',
             }}
@@ -444,13 +534,15 @@ export default function RosterManager() {
           </button>
         )}
         <button
-          onClick={() => save(classes, true)}
-          disabled={saving}
+          onClick={() => void save(classes, true)}
+          disabled={editLocked}
           title="อัปเดตยอดสรุป ชุมนุม และผลสอบฉบับร่างจากทะเบียนนี้"
           style={{
             marginLeft: isDirty ? '0' : 'auto', padding: '7px 12px', borderRadius: 8,
             border: '1px solid #FDBA74', background: 'white', color: '#C2410C',
-            fontWeight: 800, fontSize: '0.8rem', cursor: saving ? 'wait' : 'pointer',
+            fontWeight: 800, fontSize: '0.8rem',
+            cursor: editLocked ? 'not-allowed' : 'pointer',
+            opacity: editLocked ? 0.5 : 1,
             display: 'inline-flex', alignItems: 'center', gap: 6,
           }}
         >
@@ -474,10 +566,13 @@ export default function RosterManager() {
         <span style={{ fontWeight: 800, color: '#7C2D12', fontSize: '0.9rem' }}>📥 นำเข้า/ส่งออก CSV:</span>
         <label style={{
           background: '#3B82F6', color: 'white', padding: '6px 14px', borderRadius: 8,
-          fontWeight: 700, fontSize: '0.85rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
+          fontWeight: 700, fontSize: '0.85rem',
+          cursor: editLocked ? 'not-allowed' : 'pointer',
+          opacity: editLocked ? 0.5 : 1,
+          display: 'inline-flex', alignItems: 'center', gap: 6,
         }}>
           <Upload size={14} />Import CSV
-          <input type="file" accept=".csv,text/csv" style={{ display: 'none' }}
+          <input type="file" accept=".csv,text/csv" disabled={editLocked} style={{ display: 'none' }}
             onChange={e => { const f = e.target.files?.[0]; if (f) importCsv(f); e.target.value = ''; }} />
         </label>
         <button onClick={exportCsv} style={{
@@ -497,48 +592,54 @@ export default function RosterManager() {
         </span>
       </div>
 
-      {/* Student table */}
+      {/* Student table (horizontally scrollable on 390px mobile screens so inputs & remove button are never clipped) */}
       <div style={{ background: 'white', borderRadius: 12, border: '1px solid #FFEDD5', overflow: 'hidden' }}>
-        <div style={{
-          display: 'grid', gridTemplateColumns: '50px 60px 130px 1fr 60px',
-          background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white',
-          padding: '10px 14px', fontSize: '0.8rem', fontWeight: 800,
-        }}>
-          <span>#</span><span></span><span>รหัส</span><span>ชื่อ-นามสกุล</span><span></span>
-        </div>
-        {activeStudents.length === 0 ? (
-          <div style={{ padding: '2rem', textAlign: 'center', color: '#94A3B8' }}>
-            ยังไม่มีรายชื่อ — Import CSV หรือกดเพิ่มทีละคน
-          </div>
-        ) : activeStudents.map((s, i) => {
-          const incomplete = isIncompleteRow(s);
-          return (
-            <div key={s.id} style={{
-              display: 'grid', gridTemplateColumns: '50px 60px 130px 1fr 60px',
-              padding: '8px 14px', alignItems: 'center', gap: 8,
-              borderBottom: '1px solid #FFF7ED',
-              background: incomplete ? '#FFFBEB' : 'white',
+        <div style={{ overflowX: 'auto' }}>
+          <div style={{ minWidth: 540 }}>
+            <div style={{
+              display: 'grid', gridTemplateColumns: '44px 56px 115px 1fr 48px',
+              background: 'linear-gradient(135deg,#0F172A,#1E3A8A)', color: 'white',
+              padding: '10px 14px', fontSize: '0.8rem', fontWeight: 800, gap: 8,
             }}>
-              <span style={{ color: '#94A3B8', fontWeight: 700 }}>{i + 1}</span>
-              <input value={s.emoji || ''} onChange={e => updateStudent(s.id, { emoji: e.target.value })}
-                style={{ width: 40, padding: 4, borderRadius: 6, border: '1px solid #E2E8F0', textAlign: 'center', fontSize: '1.2rem' }} />
-              <input value={s.code || ''} onChange={e => updateStudent(s.id, { code: e.target.value })}
-                placeholder="รหัส (จำเป็น)"
-                style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.code || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.85rem' }} />
-              <input value={s.name} onChange={e => updateStudent(s.id, { name: e.target.value })}
-                placeholder="ชื่อ-นามสกุล (จำเป็น)"
-                style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.name || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.9rem' }} />
-              <button onClick={() => removeStudent(s.id)}
-                title="ย้ายออก/จำหน่าย (เก็บประวัติเดิมไว้)"
-                style={{ background: 'none', border: 'none', color: '#DC2626', cursor: 'pointer', justifySelf: 'end' }}>
-                <UserMinus size={16} />
-              </button>
+              <span>#</span><span></span><span>รหัส</span><span>ชื่อ-นามสกุล</span><span></span>
             </div>
-          );
-        })}
-        <button onClick={addStudent} style={{
+            {activeStudents.length === 0 ? (
+              <div style={{ padding: '2rem', textAlign: 'center', color: '#94A3B8' }}>
+                ยังไม่มีรายชื่อ — Import CSV หรือกดเพิ่มทีละคน
+              </div>
+            ) : activeStudents.map((s, i) => {
+              const incomplete = isIncompleteRow(s);
+              return (
+                <div key={s.id} style={{
+                  display: 'grid', gridTemplateColumns: '44px 56px 115px 1fr 48px',
+                  padding: '8px 14px', alignItems: 'center', gap: 8,
+                  borderBottom: '1px solid #FFF7ED',
+                  background: incomplete ? '#FFFBEB' : 'white',
+                }}>
+                  <span style={{ color: '#94A3B8', fontWeight: 700 }}>{i + 1}</span>
+                  <input value={s.emoji || ''} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { emoji: e.target.value })}
+                    style={{ width: 42, padding: 4, borderRadius: 6, border: '1px solid #E2E8F0', textAlign: 'center', fontSize: '1.15rem', opacity: cloudLoaded ? 1 : 0.55 }} />
+                  <input value={s.code || ''} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { code: e.target.value })}
+                    placeholder="รหัส (จำเป็น)"
+                    style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.code || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.85rem', width: '100%', opacity: cloudLoaded ? 1 : 0.55 }} />
+                  <input value={s.name} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { name: e.target.value })}
+                    placeholder="ชื่อ-นามสกุล (จำเป็น)"
+                    style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.name || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.9rem', width: '100%', opacity: cloudLoaded ? 1 : 0.55 }} />
+                  <button onClick={() => void removeStudent(s.id)}
+                    disabled={editLocked}
+                    title="ย้ายออก/จำหน่าย (เก็บประวัติเดิมไว้)"
+                    style={{ background: 'none', border: 'none', color: '#DC2626', cursor: editLocked ? 'not-allowed' : 'pointer', opacity: editLocked ? 0.4 : 1, justifySelf: 'end', padding: 6 }}>
+                    <UserMinus size={16} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <button onClick={addStudent} disabled={!cloudLoaded} style={{
           width: '100%', padding: '12px', background: 'white', border: 'none',
-          borderTop: '2px dashed #FFD7B0', color: '#FF6A01', fontWeight: 800, cursor: 'pointer',
+          borderTop: '2px dashed #FFD7B0', color: '#FF6A01', fontWeight: 800,
+          cursor: cloudLoaded ? 'pointer' : 'not-allowed', opacity: cloudLoaded ? 1 : 0.5,
           display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6,
         }}>
           <UserPlus size={16} />เพิ่มนักเรียน
@@ -572,12 +673,13 @@ export default function RosterManager() {
                   {s.exitDate && <span style={{ fontSize: '0.75rem', color: '#94A3B8' }}>วันที่จำหน่าย: {s.exitDate}</span>}
                   <button
                     type="button"
-                    onClick={() => restoreStudent(s.id)}
-                    disabled={saving}
+                    onClick={() => void restoreStudent(s.id)}
+                    disabled={editLocked}
                     style={{
                       padding: '4px 10px', borderRadius: 6, border: '1px solid #A7F3D0',
                       background: '#ECFDF5', color: '#047857', fontWeight: 700, fontSize: '0.76rem',
-                      cursor: saving ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4,
+                      cursor: editLocked ? 'not-allowed' : 'pointer', opacity: editLocked ? 0.5 : 1,
+                      display: 'inline-flex', alignItems: 'center', gap: 4,
                     }}
                   >
                     <RotateCcw size={13} /> กู้คืน
@@ -586,6 +688,82 @@ export default function RosterManager() {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* 3-button CSV Import Confirmation Modal */}
+      {pendingImport && (
+        <div
+          onClick={() => setPendingImport(null)}
+          style={{
+            position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', zIndex: 9999,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              background: 'white', borderRadius: 16, maxWidth: 480, width: '100%',
+              padding: '20px 22px', boxShadow: '0 24px 50px rgba(0,0,0,0.28)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <h5 style={{ margin: 0, fontWeight: 900, color: '#0F172A', fontSize: '1.05rem' }}>
+                📥 ยืนยันการนำเข้า CSV ({current.label})
+              </h5>
+              <button type="button" onClick={() => setPendingImport(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748B' }}>
+                <X size={20} />
+              </button>
+            </div>
+            <p style={{ margin: '0 0 10px', fontSize: '0.88rem', color: '#334155', lineHeight: 1.55 }}>
+              พบนักเรียน <b>{pendingImport.students.length} คน</b> จากไฟล์ <code>{pendingImport.fileName}</code><br />
+              กรุณาเลือกรูปแบบการนำเข้าลงชั้น <b>{current.label}</b> (ปัจจุบันมี {activeStudents.length} คน):
+            </p>
+            <div style={{
+              background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 10,
+              padding: '8px 12px', marginBottom: 16, fontSize: '0.8rem', color: '#475569',
+              maxHeight: 130, overflowY: 'auto',
+            }}>
+              {pendingImport.students.slice(0, 6).map((s, idx) => (
+                <div key={s.id}>{idx + 1}. {s.code ? `[${s.code}] ` : ''}{s.name}</div>
+              ))}
+              {pendingImport.students.length > 6 && (
+                <div style={{ color: '#94A3B8', marginTop: 4 }}>… และอีก {pendingImport.students.length - 6} คน</div>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                onClick={() => setPendingImport(null)}
+                style={{
+                  padding: '8px 14px', borderRadius: 8, border: '1px solid #CBD5E1',
+                  background: 'white', color: '#475569', fontWeight: 700, fontSize: '0.84rem', cursor: 'pointer',
+                }}
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => void applyPendingImport('append')}
+                style={{
+                  padding: '8px 14px', borderRadius: 8, border: 'none',
+                  background: '#0284C7', color: 'white', fontWeight: 800, fontSize: '0.84rem', cursor: 'pointer',
+                }}
+              >
+                เพิ่มต่อท้าย
+              </button>
+              <button
+                type="button"
+                onClick={() => void applyPendingImport('replace')}
+                style={{
+                  padding: '8px 14px', borderRadius: 8, border: 'none',
+                  background: '#DC2626', color: 'white', fontWeight: 800, fontSize: '0.84rem', cursor: 'pointer',
+                }}
+              >
+                แทนที่ทั้งหมด
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

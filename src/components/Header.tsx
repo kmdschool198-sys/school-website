@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { ChevronDown, Menu, X } from 'lucide-react';
+import { ChevronDown, LogIn, Menu, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -128,6 +128,30 @@ export default function Header() {
               </div>
             </div>
           ))}
+
+          {!signedIn && (
+            <Link
+              to="/teacher-hub"
+              className="nav-item"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                background: 'linear-gradient(135deg,#C2410C,#EA580C)',
+                color: '#FFFFFF',
+                borderRadius: 999,
+                padding: '7px 14px',
+                fontWeight: 800,
+                fontSize: '0.88rem',
+                whiteSpace: 'nowrap',
+                boxShadow: '0 4px 12px rgba(194,65,12,0.22)',
+                marginLeft: 6,
+              }}
+            >
+              <LogIn size={15} aria-hidden="true" />
+              เข้าสู่ระบบครู
+            </Link>
+          )}
         </nav>
 
         {/* Mobile hamburger button */}
@@ -230,6 +254,26 @@ export default function Header() {
                   </div>
                 );
               })}
+
+              {!signedIn && (
+                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid #E2E8F0' }}>
+                  <Link
+                    to="/teacher-hub"
+                    onClick={closeMobile}
+                    style={{
+                      ...mobItem,
+                      justifyContent: 'center',
+                      background: 'linear-gradient(135deg,#C2410C,#EA580C)',
+                      color: '#FFFFFF',
+                      fontWeight: 800,
+                      boxShadow: '0 4px 12px rgba(194,65,12,0.2)',
+                    }}
+                  >
+                    <LogIn size={17} aria-hidden="true" />
+                    <span>เข้าสู่ระบบครู</span>
+                  </Link>
+                </div>
+              )}
             </div>
 
             <div style={{ padding: '14px 18px', background: '#F8FAFC', fontSize: '0.72rem', color: '#94A3B8', textAlign: 'center' }}>

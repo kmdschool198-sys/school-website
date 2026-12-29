@@ -9,6 +9,9 @@ import { canManageStaffUsers, canUseWebsiteAdmin, useTeacherAuth, type Role } fr
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
+import { useSchoolDays } from '../utils/useSchoolDays';
+import { resolveSchoolDay } from '../data/schoolCalendar';
+import { namesInclude, useStaffScope } from '../utils/staffScope';
 import { SCHOOL_NAME } from '../config/siteLinks';
 
 type AppAccess = 'all' | 'admin' | 'websiteAdmin';
@@ -99,35 +102,67 @@ export default function TeacherHubPage() {
   if (!auth.authed) {
     return <TeacherLoginGate title="🏫 ศูนย์รวมระบบครู (Smart School OS)" subtitle="เข้าสู่ระบบครั้งเดียว ใช้ได้ทุกระบบ" />;
   }
-  return <DashboardView userName={auth.name} role={auth.role} />;
+  return <DashboardView userName={auth.name} role={auth.role} suppliesOfficer={Boolean(auth.suppliesOfficer)} />;
 }
 
-function DashboardView({ userName, role }: { userName: string; role: Role }) {
+function DashboardView({ userName, role, suppliesOfficer }: { userName: string; role: Role; suppliesOfficer: boolean }) {
   const { classes: unifiedRosters, summary: rosterSummary } = useSchoolRoster();
+  const { holidays, schoolDays } = useSchoolDays();
+  const staffScope = useStaffScope({ role, name: userName, authed: true }, unifiedRosters);
   const [pinnedIds, setPinnedIds] = useState<string[]>(readPinnedIds);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeCategory, setActiveCategory] = useState<'all' | 'pinned' | 'daily' | 'academic' | 'student' | 'print_admin'>('all');
 
-  // Read-only Firestore subscriptions for live attendance dashboard
+  // Read-only Firestore subscriptions for live attendance dashboard & Smart To-Do
   const [todayAttDocs, setTodayAttDocs] = useState<Array<{ classId: string; date: string; records: Record<string, { status: string }> }>>([]);
+  const [todayHomeroomIds, setTodayHomeroomIds] = useState<Set<string>>(new Set());
+  const [pendingReqsCount, setPendingReqsCount] = useState<number>(0);
+  const [todoLoaded, setTodoLoaded] = useState<boolean>(false);
+
+  const canReviewSupplies = canManageStaffUsers(role) || suppliesOfficer;
+  const today = useMemo(() => todayStr(), []);
+  const todayDay = useMemo(() => resolveSchoolDay(today, schoolDays, holidays), [today, schoolDays, holidays]);
 
   useEffect(() => {
     localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(pinnedIds));
   }, [pinnedIds]);
 
   useEffect(() => {
-    const today = todayStr();
+    let alive = true;
     (async () => {
       try {
-        const snap = await getDocs(query(collection(db, 'attendance'), where('date', '==', today)));
-        const docs: Array<{ classId: string; date: string; records: Record<string, { status: string }> }> = [];
-        snap.forEach(d => docs.push(d.data() as any));
-        setTodayAttDocs(docs);
-      } catch {
-        // Ignore offline errors cleanly
+        const tasks: Array<Promise<unknown>> = [
+          getDocs(query(collection(db, 'attendance'), where('date', '==', today))).then(snap => {
+            if (!alive) return;
+            const docs: Array<{ classId: string; date: string; records: Record<string, { status: string }> }> = [];
+            snap.forEach(d => docs.push(d.data() as { classId: string; date: string; records: Record<string, { status: string }> }));
+            setTodayAttDocs(docs);
+          }),
+          getDocs(query(collection(db, 'homeroom'), where('date', '==', today))).then(snap => {
+            if (!alive) return;
+            const ids = new Set<string>();
+            snap.forEach(d => {
+              const cid = (d.data() as { classId?: string })?.classId;
+              if (cid) ids.add(cid);
+            });
+            setTodayHomeroomIds(ids);
+          }),
+        ];
+        if (canReviewSupplies) {
+          tasks.push(
+            getDocs(query(collection(db, 'inventory_requisitions'), where('status', '==', 'pending'))).then(snap => {
+              if (!alive) return;
+              setPendingReqsCount(snap.size);
+            }),
+          );
+        }
+        await Promise.allSettled(tasks);
+      } finally {
+        if (alive) setTodoLoaded(true);
       }
     })();
-  }, []);
+    return () => { alive = false; };
+  }, [today, canReviewSupplies]);
 
   const togglePin = (id: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -204,7 +239,51 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
   const roleLabel =
     role === 'owner' || role === 'admin' || role === 'super'
       ? 'ผู้ดูแลระบบ (Admin)'
-      : 'ครูผู้สอน (Teacher)';
+      : role === 'editor'
+        ? 'บรรณาธิการเว็บไซต์ (Editor)'
+        : 'ครูผู้สอน (Teacher)';
+
+  const myHomeroomClasses = useMemo(
+    () => unifiedRosters.filter(rm => namesInclude(rm.homeroomTeacher, userName) || (!staffScope.isAdmin && staffScope.canManageClass(rm))),
+    [unifiedRosters, userName, staffScope],
+  );
+
+  const smartTodos = useMemo(() => {
+    const items: Array<{ key: string; to: string; tone: 'red' | 'amber' | 'teal'; text: string }> = [];
+    if (todayDay.open) {
+      for (const rm of myHomeroomClasses) {
+        const bar = stats.roomBars.find(b => b.roomId === rm.classId);
+        if (!bar?.isChecked) {
+          items.push({
+            key: `att_${rm.classId}`,
+            to: `/attendance?classId=${encodeURIComponent(rm.classId)}`,
+            tone: 'red',
+            text: `🔴 เช็คชื่อ ${rm.label} วันนี้ยังไม่ทำ → เช็คชื่อเลย`,
+          });
+        }
+        if (!todayHomeroomIds.has(rm.classId)) {
+          items.push({
+            key: `hr_${rm.classId}`,
+            to: `/homeroom?classId=${encodeURIComponent(rm.classId)}`,
+            tone: 'amber',
+            text: `🟡 โฮมรูม ${rm.label} วันนี้ยังไม่บันทึก → บันทึกเลย`,
+          });
+        }
+      }
+    }
+    if (canReviewSupplies && pendingReqsCount > 0) {
+      items.push({
+        key: 'proc_pending',
+        to: '/procurement',
+        tone: 'teal',
+        text: `🟠 ใบเบิก/แจ้งซ่อมพัสดุรออนุมัติ ${pendingReqsCount} รายการ → ตรวจอนุมัติเลย`,
+      });
+    }
+    return items;
+  }, [todayDay.open, myHomeroomClasses, stats.roomBars, todayHomeroomIds, canReviewSupplies, pendingReqsCount]);
+
+  const malePct = stats.total ? (stats.male / stats.total) * 100 : 0;
+  const femalePct = stats.total ? (stats.female / stats.total) * 100 : 0;
 
   const donutPct = stats.totalRooms > 0 && stats.checkedRooms > 0
     ? Math.round((stats.checkedRooms / stats.totalRooms) * 100)
@@ -265,8 +344,17 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
             <div style={{ fontSize: '1.3rem', fontWeight: 900, letterSpacing: 0.2 }}>
               ยินดีต้อนรับ, คุณ{userName}
             </div>
-            <div style={{ fontSize: '0.84rem', opacity: 0.95, marginTop: 3, fontWeight: 600 }}>
-              🪪 สิทธิ์การใช้งาน: {roleLabel} · นักเรียนทั้งหมด {stats.total} คน ({stats.totalRooms} ห้องเรียน อ.2 – ม.3)
+            <div style={{ fontSize: '0.84rem', opacity: 0.95, marginTop: 3, fontWeight: 600, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <span>🪪 สิทธิ์การใช้งาน: {roleLabel}</span>
+              {suppliesOfficer && (
+                <span style={{
+                  background: 'rgba(16,185,129,0.28)', border: '1px solid rgba(167,243,208,0.7)',
+                  color: '#ECFDF5', padding: '1px 9px', borderRadius: 999, fontSize: '0.74rem', fontWeight: 800,
+                }}>
+                  📦 เจ้าหน้าที่พัสดุ
+                </span>
+              )}
+              <span>· นักเรียนทั้งหมด {stats.total} คน ({stats.totalRooms} ห้องเรียน อ.2 – ม.3)</span>
             </div>
           </div>
         </div>
@@ -293,6 +381,88 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
           </Link>
         </div>
       </div>
+
+      {/* Today's Smart To-Do Banner */}
+      {todoLoaded && (myHomeroomClasses.length > 0 || smartTodos.length > 0 || (canManageStaffUsers(role) && todayDay.open)) && (
+        <div style={{
+          background: '#FFFFFF',
+          borderRadius: 16,
+          padding: '14px 18px',
+          marginBottom: 18,
+          border: smartTodos.length > 0 ? '1.5px solid #FED7AA' : '1.5px solid #BBF7D0',
+          boxShadow: '0 4px 14px rgba(15,23,42,0.04)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ fontSize: '0.92rem', fontWeight: 900, color: '#0F172A' }}>
+              📋 งานวันนี้ที่ยังไม่เสร็จ (Today&apos;s Smart To-Do)
+            </div>
+            {!todayDay.open && (
+              <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#B45309', background: '#FEF3C7', padding: '3px 10px', borderRadius: 999 }}>
+                🗓️ วันนี้วันหยุด ({todayDay.label})
+              </span>
+            )}
+          </div>
+
+          {smartTodos.length > 0 ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {smartTodos.map(item => {
+                const palette =
+                  item.tone === 'red'
+                    ? { bg: '#FEF2F2', border: '#FECACA', color: '#B91C1C' }
+                    : item.tone === 'amber'
+                      ? { bg: '#FFFBEB', border: '#FDE68A', color: '#B45309' }
+                      : { bg: '#F0FDFA', border: '#99F6E4', color: '#0F766E' };
+                return (
+                  <Link
+                    key={item.key}
+                    to={item.to}
+                    style={{
+                      textDecoration: 'none',
+                      background: palette.bg,
+                      border: `1px solid ${palette.border}`,
+                      color: palette.color,
+                      padding: '7px 13px',
+                      borderRadius: 999,
+                      fontSize: '0.8rem',
+                      fontWeight: 800,
+                    }}
+                  >
+                    {item.text}
+                  </Link>
+                );
+              })}
+            </div>
+          ) : todayDay.open && myHomeroomClasses.length > 0 ? (
+            <div style={{
+              display: 'inline-flex', alignItems: 'center', gap: 6,
+              background: '#DCFCE7', color: '#166534', padding: '7px 14px',
+              borderRadius: 999, fontSize: '0.82rem', fontWeight: 800, alignSelf: 'flex-start',
+            }}>
+              ✅ งานประจำวันของห้องคุณครบเรียบร้อยแล้ว
+            </div>
+          ) : todayDay.open && canManageStaffUsers(role) ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <Link
+                to="/executive"
+                style={{
+                  textDecoration: 'none',
+                  background: stats.checkedRooms >= stats.totalRooms && stats.totalRooms > 0 ? '#DCFCE7' : '#EFF6FF',
+                  border: stats.checkedRooms >= stats.totalRooms && stats.totalRooms > 0 ? '1px solid #BBF7D0' : '1px solid #BFDBFE',
+                  color: stats.checkedRooms >= stats.totalRooms && stats.totalRooms > 0 ? '#166534' : '#1D4ED8',
+                  padding: '7px 13px', borderRadius: 999, fontSize: '0.8rem', fontWeight: 800,
+                }}
+              >
+                {stats.checkedRooms >= stats.totalRooms && stats.totalRooms > 0
+                  ? `✅ ทุกห้องเรียนเช็คชื่อครบแล้ว (${stats.checkedRooms}/${stats.totalRooms} ห้อง)`
+                  : `📊 วันนี้เช็คชื่อแล้ว ${stats.checkedRooms}/${stats.totalRooms} ห้อง → ดูแดชบอร์ดผู้บริหาร`}
+              </Link>
+            </div>
+          ) : null}
+        </div>
+      )}
 
       {/* Smart Apps Grid Card with Search, Category Filter & Pinning */}
       <div style={{
@@ -503,20 +673,20 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', fontWeight: 800, marginBottom: 6 }}>
                 <span style={{ color: '#2563EB' }}>👦 นักเรียนชาย</span>
-                <span>{stats.male} คน ({((stats.male / stats.total) * 100).toFixed(1)}%)</span>
+                <span>{stats.male} คน ({malePct.toFixed(1)}%)</span>
               </div>
               <div style={{ height: 14, background: '#E2E8F0', borderRadius: 999, overflow: 'hidden' }}>
-                <div style={{ width: `${(stats.male / stats.total) * 100}%`, height: '100%', background: '#3B82F6', borderRadius: 999 }} />
+                <div style={{ width: `${malePct}%`, height: '100%', background: '#3B82F6', borderRadius: 999 }} />
               </div>
             </div>
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', fontWeight: 800, marginBottom: 6 }}>
                 <span style={{ color: '#DB2777' }}>👧 นักเรียนหญิง</span>
-                <span>{stats.female} คน ({((stats.female / stats.total) * 100).toFixed(1)}%)</span>
+                <span>{stats.female} คน ({femalePct.toFixed(1)}%)</span>
               </div>
               <div style={{ height: 14, background: '#E2E8F0', borderRadius: 999, overflow: 'hidden' }}>
-                <div style={{ width: `${(stats.female / stats.total) * 100}%`, height: '100%', background: '#EC4899', borderRadius: 999 }} />
+                <div style={{ width: `${femalePct}%`, height: '100%', background: '#EC4899', borderRadius: 999 }} />
               </div>
             </div>
           </div>
@@ -623,7 +793,7 @@ function DashboardView({ userName, role }: { userName: string; role: Role }) {
             ))}
           </div>
           <div style={{ textAlign: 'center', fontSize: '0.74rem', color: '#64748B', fontWeight: 700, marginTop: 10 }}>
-            รวมนักเรียนทั้งสิ้น {stats.total} คน (11 ชั้นเรียน)
+            รวมนักเรียนทั้งสิ้น {stats.total} คน ({stats.totalRooms} ชั้นเรียน)
           </div>
         </div>
       </div>

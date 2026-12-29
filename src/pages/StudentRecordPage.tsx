@@ -10,9 +10,16 @@ import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
 import { useAcademicData } from '../utils/academicStorage';
-import { scoreScheme, type ClassAcademicData, type StudentSubjectScore } from '../data/academicData';
-import { findStudentInYear, gpaOf, yearRows, yearsBack, type SubjectRow } from '../utils/studentRecord';
-import { activityOverall, itemsLevel, LEVEL_LABELS } from '../utils/assessment';
+import {
+  INITIAL_ACADEMIC_DATA,
+  calculateStudentGPA,
+  scoreScheme,
+  type AcademicStudentRecord,
+  type ClassAcademicData,
+  type StudentSubjectScore,
+} from '../data/academicData';
+import { findStudentInYear, yearRows, yearsBack, type SubjectRow } from '../utils/studentRecord';
+import { activityOverall } from '../utils/assessment';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTd, officialTdLeft, officialTh, SHADE } from '../components/print/officialStyles';
 import { useStaffScope } from '../utils/staffScope';
@@ -21,6 +28,24 @@ import type { Role } from '../utils/teacherAuth';
 const YEARS_TO_LOOK_BACK = 6; // ม.3 has at most 9 school years here; 6 covers ป.1 -> ป.6 / ม.1 -> ม.3
 
 type SavedYear = Record<string, Record<string, Record<string, StudentSubjectScore>>>;
+
+/** Aligns GPA calculation with calculateStudentGPA(..., true) used in /porpor6 */
+function alignedGpaOf(st: AcademicStudentRecord, rows: SubjectRow[]): { gpa: number | null; credits: number; pending: number } {
+  const info = calculateStudentGPA(st, rows.map(r => r.subject), true);
+  return {
+    gpa: info.totalCredits > 0 ? info.gpa : null,
+    credits: info.totalCredits,
+    pending: info.pendingCount,
+  };
+}
+
+function thaiClassLabel(classId: string, allClasses: ClassAcademicData[]): string {
+  const found = allClasses.find(c => c.classId === classId) || INITIAL_ACADEMIC_DATA.find(c => c.classId === classId);
+  if (found) return found.className;
+  const m = /^([pm])(\d+)$/i.exec(classId);
+  if (m) return `${m[1].toLowerCase() === 'p' ? 'ประถมศึกษาปีที่' : 'มัธยมศึกษาปีที่'} ${m[2]}`;
+  return classId;
+}
 
 export default function StudentRecordPage() {
   const auth = useTeacherAuth();
@@ -76,11 +101,23 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
     );
   }
 
+  const hasTerm2Subjects = cls.level === 'มัธยม' && cls.subjects.some(s => (s.semester || cls.semester) === '2');
+  const term2SubjectCodes = new Set(cls.subjects.filter(s => (s.semester || cls.semester) === '2').map(s => s.code));
+  const term2Started = hasTerm2Subjects && cls.students.some(st =>
+    [...term2SubjectCodes].some(code => st.scores[code] !== undefined)
+  );
+
   const classSummary = cls.students.map(st => {
     const rows = yearRows(cls, st);
-    return { st, t1: gpaOf(rows.filter(r => r.term === '1')), t2: gpaOf(rows.filter(r => r.term === '2')), year: gpaOf(rows) };
+    const t1 = alignedGpaOf(st, rows.filter(r => r.term === '1'));
+    const t2 = alignedGpaOf(st, rows.filter(r => r.term === '2'));
+    const year = alignedGpaOf(st, rows);
+    // Do not count unstarted Term 2 subjects as missing/pending during Term 1
+    const activePending = cls.level === 'ประถม'
+      ? year.pending
+      : t1.pending + (term2Started ? t2.pending : 0);
+    return { st, t1, t2, year, activePending };
   });
-  const hasTerm2Subjects = cls.level === 'มัธยม' && cls.subjects.some(s => (s.semester || cls.semester) === '2');
 
   return (
     <SmartSchoolLayout pageTitle="ผลการเรียนรายบุคคล">
@@ -109,17 +146,18 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
         <section className="no-print" style={card}>
           <h2 style={h2}>สรุปผลการเรียนทั้งปี — {cls.className} ปีการศึกษา {cls.year}</h2>
           <p style={muted}>
-            เกรดเฉลี่ยนับเฉพาะวิชาที่มีผลแล้ว{cls.level === 'ประถม' ? ' (ประถมตัดเกรดเมื่อครบ 2 ภาคเรียน)' : ''} · คลิกชื่อเพื่อดูรายคน
+            เกรดเฉลี่ยคำนวณตามเกณฑ์ ปพ.6 และนับเฉพาะวิชาที่มีผลแล้ว{cls.level === 'ประถม' ? ' (ประถมตัดเกรดเมื่อครบ 2 ภาคเรียน)' : ''} · คลิกชื่อเพื่อดูรายคน
           </p>
           <div style={{ overflowX: 'auto' }}>
             <table style={table}>
               <thead><tr style={{ background: '#F1F5F9' }}>
                 <th style={th}>เลขที่</th><th style={{ ...th, textAlign: 'left' }}>ชื่อ-สกุล</th>
                 {cls.level === 'มัธยม' && <><th style={th}>เกรดเฉลี่ยภาค 1</th><th style={th}>เกรดเฉลี่ยภาค 2</th></>}
-                <th style={th}>เกรดเฉลี่ยทั้งปี</th><th style={th}>วิชาที่ยังรอผล</th>
+                <th style={th}>เกรดเฉลี่ยทั้งปี</th>
+                <th style={th}>{cls.level === 'มัธยม' && !term2Started ? 'วิชาภาค 1 ที่ยังรอผล' : 'วิชาที่ยังรอผล'}</th>
               </tr></thead>
               <tbody>
-                {classSummary.map(({ st, t1, t2, year }) => (
+                {classSummary.map(({ st, t1, t2, year, activePending }) => (
                   <tr key={st.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                     <td style={td}>{st.no}</td>
                     <td style={{ ...td, textAlign: 'left' }}>
@@ -127,84 +165,110 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
                     </td>
                     {cls.level === 'มัธยม' && <><td style={td}>{fmt(t1.gpa)}</td><td style={td}>{hasTerm2Subjects ? fmt(t2.gpa) : '-'}</td></>}
                     <td style={{ ...td, fontWeight: 900 }}>{fmt(year.gpa)}</td>
-                    <td style={{ ...td, color: year.pending ? '#B45309' : '#475569' }}>{year.pending || '-'}</td>
+                    <td style={{ ...td, color: activePending ? '#B45309' : '#475569' }}>{activePending || '-'}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {cls.level === 'มัธยม' && hasTerm2Subjects && !term2Started && (
+            <p style={{ ...muted, marginTop: 10 }}>ภาคเรียนที่ 2 ยังไม่เริ่มบันทึกคะแนน จึงยังไม่นับรวมในช่อง &ldquo;วิชาที่ยังรอผล&rdquo;</p>
+          )}
           {cls.level === 'มัธยม' && !hasTerm2Subjects && (
             <p style={{ ...muted, marginTop: 10 }}>ยังไม่มีรายวิชาภาคเรียนที่ 2 ของชั้นนี้ในระบบ — เมื่อเพิ่มแล้วจะแสดงเกรดเฉลี่ยภาค 2 และทั้งปีอัตโนมัติ</p>
           )}
         </section>
       ) : (
-        <StudentYear cls={cls} studentCode={student.code} hasTerm2Subjects={hasTerm2Subjects} pastYears={pastYears} />
+        <StudentYear
+          cls={cls}
+          allClasses={allClasses}
+          studentCode={student.code}
+          hasTerm2Subjects={hasTerm2Subjects}
+          term2Started={term2Started}
+          pastYears={pastYears}
+        />
       )}
     </SmartSchoolLayout>
   );
 }
 
-function StudentYear({ cls, studentCode, hasTerm2Subjects, pastYears }: {
+function StudentYear({ cls, allClasses, studentCode, hasTerm2Subjects, term2Started, pastYears }: {
   cls: ClassAcademicData;
+  allClasses: ClassAcademicData[];
   studentCode: string;
   hasTerm2Subjects: boolean;
+  term2Started: boolean;
   pastYears: { year: string; saved: SavedYear }[];
 }) {
   const st = cls.students.find(s => s.code === studentCode)!;
   const scheme = scoreScheme(cls.level);
   const rows = yearRows(cls, st);
-  const year = gpaOf(rows);
+  const t1Rows = rows.filter(r => r.term === '1');
+  const t2Rows = rows.filter(r => r.term === '2');
+  const t1Gpa = alignedGpaOf(st, t1Rows);
+  const t2Gpa = alignedGpaOf(st, t2Rows);
+  const year = alignedGpaOf(st, rows);
+  const yearPendingDisplay = cls.level === 'ประถม' ? year.pending : t1Gpa.pending + (term2Started ? t2Gpa.pending : 0);
   const history = pastYears.map(y => ({ year: y.year, found: findStudentInYear(y.saved, studentCode) })).filter(h => h.found);
 
-  const traitLevels = rows.map(r => r.score && (itemsLevel(r.score.traitItems) ?? r.score.traitScore)).filter((x): x is number => typeof x === 'number');
-  const readLevels = rows.map(r => r.score && (itemsLevel(r.score.readItems) ?? r.score.readThinkScore)).filter((x): x is number => typeof x === 'number');
-  const level = (xs: number[]) => (xs.length ? LEVEL_LABELS[Math.min(...xs)] : '-');
-  const activities = activityOverall(st.activities, cls.activities.map(a => a.code)) ?? (st.activities ? 'ยังบันทึกไม่ครบ' : '-');
+  // Align traitResult, readThinkResult, and activities directly with PorPor6
+  const activities = activityOverall(st.activities, cls.activities.map(a => a.code))
+    ?? (st.activities && Object.keys(st.activities).length > 0 ? 'ยังบันทึกไม่ครบ' : (st.activityResult || '-'));
 
-  const termTable = (title: string, list: SubjectRow[], note?: string) => (
-    <>
-      <h4 style={sectionTitle}>{title}</h4>
-      {list.length === 0 ? <p style={{ fontSize: '14pt' }}>{note}</p> : (
-        <table style={{ fontSize: '13pt' }}>
-          <thead><tr>
-            <th style={officialTh}>รหัสวิชา</th><th style={officialTh}>รายวิชา</th><th style={officialTh}>{scheme.weightLabel}</th>
-            {scheme.yearly
-              ? <><th style={officialTh}>ภาค 1 (50)</th><th style={officialTh}>ภาค 2 (50)</th><th style={officialTh}>รวม (100)</th></>
-              : <><th style={officialTh}>ระหว่างเรียน ({scheme.courseworkMax})</th><th style={officialTh}>ปลายภาค ({scheme.finalMax})</th><th style={officialTh}>รวม (100)</th></>}
-            <th style={officialTh}>ผลการเรียน</th><th style={officialTh}>ผลการแก้ตัว</th>
-          </tr></thead>
-          <tbody>
-            {list.map(r => {
-              const sc = r.score;
-              const hasT2 = sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined);
-              return (
-                <tr key={r.subject.code}>
-                  <td style={officialTd}>{r.subject.code}</td>
-                  <td style={officialTdLeft}>{r.subject.name}</td>
-                  <td style={officialTd}>{r.subject.credits}</td>
-                  {scheme.yearly ? <>
-                    <td style={officialTd}>{sc ? sc.coursework + sc.finalExam : ''}</td>
-                    <td style={officialTd}>{hasT2 ? (sc!.term2Coursework ?? 0) + (sc!.term2FinalExam ?? 0) : ''}</td>
-                    <td style={officialTd}>{hasT2 ? sc!.total : ''}</td>
-                  </> : <>
-                    <td style={officialTd}>{sc?.coursework ?? ''}</td>
-                    <td style={officialTd}>{sc?.finalExam ?? ''}</td>
-                    <td style={officialTd}>{sc?.total ?? ''}</td>
-                  </>}
-                  <td style={officialTd}>{sc?.grade || (scheme.yearly ? 'รอภาค 2' : '')}</td>
-                  <td style={officialTd}>{sc?.remedial?.grade ?? ''}</td>
-                </tr>
-              );
-            })}
-            <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
-              <td style={officialTd} colSpan={3}>เกรดเฉลี่ย</td>
-              <td style={officialTd} colSpan={5}>{fmt(gpaOf(list).gpa)}{gpaOf(list).pending ? ` (รอผล ${gpaOf(list).pending} วิชา)` : ''}</td>
-            </tr>
-          </tbody>
-        </table>
-      )}
-    </>
-  );
+  const termTable = (title: string, list: SubjectRow[], opts?: { note?: string; unstarted?: boolean }) => {
+    const gpaStats = alignedGpaOf(st, list);
+    return (
+      <>
+        <h4 style={sectionTitle}>{title}</h4>
+        {list.length === 0 ? <p style={{ fontSize: '14pt' }}>{opts?.note}</p> : (
+          <table style={{ fontSize: '13pt' }}>
+            <thead><tr>
+              <th style={officialTh}>รหัสวิชา</th><th style={officialTh}>รายวิชา</th><th style={officialTh}>{scheme.weightLabel}</th>
+              {scheme.yearly
+                ? <><th style={officialTh}>ภาค 1 (50)</th><th style={officialTh}>ภาค 2 (50)</th><th style={officialTh}>รวม (100)</th></>
+                : <><th style={officialTh}>ระหว่างเรียน ({scheme.courseworkMax})</th><th style={officialTh}>ปลายภาค ({scheme.finalMax})</th><th style={officialTh}>รวม (100)</th></>}
+              <th style={officialTh}>ผลการเรียน</th><th style={officialTh}>ผลการแก้ตัว</th>
+            </tr></thead>
+            <tbody>
+              {list.map(r => {
+                const sc = r.score;
+                const hasT2 = sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined);
+                return (
+                  <tr key={r.subject.code}>
+                    <td style={officialTd}>{r.subject.code}</td>
+                    <td style={officialTdLeft}>{r.subject.name}</td>
+                    <td style={officialTd}>{r.subject.credits}</td>
+                    {scheme.yearly ? <>
+                      <td style={officialTd}>{sc ? sc.coursework + sc.finalExam : ''}</td>
+                      <td style={officialTd}>{hasT2 ? (sc!.term2Coursework ?? 0) + (sc!.term2FinalExam ?? 0) : ''}</td>
+                      <td style={officialTd}>{hasT2 ? sc!.total : ''}</td>
+                    </> : <>
+                      <td style={officialTd}>{sc?.coursework ?? ''}</td>
+                      <td style={officialTd}>{sc?.finalExam ?? ''}</td>
+                      <td style={officialTd}>{sc?.total ?? ''}</td>
+                    </>}
+                    <td style={officialTd}>{sc?.grade || (scheme.yearly ? 'รอภาค 2' : '')}</td>
+                    <td style={officialTd}>{sc?.remedial?.grade ?? ''}</td>
+                  </tr>
+                );
+              })}
+              <tr className="shade" style={{ background: SHADE, fontWeight: 700 }}>
+                <td style={officialTd} colSpan={3}>เกรดเฉลี่ย</td>
+                <td style={officialTd} colSpan={5}>
+                  {fmt(gpaStats.gpa)}
+                  {opts?.unstarted
+                    ? ' (ยังไม่เริ่มบันทึกคะแนน)'
+                    : gpaStats.pending
+                      ? ` (รอผล ${gpaStats.pending} วิชา)`
+                      : ''}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+      </>
+    );
+  };
 
   return (
     <OfficialDocument style={paper}>
@@ -216,16 +280,25 @@ function StudentYear({ cls, studentCode, hasTerm2Subjects, pastYears }: {
       {scheme.yearly
         ? termTable('ผลการเรียนทั้งปี (ภาคเรียนที่ 1 และ 2)', rows)
         : <>
-          {termTable('ภาคเรียนที่ 1', rows.filter(r => r.term === '1'))}
-          {termTable('ภาคเรียนที่ 2', rows.filter(r => r.term === '2'), hasTerm2Subjects ? '' : 'ยังไม่มีรายวิชาภาคเรียนที่ 2 ในระบบ')}
+          {termTable('ภาคเรียนที่ 1', t1Rows)}
+          {termTable('ภาคเรียนที่ 2', t2Rows, {
+            note: hasTerm2Subjects ? '' : 'ยังไม่มีรายวิชาภาคเรียนที่ 2 ในระบบ',
+            unstarted: !term2Started,
+          })}
         </>}
 
       <h4 style={sectionTitle}>สรุปทั้งปี</h4>
       <table style={{ fontSize: '13pt' }}>
         <tbody>
-          <tr><td style={officialTdLeft}>เกรดเฉลี่ยทั้งปี</td><td style={officialTd}>{fmt(year.gpa)}{year.pending ? ` (รอผล ${year.pending} วิชา)` : ''}</td></tr>
-          <tr><td style={officialTdLeft}>คุณลักษณะอันพึงประสงค์ (ระดับต่ำสุดของทุกวิชา)</td><td style={officialTd}>{level(traitLevels)}</td></tr>
-          <tr><td style={officialTdLeft}>การอ่าน คิด วิเคราะห์ และเขียน (ระดับต่ำสุดของทุกวิชา)</td><td style={officialTd}>{level(readLevels)}</td></tr>
+          <tr>
+            <td style={officialTdLeft}>เกรดเฉลี่ยทั้งปี</td>
+            <td style={officialTd}>
+              {fmt(year.gpa)}
+              {yearPendingDisplay ? ` (รอผล ${yearPendingDisplay} วิชา)` : ''}
+            </td>
+          </tr>
+          <tr><td style={officialTdLeft}>คุณลักษณะอันพึงประสงค์ (ผลประเมิน ปพ.6)</td><td style={officialTd}>{st.traitResult || '-'}</td></tr>
+          <tr><td style={officialTdLeft}>การอ่าน คิด วิเคราะห์ และเขียน (ผลประเมิน ปพ.6)</td><td style={officialTd}>{st.readThinkResult || '-'}</td></tr>
           <tr><td style={officialTdLeft}>กิจกรรมพัฒนาผู้เรียน</td><td style={officialTd}>{activities}</td></tr>
         </tbody>
       </table>
@@ -235,7 +308,9 @@ function StudentYear({ cls, studentCode, hasTerm2Subjects, pastYears }: {
         <p style={{ fontSize: '14pt' }}>ยังไม่มีผลการเรียนปีก่อนหน้าในระบบ (ระบบเริ่มเก็บปีการศึกษา {cls.year})</p>
       ) : history.map(h => (
         <div key={h.year} style={{ marginBottom: 8 }}>
-          <div style={{ fontSize: '14pt', fontWeight: 700 }}>ปีการศึกษา {h.year} (ชั้น {h.found!.classId})</div>
+          <div style={{ fontSize: '14pt', fontWeight: 700 }}>
+            ปีการศึกษา {h.year} (ชั้น{thaiClassLabel(h.found!.classId, allClasses)})
+          </div>
           <table style={{ fontSize: '13pt' }}>
             <thead><tr><th style={officialTh}>รหัสวิชา</th><th style={officialTh}>คะแนนรวม</th><th style={officialTh}>ผลการเรียน</th></tr></thead>
             <tbody>

@@ -153,14 +153,16 @@ export default function TimetablePage() {
                 {`SMART TIMETABLE & SUBSTITUTE STUDIO (ครู: ${teacherAuth.name})`}
               </div>
               <h2 style={{ margin: '2px 0 0', fontSize: '1.3rem', fontWeight: 900 }}>
-                {editMode
+                {canEditTimetable && editMode
                   ? 'ระบบจัดตารางสอน & จัดครูสอนแทนอัจฉริยะ'
                   : `ตารางเรียนและตารางสอน · ${SCHOOL_NAME}`}
               </h2>
               <div style={{ fontSize: '0.82rem', color: 'rgba(255,255,255,0.8)', marginTop: 2 }}>
-                {editMode
+                {canEditTimetable && editMode
                   ? 'คลิกช่องคาบเรียนเพื่อแก้ไข · สลับคาบเรียน 2 คลิก · จัดครูสอนแทนอัตโนมัติ'
-                  : 'โหมดแสดงผลสำหรับนักเรียนและบุคคลทั่วไป (ดูอย่างเดียว)'}
+                  : canEditTimetable
+                    ? 'โหมดดูข้อมูล (คลิก "เปิดโหมดแก้ไข & จัดสอนแทน" ด้านขวาเพื่อแก้ไขตาราง)'
+                    : 'โหมดดูตารางสอนสำหรับครู (ดูอย่างเดียว · แก้ไขตารางและจัดสอนแทนได้เฉพาะผู้ดูแลระบบ)'}
               </div>
             </div>
           </div>
