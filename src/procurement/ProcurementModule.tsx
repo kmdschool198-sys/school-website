@@ -467,6 +467,37 @@ export default function ProcurementModule({
 
   const myEmail = (currentUser.email || '').trim().toLowerCase();
 
+  const canViewIdCardFor = useCallback(
+    (r: ProcurementRecord): boolean => {
+      if (canManage) return true;
+      const owner = (r.createdByEmail || '').trim().toLowerCase();
+      return !!myEmail && owner === myEmail;
+    },
+    [canManage, myEmail],
+  );
+
+  // โหลดสำเนาบัตรประชาชนจาก subcollection /private/id_card เฉพาะเจ้าของชุดเอกสารหรือเจ้าหน้าที่พัสดุ
+  const [privateIdCards, setPrivateIdCards] = useState<Record<string, string>>({});
+  const openRecordId = view.kind === 'print' ? view.recordId : view.kind === 'wizard' ? view.draft.id : '';
+  useEffect(() => {
+    if (!openRecordId) return;
+    const rec = records.find((x) => x.id === openRecordId);
+    if (!rec || !canViewIdCardFor(rec) || rec.idCardImage || openRecordId in privateIdCards) return;
+    let cancelled = false;
+    void store.loadPrivateIdCard(openRecordId).then((img) => {
+      if (cancelled) return;
+      setPrivateIdCards((prev) => ({ ...prev, [openRecordId]: img }));
+      if (img) {
+        setView((curr) =>
+          curr.kind === 'wizard' && curr.draft.id === openRecordId && !curr.draft.idCardImage
+            ? { ...curr, draft: { ...curr.draft, idCardImage: img } }
+            : curr,
+        );
+      }
+    });
+    return () => { cancelled = true; };
+  }, [openRecordId, records, canViewIdCardFor, privateIdCards, store]);
+
   const canEditRecord = useCallback(
     (r: ProcurementRecord): boolean => {
       if (canManage) return true;
@@ -589,8 +620,8 @@ export default function ProcurementModule({
   };
 
   if (view.kind === 'print') {
-    const record = records.find((r) => r.id === view.recordId);
-    if (!record) {
+    const rawRecord = records.find((r) => r.id === view.recordId);
+    if (!rawRecord) {
       return (
         <div className="flex min-h-[320px] flex-col items-center justify-center gap-4 rounded-2xl bg-slate-50 font-sans">
           <p className="text-slate-600">ไม่พบชุดเอกสารนี้ (อาจถูกลบแล้ว)</p>
@@ -598,6 +629,9 @@ export default function ProcurementModule({
         </div>
       );
     }
+    const allowIdCard = canViewIdCardFor(rawRecord);
+    const hydratedIdCard = allowIdCard ? (rawRecord.idCardImage || privateIdCards[rawRecord.id] || '') : '';
+    const record: ProcurementRecord = { ...rawRecord, idCardImage: hydratedIdCard };
     return (
       <DocumentPrintView
         record={record}
@@ -608,6 +642,7 @@ export default function ProcurementModule({
         activitySpent={activitySpentFor(record, records)}
         initialStage={view.stage}
         canEdit={canEditRecord(record)}
+        canViewIdCard={allowIdCard}
         onChange={(r) => {
           void saveRecord(r);
         }}
@@ -1227,7 +1262,7 @@ function VendorsTab({ vendors, setVendors, records, canManage }: { vendors: Vend
     <Card
       title="ฐานข้อมูลผู้ขาย / ผู้รับจ้าง"
       icon={<Store size={18} className="text-teal-700" />}
-      actions={<Button variant="primary" icon={<Plus size={16} />} onClick={() => setEditing(emptyVendor())}>เพิ่มผู้ขาย/ผู้รับจ้าง</Button>}
+      actions={canManage ? <Button variant="primary" icon={<Plus size={16} />} onClick={() => setEditing(emptyVendor())}>เพิ่มผู้ขาย/ผู้รับจ้าง</Button> : undefined}
     >
       {vendors.length === 0 ? (
         <EmptyState title="ยังไม่มีผู้ขาย/ผู้รับจ้าง" text="บันทึกครั้งเดียว ใช้ซ้ำได้ทุกชุดเอกสาร ทั้งที่อยู่ เลขผู้เสียภาษี และบัญชีธนาคาร" />
@@ -1846,7 +1881,7 @@ function StepGeneral({ r, set, setR, projects, setProjects, records, canManage, 
                         ? 'STANDARD'
                         : 'SCHOOL_WRITTEN';
                     const nextReportRecipient =
-                      t === 'ADVANCE_BUY' ? 'DIRECTOR' : 'HEAD_OFFICER';
+                      t === 'BUY' ? 'HEAD_OFFICER' : 'DIRECTOR';
                     return {
                       ...x,
                       type: t,
@@ -2242,7 +2277,7 @@ function StepVendor({ r, set, vendors, setVendors, canManage }: StepProps & { ve
       <Card
         title={terms.party}
         icon={<Store size={18} className="text-teal-700" />}
-        actions={<Button icon={<Plus size={16} />} onClick={() => setAdding({ ...emptyVendor(), kind: r.type === 'BUY' ? 'SHOP' : 'PERSON' })}>เพิ่มใหม่</Button>}
+        actions={canManage ? <Button icon={<Plus size={16} />} onClick={() => setAdding({ ...emptyVendor(), kind: r.type === 'BUY' ? 'SHOP' : 'PERSON' })}>เพิ่มใหม่</Button> : undefined}
       >
         {vendors.length === 0 ? (
           <p className="text-sm text-slate-500">ยังไม่มีข้อมูล{terms.party} — กด “เพิ่มใหม่”</p>

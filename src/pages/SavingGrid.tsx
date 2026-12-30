@@ -6,6 +6,7 @@ import { sameStudent } from '../utils/studentKey';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { ChevronLeft, LogOut, Download, ClipboardPaste, Printer, Sparkles } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import QuickDate from '../components/QuickDate';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
@@ -72,7 +73,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     });
   };
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'log_saving'),
       snap => {
@@ -86,23 +89,22 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดข้อมูลออมเงินไม่สำเร็จ: ' + (err?.message || err));
       }
     );
-  }, []);
+  }, [firestoreAuthed]);
 
-  // Fix C4: immediately sync classId whenever roster finishes loading or classId becomes stale
+  // Fix C4: wait for cloud roster before defaulting classId so ?classId=<cloudId> never snaps to อ.2/1
   useEffect(() => {
-    if (availableClasses.length === 0) return;
+    if (!rosterLoaded || availableClasses.length === 0) return;
     if (classId && availableClasses.some(c => c.id === classId)) return;
     if (paramClassId && availableClasses.some(c => c.id === paramClassId)) {
       setClassId(paramClassId);
     } else {
       setClassId(availableClasses[0].id);
     }
-  }, [availableClasses, classId, paramClassId]);
+  }, [rosterLoaded, availableClasses, classId, paramClassId]);
 
   // Read-only subscribe to selected class & date's attendance doc to flag absent/leave students
   useEffect(() => {
-    if (!rosterLoaded || !classId || !ISO_DATE_RE.test(date)) {
-      setAttRecords({});
+    if (!firestoreAuthed || !rosterLoaded || !classId || !ISO_DATE_RE.test(date)) {
       return;
     }
     return onSnapshot(
@@ -115,7 +117,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         setAttRecords({});
       },
     );
-  }, [rosterLoaded, classId, date]);
+  }, [firestoreAuthed, rosterLoaded, classId, date]);
 
   const current = availableClasses.find(c => c.id === classId);
   const students = useMemo(() => current?.students || [], [current]);
@@ -203,17 +205,31 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     }
   };
 
-  const updateAmount = async (s: Student, amount: number | undefined) => {
+  // Check if changing today's deposit by `delta` (negative) would make current or any later withdrawal balance go negative
+  const wouldOverdrawAfterChange = (s: Student, delta: number): boolean => {
+    if (delta >= 0) return false;
+    if (balanceOf(s, null) + delta < 0) return true;
+    return withdrawalsOf(s).some(w => !!w.date && w.date >= date && balanceOf(s, w.date) + delta < 0);
+  };
+
+  const updateAmount = async (s: Student, amount: number | undefined): Promise<boolean> => {
     if (!canWrite || !current) {
       toast.info('กำลังโหลดข้อมูลออมเงิน กรุณารอสักครู่');
-      return;
+      return false;
     }
-    if (busyRef.current.has(s.id)) return;
+    if (busyRef.current.has(s.id)) return false;
     if (amount !== undefined && (!Number.isFinite(amount) || Number.isNaN(amount) || amount < 0)) {
       toast.warn('จำนวนเงินต้องมากกว่า 0');
-      return;
+      return false;
     }
     const existingList = todayDepositsOf(s);
+    const prevTodayAmt = existingList.reduce((sum, l) => sum + depositAmount(l), 0);
+    const nextAmt = amount ?? 0;
+    const delta = nextAmt - prevTodayAmt;
+    if (wouldOverdrawAfterChange(s, delta)) {
+      toast.warn(`ลด/ลบยอดฝากของ ${s.name} ไม่ได้ เพราะมีการถอนเงินไปแล้ว (จะทำให้ยอดคงเหลือติดลบ)`);
+      return false;
+    }
     const primary = existingList[0];
     const extras = existingList.slice(1);
     const id = primary?.id || `sv_${classId}_${date}_${s.id}`;
@@ -230,7 +246,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           }
           setSavedAt(new Date());
         }
-        return;
+        return true;
       }
       const payload = {
         id, classLabel: current.label, studentId: s.id, studentCode: s.code || s.id,
@@ -246,8 +262,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         await setDoc(doc(db, 'log_saving', id), payload);
       }
       setSavedAt(new Date());
+      return true;
     } catch (e: unknown) {
       toast.error('บันทึกไม่สำเร็จ: ' + errMsg(e));
+      return false;
     } finally {
       setStudentBusy(s.id, false);
     }
@@ -260,18 +278,40 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       return;
     }
     if (amount === 0) {
-      const toDelete = students.flatMap(s => todayDepositsOf(s));
+      const blockedNames: string[] = [];
+      const toDelete: LogEntry[] = [];
+      students.forEach(s => {
+        const entries = todayDepositsOf(s);
+        if (entries.length === 0) return;
+        const sumAmt = entries.reduce((acc, e) => acc + depositAmount(e), 0);
+        if (wouldOverdrawAfterChange(s, -sumAmt)) {
+          blockedNames.push(s.name);
+        } else {
+          toDelete.push(...entries);
+        }
+      });
       if (toDelete.length === 0) {
-        toast.info('ยังไม่มีรายการออมของวันนี้ให้ล้าง');
+        toast.warn(
+          blockedNames.length > 0
+            ? `ล้างยอดวันนี้ไม่ได้ เพราะมีนักเรียนที่ถอนเงินไปแล้ว (${blockedNames.length} คน)`
+            : 'ยังไม่มีรายการออมของวันนี้ให้ล้าง',
+        );
         return;
       }
-      if (!confirm(`ล้างยอดออมวันนี้ของชั้น ${current.label} ทั้งหมด (${toDelete.length} รายการ)?`)) return;
+      const skipMsg = blockedNames.length > 0
+        ? `\n\n⚠️ จะข้าม ${blockedNames.length} คนที่มีการถอนเงินไปแล้วเพื่อไม่ให้ยอดคงเหลือติดลบ`
+        : '';
+      if (!confirm(`ล้างยอดออมวันนี้ของชั้น ${current.label} (${toDelete.length} รายการ)?${skipMsg}`)) return;
       const batch = writeBatch(db);
       toDelete.forEach(entry => batch.delete(doc(db, 'log_saving', entry.id)));
       try {
         await batch.commit();
         setSavedAt(new Date());
-        toast.success('ล้างยอดออมวันนี้เรียบร้อย');
+        toast.success(
+          blockedNames.length > 0
+            ? `ล้างยอดออมวันนี้เรียบร้อย (ข้าม ${blockedNames.length} คนที่มีการถอนแล้ว)`
+            : 'ล้างยอดออมวันนี้เรียบร้อย',
+        );
       } catch (err: unknown) {
         toast.error('ล้างยอดไม่สำเร็จ: ' + errMsg(err));
       }
@@ -479,6 +519,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
           let monthSum = 0;
           days.forEach(d => {
             const dateStr = `${month}-${String(d).padStart(2, '0')}`;
+            if (dateStr > date) {
+              row.push('-');
+              return;
+            }
             const amt = logs
               .filter(l => matchesInClass(l, s, classItem.label) && l.date === dateStr && !isWithdrawal(l))
               .reduce((sum, l) => sum + depositAmount(l), 0);
@@ -715,20 +759,24 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                             type="number"
                             min={0}
                             step={1}
-                            key={`amt_${s.id}_${hasTodayDeposit ? curAmt : ''}`}
+                            key={`amt_${classId}_${date}_${s.id}_${hasTodayDeposit ? curAmt : ''}`}
                             defaultValue={hasTodayDeposit ? curAmt : ''}
                             disabled={isBusy}
                             onPaste={ev => handleDirectPaste(ev, i)}
                             onBlur={ev => {
-                              const raw = ev.target.value.trim();
+                              const target = ev.currentTarget;
+                              const prevDisplay = hasTodayDeposit ? String(curAmt) : '';
+                              const raw = target.value.trim();
                               const nextVal = raw === '' ? undefined : Number(raw);
                               if (nextVal !== undefined && (!Number.isFinite(nextVal) || Number.isNaN(nextVal) || nextVal < 0)) {
                                 toast.warn('จำนวนเงินต้องมากกว่า 0');
-                                ev.target.value = hasTodayDeposit ? String(curAmt) : '';
+                                target.value = prevDisplay;
                                 return;
                               }
                               if ((nextVal ?? 0) === curAmt) return;
-                              updateAmount(s, nextVal);
+                              void updateAmount(s, nextVal).then(ok => {
+                                if (!ok && target) target.value = prevDisplay;
+                              });
                             }}
                             placeholder="0"
                             title="สามารถกด Ctrl+V เพื่อวางยอดเงินจาก Excel ได้"
@@ -856,7 +904,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                   <td style={officialTd}>{curAmt > 0 ? curAmt.toLocaleString('th-TH') : '-'}</td>
                   <td style={officialTd}>{mBal > 0 ? mBal.toLocaleString('th-TH') : '-'}</td>
                   <td style={officialTd}>{monthWithdrawnOf(s) > 0 ? monthWithdrawnOf(s).toLocaleString('th-TH') : '-'}</td>
-                  <td style={{ ...officialTd, fontWeight: 700 }}>{bal > 0 ? bal.toLocaleString('th-TH') : '-'}</td>
+                  <td style={{ ...officialTd, fontWeight: 700 }}>{bal !== 0 ? bal.toLocaleString('th-TH') : '-'}</td>
                 </tr>
               );
             })}

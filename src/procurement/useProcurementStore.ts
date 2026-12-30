@@ -8,9 +8,11 @@
 // ============================================================================
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { collection, deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { usePersonnel } from '../utils/usePersonnel';
+import { normalizePersonName } from '../utils/staffScope';
 import {
   DEFAULT_SCHOOL_CONFIG,
   type Person,
@@ -63,6 +65,7 @@ export interface ProcurementStore {
   firestoreWarning: string;
   saveConfig: (next: SchoolConfig) => Promise<void>;
   saveRecord: (record: ProcurementRecord) => Promise<ProcurementRecord>;
+  loadPrivateIdCard: (recordId: string) => Promise<string>;
   deleteRecord: (id: string) => Promise<void>;
   saveProject: (project: Project) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
@@ -121,16 +124,17 @@ export function useProcurementStore(
     loadedFlagsRef.current = loadedFlags;
   }, [loadedFlags]);
 
-  // ผสานรายชื่อครูจากทะเบียนบุคลากร (personnel) เข้ากับ config.teachers โดยไม่ซ้ำ
+  // ผสานรายชื่อครูจากทะเบียนบุคลากร (personnel) เข้ากับ config.teachers โดยไม่ซ้ำ (normalize คำนำหน้า/ช่องว่าง)
   const config = useMemo<SchoolConfig>(() => {
     const base = { ...DEFAULT_SCHOOL_CONFIG, ...rawConfig };
     const seen = new Set<string>();
     const mergedTeachers: Person[] = [];
     const addPerson = (p: Person) => {
-      const key = p.name.trim();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      mergedTeachers.push({ name: key, position: p.position || 'ครู' });
+      const displayName = p.name.trim().replace(/\s+/g, ' ');
+      const normKey = normalizePersonName(displayName);
+      if (!displayName || !normKey || seen.has(normKey)) return;
+      seen.add(normKey);
+      mergedTeachers.push({ name: displayName, position: p.position || 'ครู' });
     };
     for (const p of personnel) {
       if (p.category !== 'support' && p.name) {
@@ -141,7 +145,14 @@ export function useProcurementStore(
     return { ...base, teachers: mergedTeachers };
   }, [rawConfig, personnel]);
 
+  const firestoreAuthed = useFirestoreAuthed();
+
   useEffect(() => {
+    if (!firestoreAuthed) {
+      const done = { config: true, records: true, projects: true, vendors: true };
+      loadedFlagsRef.current = done;
+      return;
+    }
     let alive = true;
     const handleErr = (err: unknown) => {
       if (!alive) return;
@@ -268,9 +279,9 @@ export function useProcurementStore(
       unsubProjects();
       unsubVendors();
     };
-  }, []);
+  }, [firestoreAuthed]);
 
-  const loading = !(loadedFlags.config && loadedFlags.records && loadedFlags.projects && loadedFlags.vendors);
+  const loading = firestoreAuthed && !(loadedFlags.config && loadedFlags.records && loadedFlags.projects && loadedFlags.vendors);
 
   const saveConfig = useCallback(
     async (next: SchoolConfig) => {
@@ -280,29 +291,46 @@ export function useProcurementStore(
       }
       const prev = rawConfigRef.current;
       const clean = stripUndefined(next);
-      rawConfigRef.current = clean;
-      setRawConfig(clean);
+      // คงค่า officerEmails เดิมไว้ใน state ท้องถิ่นเมื่อเจ้าหน้าที่พัสดุบันทึก (ไม่ได้แก้ officerEmails) เพื่อไม่ให้หลุดสิทธิ์ชั่วคราว
+      const localMerged: SchoolConfig =
+        'officerEmails' in clean
+          ? clean
+          : { ...clean, ...(prev.officerEmails !== undefined ? { officerEmails: prev.officerEmails } : {}) };
+      rawConfigRef.current = localMerged;
+      setRawConfig(localMerged);
       try {
-        void setDoc(doc(db, 'config', 'procurement_settings'), clean, { merge: true }).catch((err) => {
-          console.error('saveConfig error', err);
-          rawConfigRef.current = prev;
-          setRawConfig(prev);
-          reportError('บันทึกการตั้งค่าลงฐานข้อมูลไม่สำเร็จ (ตรวจสอบสิทธิ์แอดมิน/กฎ Firestore)');
-        });
+        await setDoc(doc(db, 'config', 'procurement_settings'), clean, { merge: true });
       } catch (err) {
-        console.error('saveConfig sync error', err);
+        console.error('saveConfig error', err);
         rawConfigRef.current = prev;
         setRawConfig(prev);
-        reportError('บันทึกการตั้งค่าลงฐานข้อมูลไม่สำเร็จ (ข้อมูลไม่ถูกต้อง)');
+        reportError('บันทึกการตั้งค่าลงฐานข้อมูลไม่สำเร็จ (ตรวจสอบสิทธิ์แอดมิน/กฎ Firestore)');
+        throw err;
       }
     },
     [reportError],
   );
 
+  const loadPrivateIdCard = useCallback(async (recordId: string): Promise<string> => {
+    try {
+      const snap = await getDoc(doc(db, 'procurement_records', recordId, 'private', 'id_card'));
+      if (snap.exists()) {
+        const img = (snap.data() as { image?: string }).image;
+        return typeof img === 'string' ? img : '';
+      }
+    } catch {
+      // ผู้ใช้ที่ไม่มีสิทธิ์อ่าน subcollection /private จะได้รับค่าว่างตามกฎ Firestore
+    }
+    return '';
+  }, []);
+
   const saveRecord = useCallback(
     async (record: ProcurementRecord): Promise<ProcurementRecord> => {
       const next: ProcurementRecord = stripUndefined({ ...record, updatedAt: new Date().toISOString() });
-      const size = estimateBytes(next);
+      const privateIdCard = next.idCardImage || '';
+      // แยกสำเนาบัตร ปชช. ออกจากเอกสารหลัก (เก็บใน /private/id_card) เพื่อไม่ให้ครูท่านอื่นดึง base64 ผ่าน onSnapshot ได้
+      const publicDoc: ProcurementRecord = { ...next, idCardImage: '' };
+      const size = estimateBytes(publicDoc);
       if (size > MAX_DOC_BYTES) {
         reportError(`ไฟล์แนบในชุดเอกสารนี้ใหญ่เกินขีดจำกัดฐานข้อมูล (${Math.round(size / 1024)} KB / 950 KB) กรุณาลดจำนวนภาพ`);
         throw new Error('Document exceeds Firestore 1 MiB size limit');
@@ -314,17 +342,20 @@ export function useProcurementStore(
       recordsRef.current = updated;
       setRecords(updated);
       try {
-        void setDoc(doc(db, 'procurement_records', next.id), next).catch((err) => {
-          console.error('saveRecord error', err);
-          recordsRef.current = prev;
-          setRecords(prev);
-          reportError('บันทึกชุดเอกสารลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
-        });
+        await setDoc(doc(db, 'procurement_records', next.id), publicDoc);
+        if (privateIdCard) {
+          await setDoc(doc(db, 'procurement_records', next.id, 'private', 'id_card'), {
+            image: privateIdCard,
+            updatedAt: next.updatedAt,
+          });
+        } else {
+          await deleteDoc(doc(db, 'procurement_records', next.id, 'private', 'id_card')).catch(() => {});
+        }
       } catch (err) {
-        console.error('saveRecord sync error', err);
+        console.error('saveRecord error', err);
         recordsRef.current = prev;
         setRecords(prev);
-        reportError('บันทึกชุดเอกสารลงฐานข้อมูลไม่สำเร็จ (พบข้อมูลที่ไม่รองรับ)');
+        reportError('บันทึกชุดเอกสารลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
         throw err;
       }
       return next;
@@ -339,17 +370,14 @@ export function useProcurementStore(
       recordsRef.current = updated;
       setRecords(updated);
       try {
-        void deleteDoc(doc(db, 'procurement_records', id)).catch((err) => {
-          console.error('deleteRecord error', err);
-          recordsRef.current = prev;
-          setRecords(prev);
-          reportError('ลบชุดเอกสารจากฐานข้อมูลไม่สำเร็จ');
-        });
+        await deleteDoc(doc(db, 'procurement_records', id, 'private', 'id_card')).catch(() => {});
+        await deleteDoc(doc(db, 'procurement_records', id));
       } catch (err) {
-        console.error('deleteRecord sync error', err);
+        console.error('deleteRecord error', err);
         recordsRef.current = prev;
         setRecords(prev);
         reportError('ลบชุดเอกสารจากฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -365,17 +393,13 @@ export function useProcurementStore(
       projectsRef.current = updated;
       setProjects(updated);
       try {
-        void setDoc(doc(db, 'procurement_projects', clean.id), clean).catch((err) => {
-          console.error('saveProject error', err);
-          projectsRef.current = prev;
-          setProjects(prev);
-          reportError('บันทึกโครงการลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'procurement_projects', clean.id), clean);
       } catch (err) {
-        console.error('saveProject sync error', err);
+        console.error('saveProject error', err);
         projectsRef.current = prev;
         setProjects(prev);
         reportError('บันทึกโครงการลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -388,17 +412,13 @@ export function useProcurementStore(
       projectsRef.current = updated;
       setProjects(updated);
       try {
-        void deleteDoc(doc(db, 'procurement_projects', id)).catch((err) => {
-          console.error('deleteProject error', err);
-          projectsRef.current = prev;
-          setProjects(prev);
-          reportError('ลบโครงการจากฐานข้อมูลไม่สำเร็จ');
-        });
+        await deleteDoc(doc(db, 'procurement_projects', id));
       } catch (err) {
-        console.error('deleteProject sync error', err);
+        console.error('deleteProject error', err);
         projectsRef.current = prev;
         setProjects(prev);
         reportError('ลบโครงการจากฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -414,17 +434,13 @@ export function useProcurementStore(
       vendorsRef.current = updated;
       setVendors(updated);
       try {
-        void setDoc(doc(db, 'procurement_vendors', clean.id), clean).catch((err) => {
-          console.error('saveVendor error', err);
-          vendorsRef.current = prev;
-          setVendors(prev);
-          reportError('บันทึกข้อมูลผู้ขายลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'procurement_vendors', clean.id), clean);
       } catch (err) {
-        console.error('saveVendor sync error', err);
+        console.error('saveVendor error', err);
         vendorsRef.current = prev;
         setVendors(prev);
         reportError('บันทึกข้อมูลผู้ขายลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -437,17 +453,13 @@ export function useProcurementStore(
       vendorsRef.current = updated;
       setVendors(updated);
       try {
-        void deleteDoc(doc(db, 'procurement_vendors', id)).catch((err) => {
-          console.error('deleteVendor error', err);
-          vendorsRef.current = prev;
-          setVendors(prev);
-          reportError('ลบข้อมูลผู้ขายจากฐานข้อมูลไม่สำเร็จ');
-        });
+        await deleteDoc(doc(db, 'procurement_vendors', id));
       } catch (err) {
-        console.error('deleteVendor sync error', err);
+        console.error('deleteVendor error', err);
         vendorsRef.current = prev;
         setVendors(prev);
         reportError('ลบข้อมูลผู้ขายจากฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -474,6 +486,7 @@ export function useProcurementStore(
     firestoreWarning,
     saveConfig,
     saveRecord,
+    loadPrivateIdCard,
     deleteRecord,
     saveProject,
     deleteProject,

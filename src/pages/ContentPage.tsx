@@ -19,7 +19,6 @@ import NewsModal, { type NewsItem } from '../components/NewsModal';
 import FacebookPostCard from '../components/FacebookPostCard';
 import { DEFAULT_STUDENTS } from '../data/defaultStudents';
 import { OFFICIAL_PERSONNEL, toPersonnelDoc } from '../data/personnelRoster';
-import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { BUILDINGS, STATUS_COLOR, CATEGORY_ICON } from '../data/buildings';
 import Building3D from '../components/Building3D';
 import CampusMap from '../components/CampusMap';
@@ -115,13 +114,14 @@ function LoadingState({ text }: { text: string }) {
 function ContentPage() {
   const { slug } = useParams<{ slug: string }>();
   const activeSlug = slug || '';
-  const { classes: unifiedRosters } = useSchoolRoster();
   const [firePersonnel, setFirePersonnel] = useState<any[]>(() =>
     OFFICIAL_PERSONNEL.map((p, i) => ({ id: `off_${i}`, ...toPersonnelDoc(p, i + 1) }))
   );
   const [personnelLoading, setPersonnelLoading] = useState(false);
-  const [firebasePosts, setFirebasePosts] = useState<any[]>([]);
-  const [postsLoading, setPostsLoading] = useState(false);
+  const [postsState, setPostsState] = useState<{ slug: string; items: any[] }>({ slug: '', items: [] });
+  const usesPostList = activeSlug === 'pr-news' || activeSlug === 'e-newsletter' || activeSlug === 'school-awards' || activeSlug === 'gallery';
+  const firebasePosts = postsState.slug === activeSlug ? postsState.items : [];
+  const postsLoading = usesPostList && postsState.slug !== activeSlug;
   const [studentsData, setStudentsData] = useState<{ title?: string; subtitle?: string; rows: any[] } | null>(null);
   const [dynamicPage, setDynamicPage] = useState<{ title?: string, content?: string, bannerUrl?: string, blocks?: any[] } | null>(null);
   const [activePost, setActivePost] = useState<NewsItem | null>(null);
@@ -133,10 +133,6 @@ function ContentPage() {
     let unsubPers: any = null;
     let unsubPage: any = null;
     let unsubStu: any = null;
-    const usesPostList = activeSlug === 'pr-news' || activeSlug === 'e-newsletter' || activeSlug === 'school-awards' || activeSlug === 'gallery';
-
-    setPostsLoading(usesPostList);
-    if (usesPostList) setFirebasePosts([]);
 
     if (activeSlug === 'students') {
       unsubStu = onSnapshot(doc(db, 'config', 'students_count'), snap => {
@@ -170,11 +166,10 @@ function ContentPage() {
         const filtered = results
           .filter(p => p.category === targetCat)
           .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-        setFirebasePosts(filtered);
-        setPostsLoading(false);
+        setPostsState({ slug: activeSlug, items: filtered });
       }, (err) => {
         console.error("Posts snapshot error:", err);
-        setPostsLoading(false);
+        setPostsState({ slug: activeSlug, items: [] });
       });
     }
 
@@ -187,11 +182,10 @@ function ContentPage() {
           const d: any = { id: doc.id, ...doc.data() };
           if (d.albumUrl && d.albumUrl.trim() !== '') results.push(d);
         });
-        setFirebasePosts(results);
-        setPostsLoading(false);
+        setPostsState({ slug: activeSlug, items: results });
       }, (err) => {
         console.error("Gallery snapshot error:", err);
-        setPostsLoading(false);
+        setPostsState({ slug: activeSlug, items: [] });
       });
     }
 
@@ -332,7 +326,7 @@ function ContentPage() {
         const idx = trimmed.indexOf(':');
         let key = trimmed.slice(0, idx).trim();
         const val = trimmed.slice(idx + 1).trim();
-        key = key.replace(/^[0-9]+[\.\)]\s*/, '');
+        key = key.replace(/^[0-9]+[.)]\s*/, '');
         elements.push(
           <div key={i} style={{
             display: 'grid', gridTemplateColumns: 'minmax(160px, 220px) 1fr', gap: '1rem',
@@ -490,22 +484,28 @@ function ContentPage() {
   };
 
   const renderStudentsPage = () => {
-    const sd = DEFAULT_STUDENTS;
-    const rows = unifiedRosters.map(cls => {
-      const configuredRow = studentsData?.rows?.find(
-        (r: any) => r.class === cls.fullClassName || r.class === cls.label
+    const sd = {
+      title: studentsData?.title || DEFAULT_STUDENTS.title,
+      subtitle: studentsData?.subtitle || DEFAULT_STUDENTS.subtitle,
+    };
+    const configuredRows = Array.isArray(studentsData?.rows) && studentsData.rows.length > 0 ? studentsData.rows : null;
+    const rows = DEFAULT_STUDENTS.rows.map(base => {
+      const configuredRow = configuredRows?.find(
+        (r: any) => r.class === base.class || r.class === base.label || r.class === base.shortClass
       );
+      const male = configuredRow ? Number(configuredRow.male) || 0 : base.male;
+      const female = configuredRow ? Number(configuredRow.female) || 0 : base.female;
       return {
-        class: cls.fullClassName,
-        shortLabel: cls.label,
+        class: base.class,
+        shortLabel: base.label,
         teacher:
           (configuredRow?.teacherId && personnelById.get(configuredRow.teacherId)?.name) ||
           configuredRow?.teacher ||
-          cls.homeroomTeacher,
-        male: cls.maleCount,
-        female: cls.femaleCount,
-        total: cls.totalCount,
-        note: configuredRow?.note || '',
+          base.teacher,
+        male,
+        female,
+        total: male + female,
+        note: configuredRow?.note || base.note || '',
       };
     });
     const totalMale = rows.reduce((s, r) => s + r.male, 0);
@@ -1180,6 +1180,9 @@ function ContentPage() {
   };
 
   const renderContent = () => {
+    if (dynamicPage?.blocks && dynamicPage.blocks.length > 0) {
+      return renderBlocks(dynamicPage.blocks);
+    }
     if (activeSlug === 'vision') {
       return renderVisionPage();
     }
@@ -1213,7 +1216,7 @@ function ContentPage() {
                 📅 ตารางเรียนประจำห้องเรียน (ป.1 – ม.3)
               </h2>
               <p style={{ opacity: 0.9, margin: 0, fontSize: '0.92rem' }}>
-                ภาคเรียนที่ 2 ปีการศึกษา 2569 · เลือกระดับชั้นของนักเรียนเพื่อดูตารางเรียนรายสัปดาห์ (โหมดดูข้อมูล)
+                เลือกระดับชั้นของนักเรียนเพื่อดูตารางเรียนรายสัปดาห์ (ข้อมูลอัปเดตจากระบบตารางสอนกลาง · โหมดดูข้อมูล)
               </p>
             </div>
 
@@ -1507,7 +1510,7 @@ function ContentPage() {
 
       {/* Main Content Area */}
       <main className="container content-page-main" style={{ marginTop: '-4rem', paddingBottom: '8rem', position: 'relative', zIndex: 20 }}>
-        <div className="content-page-layout" style={{ display: 'grid', gridTemplateColumns: 'minmax(280px, 320px) 1fr', gap: '3rem', alignItems: 'start' }}>
+        <div className="content-page-layout" style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 300px) minmax(0, 1fr)', gap: '2.5rem', alignItems: 'start' }}>
 
           {/* MWIT Style Sidebar */}
           <aside className="content-page-sidebar" style={{ position: 'sticky', top: '100px' }}>
@@ -1549,7 +1552,7 @@ function ContentPage() {
           </aside>
 
           {/* Premium Content Card */}
-          <section className="content-page-card" style={{ background: 'white', padding: '4rem', borderRadius: '32px', boxShadow: '0 10px 30px rgba(0,0,0,0.02)', border: '1px solid #f1f5f9', minHeight: '600px' }}>
+          <section className="content-page-card" style={{ background: 'white', padding: 'clamp(1.5rem, 3.5vw, 3.5rem)', borderRadius: '32px', boxShadow: '0 10px 30px rgba(0,0,0,0.02)', border: '1px solid #f1f5f9', minHeight: '600px', minWidth: 0, overflowX: 'hidden' }}>
             {/* Dynamic Content */}
             {renderContent()}
           </section>
@@ -1573,6 +1576,7 @@ function ContentPage() {
           }}
         >
           <div
+            data-personnel-modal
             onClick={e => e.stopPropagation()}
             style={{
               background: 'white', borderRadius: 24, maxWidth: 900, width: '100%',

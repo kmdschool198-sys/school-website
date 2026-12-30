@@ -10,6 +10,7 @@ import { useStaffScope } from '../utils/staffScope';
 import { defaultSemesterForDate } from '../data/academicData';
 import { ChevronLeft, Printer } from 'lucide-react';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { toast } from '../components/GlobalToast';
 import { SCHOOL_NAME } from '../config/siteLinks';
@@ -60,7 +61,9 @@ function App({ role, userName }: { role: Role; userName: string }) {
 
   const activeClassId = availableClasses.some(c => c.id === classId) ? classId : (availableClasses[0]?.id || '');
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'log_body_metrics'),
       snap => {
@@ -73,7 +76,7 @@ function App({ role, userName }: { role: Role; userName: string }) {
         toast.error('โหลดข้อมูลน้ำหนัก-ส่วนสูงไม่สำเร็จ: ' + errorMessage(err));
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   const current = availableClasses.find(c => c.id === activeClassId);
   const students = current?.students || [];

@@ -1,14 +1,14 @@
-import { createContext, useContext, useState, useEffect, useMemo, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useState, useEffect, useMemo, type ReactNode } from 'react';
 import { useSchoolRoster, type UnifiedClassRoster } from '../utils/useSchoolRoster';
 import { getCachedRoster, batchSaveClassRoster, getPrintHubCompositeData, type CompositePrintHubData } from '../services/firestoreService';
-import { useSignedIn } from '../utils/useSignedIn';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 
 interface SchoolDataContextType {
   classes: UnifiedClassRoster[];
   totalStudents: number;
   loading: boolean;
   refreshRoster: () => Promise<void>;
-  updateRosterBatch: (nextClasses: any[]) => Promise<boolean>;
+  updateRosterBatch: (nextClasses: unknown[]) => Promise<boolean>;
   getCompositePrintData: (classId: string, date: string) => Promise<CompositePrintHubData>;
 }
 
@@ -17,15 +17,12 @@ const SchoolDataContext = createContext<SchoolDataContextType | undefined>(undef
 export function SchoolDataProvider({ children }: { children: ReactNode }) {
   const { classes: dynamicClasses } = useSchoolRoster();
   const [cachedClasses, setCachedClasses] = useState<UnifiedClassRoster[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const signedIn = useSignedIn();
+  const [fetching, setFetching] = useState<boolean>(false);
+  const signedIn = useFirestoreAuthed();
 
   // Sync with initial cached rosters (staff data: never fetched for a visitor)
   useEffect(() => {
-    if (!signedIn) {
-      setLoading(false);
-      return;
-    }
+    if (!signedIn) return;
     let mounted = true;
     (async () => {
       try {
@@ -34,11 +31,13 @@ export function SchoolDataProvider({ children }: { children: ReactNode }) {
           setCachedClasses(cached);
         }
       } finally {
-        if (mounted) setLoading(false);
+        if (mounted) setFetching(false);
       }
     })();
     return () => { mounted = false; };
   }, [signedIn]);
+
+  const loading = signedIn && fetching;
 
   // Use dynamicClasses as live source, fallback to cached
   const effectiveClasses = useMemo(() => {
@@ -49,27 +48,27 @@ export function SchoolDataProvider({ children }: { children: ReactNode }) {
     return effectiveClasses.reduce((sum, c) => sum + (c.students?.length || 0), 0);
   }, [effectiveClasses]);
 
-  const refreshRoster = async () => {
-    setLoading(true);
+  const refreshRoster = useCallback(async () => {
+    setFetching(true);
     try {
       const fresh = await getCachedRoster(true);
       if (fresh) setCachedClasses(fresh);
     } finally {
-      setLoading(false);
+      setFetching(false);
     }
-  };
+  }, []);
 
-  const updateRosterBatch = async (nextClasses: any[]) => {
-    const success = await batchSaveClassRoster(nextClasses);
+  const updateRosterBatch = useCallback(async (nextClasses: unknown[]) => {
+    const success = await batchSaveClassRoster(nextClasses as UnifiedClassRoster[]);
     if (success) {
       await refreshRoster();
     }
     return success;
-  };
+  }, [refreshRoster]);
 
-  const getCompositePrintData = async (classId: string, date: string) => {
+  const getCompositePrintData = useCallback(async (classId: string, date: string) => {
     return await getPrintHubCompositeData(classId, date);
-  };
+  }, []);
 
   const value = useMemo<SchoolDataContextType>(() => ({
     classes: effectiveClasses,
@@ -78,7 +77,7 @@ export function SchoolDataProvider({ children }: { children: ReactNode }) {
     refreshRoster,
     updateRosterBatch,
     getCompositePrintData,
-  }), [effectiveClasses, totalStudents, loading]);
+  }), [effectiveClasses, totalStudents, loading, refreshRoster, updateRosterBatch, getCompositePrintData]);
 
   return (
     <SchoolDataContext.Provider value={value}>
@@ -87,6 +86,7 @@ export function SchoolDataProvider({ children }: { children: ReactNode }) {
   );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useSchoolData() {
   const context = useContext(SchoolDataContext);
   if (!context) {

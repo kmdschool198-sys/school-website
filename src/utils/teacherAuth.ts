@@ -161,7 +161,13 @@ async function listedStaffProfile(user: User): Promise<StaffProfile | null> {
 }
 
 export async function getAuthorizedStaffProfile(user: User): Promise<StaffProfile | null> {
-  const token = await getIdTokenResult(user, true);
+  // Force-refresh token to pick up new claims; fall back to cached token when offline/flaky network
+  let token;
+  try {
+    token = await getIdTokenResult(user, true);
+  } catch {
+    token = await getIdTokenResult(user, false);
+  }
   const fallback = fallbackProfile(user);
   const listed = await listedStaffProfile(user);
   const role =
@@ -281,9 +287,6 @@ export function useTeacherAuth(): AuthState & { logout: () => void } {
 
   useEffect(() => {
     let alive = true;
-
-    const dev = readDevSession();
-    if (dev) setState(dev);
 
     // Process redirect sign-in result on mount
     void completeRedirectSignIn();

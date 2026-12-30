@@ -12,6 +12,7 @@ import {
   DollarSign, Activity, Sparkles, AlertTriangle,
 } from 'lucide-react';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useStaffScope } from '../utils/staffScope';
 import { isWithdrawal, signedAmount } from '../utils/saving';
@@ -172,8 +173,11 @@ function Dashboard({ cls }: { cls: UnifiedClassRoster }) {
   const currentMonth = today.slice(0, 7);
   const classLabel = cls.label;
 
+  const firestoreAuthed = useFirestoreAuthed();
+
   // Attendance
   useEffect(() => {
+    if (!firestoreAuthed) return;
     let active = true;
     (async () => {
       try {
@@ -188,10 +192,11 @@ function Dashboard({ cls }: { cls: UnifiedClassRoster }) {
       }
     })();
     return () => { active = false; };
-  }, [cls.id]);
+  }, [firestoreAuthed, cls.id]);
 
   // Clubs (filter to those with members from this class)
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'clubs'),
       snap => {
@@ -212,10 +217,11 @@ function Dashboard({ cls }: { cls: UnifiedClassRoster }) {
         toast.error('โหลดข้อมูลชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       },
     );
-  }, [classLabel, cls.students]);
+  }, [firestoreAuthed, classLabel, cls.students]);
 
   // Saving & Body metrics logs (strict class/student matching — no cross-class leak, preserve doc id)
   useEffect(() => {
+    if (!firestoreAuthed) return;
     const unsubSaving = onSnapshot(
       collection(db, 'log_saving'),
       snap => {
@@ -252,10 +258,11 @@ function Dashboard({ cls }: { cls: UnifiedClassRoster }) {
       unsubSaving();
       unsubBody();
     };
-  }, [classLabel, cls.students]);
+  }, [firestoreAuthed, classLabel, cls.students]);
 
   // Read-only subscriptions for Early Warning (behavior_logs + home_visits)
   useEffect(() => {
+    if (!firestoreAuthed) return;
     const unsubBeh = onSnapshot(
       doc(db, 'config', 'behavior_logs'),
       snap => {
@@ -284,7 +291,7 @@ function Dashboard({ cls }: { cls: UnifiedClassRoster }) {
       unsubBeh();
       unsubVisit();
     };
-  }, []);
+  }, [firestoreAuthed]);
 
   // ─── Computed Academic GPA (matched via cls.acadId; average ONLY students with totalCredits > 0) ───
   const { classesData } = useAcademicData();

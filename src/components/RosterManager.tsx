@@ -3,6 +3,7 @@ import {
   doc, onSnapshot, getDoc, getDocs, collection, writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { buildSeedRosters } from '../utils/useSchoolRoster';
 import { UserMinus, RotateCcw, ChevronDown, ChevronRight, UserPlus, Upload, Download, RefreshCw, Save, X, AlertTriangle } from 'lucide-react';
 import { PageLoading } from './PageState';
@@ -51,7 +52,7 @@ const errorMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
 const isArchived = (s: Student) => s.status === 'transferred';
-const isIncompleteRow = (s: Student) => !isArchived(s) && (!String(s.name || '').trim() || !String(s.code || '').trim());
+const isIncompleteRow = (s: Student) => !isArchived(s) && (!String(s.name || '').trim() || String(s.name || '').trim() === 'นักเรียนใหม่');
 const activeOnly = (list: ClassRoster[]): ClassRoster[] =>
   list.map(cls => ({ ...cls, students: cls.students.filter(s => !isArchived(s)) }));
 
@@ -137,7 +138,9 @@ export default function RosterManager() {
     cloudLoadedRef.current = cloudLoaded;
   }, [cloudLoaded]);
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       doc(db, 'config', 'attendance_classes'),
       snap => {
@@ -165,7 +168,7 @@ export default function RosterManager() {
         toast.error(msg);
       }
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   const current = classes.find(c => c.classId === activeClassId);
   const activeStudents = current ? current.students.filter(s => !isArchived(s)) : [];
@@ -189,7 +192,7 @@ export default function RosterManager() {
     // If only incomplete rows were edited/added, skip writing to Firestore and keep them in local state
     if (!forceSync && rosterSignature(prevSnapshot) === rosterSignature(cleanClasses)) {
       if (!isAutoSave && skippedIncomplete > 0) {
-        toast.warn(`ยังมี ${skippedIncomplete} แถวที่กรอกรหัสหรือชื่อไม่ครบ (ยังไม่บันทึกจนกว่าจะกรอกครบ)`);
+        toast.warn(`ยังมี ${skippedIncomplete} แถวที่ยังไม่กรอกชื่อ-นามสกุล (ยังไม่บันทึกจนกว่าจะกรอกชื่อ)`);
       }
       if (skippedIncomplete === 0) {
         setIsDirty(false);
@@ -261,7 +264,7 @@ export default function RosterManager() {
       setIsDirty(false);
       isDirtyRef.current = false;
       if (!isAutoSave && skippedIncomplete > 0) {
-        toast.warn(`บันทึกแล้ว (ข้าม ${skippedIncomplete} แถวที่ยังกรอกรหัสหรือชื่อไม่ครบ)`);
+        toast.warn(`บันทึกแล้ว (ข้าม ${skippedIncomplete} แถวที่ยังไม่กรอกชื่อ-นามสกุล)`);
       }
       return true;
     } catch (e: unknown) {
@@ -551,7 +554,7 @@ export default function RosterManager() {
         {saving && <span style={{ fontSize: '0.78rem', color: '#F59E0B', fontWeight: 700 }}>💾 กำลังบันทึก…</span>}
         {incompleteCount > 0 && !saving && (
           <span style={{ fontSize: '0.78rem', color: '#B45309', fontWeight: 700 }}>
-            ⚠️ มี {incompleteCount} แถวยังกรอกรหัส/ชื่อไม่ครบ (ยังไม่บันทึก)
+            ⚠️ มี {incompleteCount} แถวยังไม่กรอกชื่อ-นามสกุล (ยังไม่บันทึก)
           </span>
         )}
         {isDirty && !saving && incompleteCount === 0 && <span style={{ fontSize: '0.78rem', color: '#EA580C', fontWeight: 700 }}>⚠️ แก้ไขแล้ว (รอเซฟ...)</span>}
@@ -620,7 +623,7 @@ export default function RosterManager() {
                   <input value={s.emoji || ''} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { emoji: e.target.value })}
                     style={{ width: 42, padding: 4, borderRadius: 6, border: '1px solid #E2E8F0', textAlign: 'center', fontSize: '1.15rem', opacity: cloudLoaded ? 1 : 0.55 }} />
                   <input value={s.code || ''} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { code: e.target.value })}
-                    placeholder="รหัส (จำเป็น)"
+                    placeholder="รหัส (ถ้ามี)"
                     style={{ padding: 6, borderRadius: 6, border: `1px solid ${!String(s.code || '').trim() ? '#F59E0B' : '#E2E8F0'}`, fontSize: '0.85rem', width: '100%', opacity: cloudLoaded ? 1 : 0.55 }} />
                   <input value={s.name} disabled={!cloudLoaded} onChange={e => updateStudent(s.id, { name: e.target.value })}
                     placeholder="ชื่อ-นามสกุล (จำเป็น)"

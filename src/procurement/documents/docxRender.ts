@@ -155,9 +155,11 @@ function blocks(list: Block[], env: Env, width: number, size: number): Array<Par
           type = img?.type ?? 'jpg';
           const maxW = px(block.widthCm ?? width);
           const maxH = px(block.heightCm ?? 10);
-          const k = img ? Math.min(maxW / img.w, maxH / img.h) : 1;
-          wpx = Math.round((img?.w ?? maxW) * k);
-          hpx = Math.round((img?.h ?? maxH) * k);
+          const safeW = img && img.w > 0 ? img.w : maxW;
+          const safeH = img && img.h > 0 ? img.h : maxH;
+          const k = Math.min(maxW / safeW, maxH / safeH);
+          wpx = Math.max(1, Math.round(safeW * k));
+          hpx = Math.max(1, Math.round(safeH * k));
         }
         if (data) {
           out.push(
@@ -273,14 +275,29 @@ async function fetchBytes(url: string): Promise<Uint8Array | null> {
   }
 }
 
-async function loadDataUrl(url: string): Promise<LoadedImage> {
+async function loadDataUrl(url: string): Promise<LoadedImage | null> {
+  if (!url) return null;
+  if (!url.startsWith('data:')) {
+    const bytes = await fetchBytes(url);
+    if (!bytes) return null;
+    const isPng = /\.png(\?|$)/i.test(url);
+    const { w, h } = await new Promise<{ w: number; h: number }>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve({ w: img.naturalWidth || 800, h: img.naturalHeight || 600 });
+      img.onerror = () => resolve({ w: 800, h: 600 });
+      img.src = url;
+    });
+    return { data: bytes, type: isPng ? 'png' : 'jpg', w, h };
+  }
+  const commaIdx = url.indexOf(',');
+  if (commaIdx < 0) return null;
   const type = url.startsWith('data:image/png') ? 'png' : 'jpg';
-  const bin = atob(url.slice(url.indexOf(',') + 1));
+  const bin = atob(url.slice(commaIdx + 1));
   const data = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
   const { w, h } = await new Promise<{ w: number; h: number }>((resolve) => {
     const img = new Image();
-    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+    img.onload = () => resolve({ w: img.naturalWidth || 800, h: img.naturalHeight || 600 });
     img.onerror = () => resolve({ w: 800, h: 600 });
     img.src = url;
   });
@@ -305,7 +322,10 @@ export async function pagesToDocx(pages: DocPage[], meta: { title: string; creat
   if (logoData) images.set('logo', { data: logoData, type: 'png', w: 260, h: 260 });
   const srcs = new Set<string>();
   pages.forEach((pg) => collectImages(pg.blocks, srcs));
-  for (const src of srcs) images.set(src, await loadDataUrl(src));
+  for (const src of srcs) {
+    const loaded = await loadDataUrl(src);
+    if (loaded) images.set(src, loaded);
+  }
   const env: Env = { images };
 
   const doc = new Document({

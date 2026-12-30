@@ -427,11 +427,14 @@ export function summarizeAudit(
   assets: InventoryAsset[],
   materials: InventoryMaterial[],
   audit: AnnualAudit | null | undefined,
+  stockLogs: StockLog[] = [],
+  fiscalYear?: string,
 ) {
   const activeAssets = assets.filter((a) => a.status !== 'disposed');
   const activeMaterials = materials.filter((m) => !m.archived);
   const assetChecks = audit?.assetChecks ?? {};
   const materialChecks = audit?.materialChecks ?? {};
+  const targetFY = fiscalYear || audit?.fiscalYear;
 
   let assetsChecked = 0;
   let goodCount = 0;
@@ -457,7 +460,10 @@ export function summarizeAudit(
     const chk = materialChecks[m.id];
     if (!chk) continue;
     materialsChecked += 1;
-    if (round2(chk.countedQty) !== round2(m.quantityOnHand)) {
+    const expectedQty = targetFY
+      ? computeMaterialFiscalSummary(m, stockLogs, targetFY).closingQty
+      : m.quantityOnHand;
+    if (round2(chk.countedQty) !== round2(expectedQty)) {
       materialsDiscrepancy += 1;
     }
   }
@@ -481,13 +487,15 @@ export function computeAuditProgress(
   audit: AnnualAudit | null | undefined,
   assets: InventoryAsset[],
   materials: InventoryMaterial[],
+  stockLogs: StockLog[] = [],
+  fiscalYear?: string,
 ): {
   completedSteps: number;
   totalSteps: number;
   percent: number;
   steps: Array<{ key: string; label: string; done: boolean }>;
 } {
-  const stats = summarizeAudit(assets, materials, audit);
+  const stats = summarizeAudit(assets, materials, audit, stockLogs, fiscalYear);
   const hasOrder = !!(audit?.orderNo?.trim() && (audit?.committee?.filter((c) => c.name.trim()).length ?? 0) >= 1);
   const auditFinalized = audit?.status === 'submitted' || audit?.status === 'acknowledged';
   const materialsDone =

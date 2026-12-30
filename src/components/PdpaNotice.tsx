@@ -17,13 +17,13 @@ export default function PdpaNotice({
   checkboxLabel,
   onAcceptedChange,
 }: PdpaNoticeProps) {
-  const [accepted, setAccepted] = useState(false);
+  const [accepted, setAccepted] = useState(() =>
+    consentKey && typeof window !== 'undefined' ? localStorage.getItem(consentKey) === 'accepted' : false,
+  );
 
   useEffect(() => {
-    const next = consentKey ? localStorage.getItem(consentKey) === 'accepted' : false;
-    setAccepted(next);
-    onAcceptedChange?.(next);
-  }, [consentKey, onAcceptedChange]);
+    onAcceptedChange?.(accepted);
+  }, [accepted, onAcceptedChange]);
 
   const toggle = (next: boolean) => {
     setAccepted(next);

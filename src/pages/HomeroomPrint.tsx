@@ -6,6 +6,7 @@ import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useStaffScope } from '../utils/staffScope';
 import { ChevronLeft, Printer } from 'lucide-react';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import type { HomeroomDoc } from '../data/homeroom';
 import { termOfDate, academicYearOfDate } from '../data/homeroom';
@@ -61,7 +62,9 @@ function App({ role, userName }: { role: Role; userName: string }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [extra, setExtra] = useState('');
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'homeroom'),
       snap => {
@@ -75,7 +78,7 @@ function App({ role, userName }: { role: Role; userName: string }) {
         setLoadError('โหลดข้อมูลโฮมรูมไม่สำเร็จ กรุณารีเฟรชหรือตรวจสอบอินเทอร์เน็ต');
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   // Derive active classId synchronously whenever roster loads or classId becomes stale (never lock on a seed id)
   const classId = useMemo(() => {

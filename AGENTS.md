@@ -19,6 +19,8 @@ React + TypeScript + Vite + Firebase (Firestore = ข้อมูลจริง
 - เอกสารที่หลายหน้าใช้ร่วม (เช่น `attendance`) ต้องเก็บฟิลด์ของหน้าอื่นไว้ และห้ามบันทึกก่อนข้อมูลเดิมโหลดเสร็จ
 - `classId` ห้ามเปลี่ยน
 - ห้ามกรอกคะแนนจริงแทนครู คะแนนจำลองที่ใส่ทดสอบต้องล้างออกก่อนใช้จริง
+- `onSnapshot` ของ collection เฉพาะบุคลากรต้องครอบด้วย `useFirestoreAuthed()` (ตรวจ `auth.currentUser` จริง) ไม่ใช่แค่ `useSignedIn()` เพื่อกัน `permission-denied` storm และ Firebase SDK 12.x `INTERNAL ASSERTION FAILED (ca9/b815)`
+- ห้ามฝัง PII จริง (เลขบัตร ปชช./เบอร์ส่วนตัว/รายชื่อเด็กจาก `dmcStudentMaster`) ใน public JS bundle หรือ `sampleData.ts` และสำเนาบัตรผู้ขายเก็บแยกใน `procurement_records/{id}/private/idCard` (อ่านได้เฉพาะเจ้าหน้าที่พัสดุ/แอดมิน/ผู้สร้าง)
 
 ## ข้อตกลงจากแชต
 

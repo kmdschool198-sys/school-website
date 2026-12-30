@@ -8,9 +8,12 @@ import type { PublicResultAnnouncement, ResultLookupDoc, ResultRow } from '../da
 import { normalizeResultCode, resultLookupDocId, totalScore, pctColor } from '../data/results';
 import ShareBar from '../components/ShareBar';
 import { useAcademicData } from '../utils/academicStorage';
-import { calculateStudentGPA, calculateClassRanks } from '../data/academicData';
+import { calculateStudentGPA, calculateClassRanks, effectiveGrade } from '../data/academicData';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
 import { useSignedIn } from '../utils/useSignedIn';
+import { useTeacherAuth } from '../utils/teacherAuth';
+import { useStaffScope } from '../utils/staffScope';
+import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION } from '../config/siteLinks';
 import { SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER } from '../components/print/officialStyles';
@@ -72,8 +75,10 @@ export default function ResultsPage() {
     setSelected(null); setCode(''); setFoundRow(null); setNotFound(false); setLookupLoading(false);
   };
 
+  const modalPrintActive = Boolean(selected && foundRow);
+
   return (
-    <div style={{ minHeight: '100vh', background: 'linear-gradient(180deg,#FFF7ED 0%, #FFFFFF 60%)' }}>
+    <div className={modalPrintActive ? 'results-modal-printing' : ''} style={{ minHeight: '100vh', background: 'linear-gradient(180deg,#FFF7ED 0%, #FFFFFF 60%)' }}>
       {/* Header */}
       <header className="no-print" style={{
         background: 'linear-gradient(135deg,#FF6A01,#FB923C)', color: 'white',
@@ -95,9 +100,10 @@ export default function ResultsPage() {
         </div>
       </header>
 
-      <main className="no-print" style={{ maxWidth: 1100, margin: '-1.5rem auto 3rem', padding: '0 1.25rem' }}>
+      <main className={modalPrintActive ? 'no-print' : ''} style={{ maxWidth: 1100, margin: '-1.5rem auto 3rem', padding: '0 1.25rem' }}>
         {/* 360 Student Portal Card (mounted only for signed-in staff) */}
         {signedIn && <StaffStudent360Card />}
+        <div className="no-print">
         {announcements.length === 0 ? (
           <div style={{
             background: 'white', borderRadius: 20, padding: '3rem', textAlign: 'center',
@@ -154,6 +160,7 @@ export default function ResultsPage() {
             ))}
           </div>
         )}
+        </div>
       </main>
 
       {/* Lookup modal / Report card */}
@@ -253,10 +260,10 @@ export default function ResultsPage() {
       <style>{`
         @media print {
           @page { size: A4 portrait; margin: 1.2cm; }
-          body > *:not(.modal-bg):not(script):not(style) { display: none !important; }
-          .modal-bg { position: static !important; background: white !important; backdrop-filter: none !important; padding: 0 !important; }
-          .modal-bg > div { box-shadow: none !important; max-width: 100% !important; border-radius: 0 !important; }
+          .results-modal-printing .modal-bg { position: static !important; background: white !important; backdrop-filter: none !important; padding: 0 !important; }
+          .results-modal-printing .modal-bg > div { box-shadow: none !important; max-width: 100% !important; border-radius: 0 !important; }
           .no-print { display: none !important; }
+          .student-360-card { border: none !important; box-shadow: none !important; padding: 0 !important; margin: 0 !important; }
         }
       `}</style>
     </div>
@@ -267,6 +274,9 @@ export default function ResultsPage() {
 // Staff-only 360 Student Portal Card (only mounted when signedIn === true
 // so visitor sessions never mount useAcademicData/useStudentDetails or read cache)
 function StaffStudent360Card() {
+  const teacherAuth = useTeacherAuth();
+  const { classes: rosterClasses } = useSchoolRoster();
+  const staffScope = useStaffScope(teacherAuth, rosterClasses);
   const studentDetails = useStudentDetails();
   const { classesData } = useAcademicData();
   const [quickStudentCode, setQuickStudentCode] = useState('');
@@ -277,12 +287,19 @@ function StaffStudent360Card() {
     rankInfo: any;
     dmcInfo: any;
   } | null>(null);
-  const [quickError, setQuickError] = useState(false);
+  const [quickError, setQuickError] = useState<string>('');
+
+  const scopedClasses = classesData.filter(cls => {
+    if (staffScope.isAdmin) return true;
+    const rosterMatch = rosterClasses.find(r => r.acadId === cls.classId || r.shortClass === cls.shortName);
+    if (rosterMatch && staffScope.canManageClass(rosterMatch)) return true;
+    return cls.subjects.some(sub => staffScope.canEditSubject(sub.teacher));
+  });
 
   const handleSearch360 = () => {
     const q = quickStudentCode.trim();
     if (!q) return;
-    for (const cls of classesData) {
+    for (const cls of scopedClasses) {
       const found = cls.students.find(s => s.code === q);
       if (found) {
         const gpaInfo = calculateStudentGPA(found, cls.subjects, true);
@@ -295,50 +312,59 @@ function StaffStudent360Card() {
           rankInfo: ranks[found.code],
           dmcInfo,
         });
-        setQuickError(false);
+        setQuickError('');
         return;
       }
     }
     setStudent360(null);
-    setQuickError(true);
+    setQuickError(
+      staffScope.isAdmin
+        ? `❌ ไม่พบเลขประจำตัวนักเรียน "${quickStudentCode}" ในระบบ กรุณาตรวจสอบตัวเลข 4 หลักอีกครั้ง`
+        : `❌ ไม่พบเลขประจำตัวนักเรียน "${quickStudentCode}" ในชั้นเรียน/วิชาที่คุณรับผิดชอบ`
+    );
   };
 
+  const isPrathom = student360?.classData?.level === 'prathom';
+
   return (
-    <div style={{
+    <div className="student-360-card" style={{
       background: 'white', borderRadius: 20, padding: '1.5rem', marginBottom: 20,
       border: '2px solid #FFEDD5', boxShadow: '0 12px 30px rgba(255,106,1,0.08)',
     }}>
-      <div style={{ fontWeight: 900, fontSize: '1.15rem', color: '#0F172A', marginBottom: 4 }}>
-        🎓 ตรวจสอบผลการเรียน สมุดพก ปพ.6 และข้อมูลสุขภาพออนไลน์ (ค้นหาด้วยเลขประจำตัวนักเรียน 4 หลัก)
-      </div>
-      <div style={{ fontSize: '0.84rem', color: '#64748B', marginBottom: 12 }}>
-        เชื่อมข้อมูลอัตโนมัติจากระบบวัดผล ปพ.5 / ปพ.6 และทะเบียนนักเรียน {SCHOOL_NAME}
-      </div>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <input
-          value={quickStudentCode}
-          onChange={e => { setQuickStudentCode(e.target.value); setQuickError(false); }}
-          onKeyDown={e => e.key === 'Enter' && handleSearch360()}
-          placeholder="กรอกเลขประจำตัวนักเรียน 4 หลัก เช่น 2538..."
-          style={{ flex: 1, minWidth: 220, padding: '11px 14px', borderRadius: 12, border: '1.5px solid #CBD5E1', fontSize: '1rem', fontWeight: 800 }}
-        />
-        <button
-          onClick={handleSearch360}
-          style={{
-            background: BRAND, color: 'white', border: 'none', borderRadius: 12,
-            padding: '11px 22px', fontWeight: 900, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
-          }}
-        >
-          <Search size={17} /> ตรวจสอบผลการเรียนทันที
-        </button>
-      </div>
-      {quickError && (
-        <div style={{ marginTop: 10, color: '#DC2626', fontWeight: 800, fontSize: '0.85rem' }}>
-          ❌ ไม่พบเลขประจำตัวนักเรียน "{quickStudentCode}" ในระบบ กรุณาตรวจสอบตัวเลข 4 หลักอีกครั้ง
+      <div className="no-print">
+        <div style={{ fontWeight: 900, fontSize: '1.15rem', color: '#0F172A', marginBottom: 4 }}>
+          🎓 ตรวจสอบผลการเรียน สมุดพก ปพ.6 และข้อมูลสุขภาพออนไลน์ (ค้นหาด้วยเลขประจำตัวนักเรียน 4 หลัก)
         </div>
-      )}
+        <div style={{ fontSize: '0.84rem', color: '#64748B', marginBottom: 12 }}>
+          เชื่อมข้อมูลอัตโนมัติจากระบบวัดผล ปพ.5 / ปพ.6 และทะเบียนนักเรียน {SCHOOL_NAME}
+          {!staffScope.isAdmin && ' · แสดงเฉพาะห้องประจำชั้น/วิชาที่รับผิดชอบ'}
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            value={quickStudentCode}
+            onChange={e => { setQuickStudentCode(e.target.value); setQuickError(''); }}
+            onKeyDown={e => e.key === 'Enter' && handleSearch360()}
+            placeholder="กรอกเลขประจำตัวนักเรียน 4 หลัก เช่น 2538..."
+            style={{ flex: 1, minWidth: 220, padding: '11px 14px', borderRadius: 12, border: '1.5px solid #CBD5E1', fontSize: '1rem', fontWeight: 800 }}
+          />
+          <button
+            onClick={handleSearch360}
+            style={{
+              background: BRAND, color: 'white', border: 'none', borderRadius: 12,
+              padding: '11px 22px', fontWeight: 900, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
+            }}
+          >
+            <Search size={17} /> ตรวจสอบผลการเรียนทันที
+          </button>
+        </div>
+        {quickError && (
+          <div style={{ marginTop: 10, color: '#DC2626', fontWeight: 800, fontSize: '0.85rem' }}>
+            {quickError}
+          </div>
+        )}
+      </div>
       {student360 && (
-        <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid #E2E8F0' }}>
+        <div className="print-area" style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid #E2E8F0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
             <div>
               <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#0F172A' }}>
@@ -349,6 +375,7 @@ function StaffStudent360Card() {
               </div>
             </div>
             <button
+              className="no-print"
               onClick={() => window.print()}
               style={{ background: '#0F172A', color: 'white', border: 'none', borderRadius: 8, padding: '8px 14px', fontWeight: 800, fontSize: '0.8rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
@@ -383,25 +410,32 @@ function StaffStudent360Card() {
                 <tr style={{ background: '#0F172A', color: 'white' }}>
                   <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>รหัสวิชา</th>
                   <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'left' }}>รายวิชา</th>
-                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>หน่วยกิต</th>
-                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>ระหว่างภาค (70)</th>
-                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>ปลายภาค (30)</th>
+                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>{isPrathom ? 'ชม./ปี' : 'หน่วยกิต'}</th>
+                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>{isPrathom ? 'ภาคเรียนที่ 1 (50)' : 'ระหว่างภาค (70)'}</th>
+                  <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>{isPrathom ? 'ภาคเรียนที่ 2 (50)' : 'ปลายภาค (30)'}</th>
                   <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>รวม (100)</th>
                   <th style={{ padding: '8px', border: '1px solid #334155', textAlign: 'center' }}>เกรด</th>
                 </tr>
               </thead>
               <tbody>
                 {student360.classData.subjects.map((sub: any) => {
-                  const sc = student360.student.scores[sub.code] || { coursework: 0, finalExam: 0, total: 0, grade: '' };
+                  const sc = student360.student.scores[sub.code];
+                  const t1 = isPrathom
+                    ? (sc?.term1Coursework != null || sc?.term1Final != null ? (sc?.term1Coursework ?? 0) + (sc?.term1Final ?? 0) : (sc?.coursework != null || sc?.finalExam != null ? (sc?.coursework ?? 0) + (sc?.finalExam ?? 0) : null))
+                    : sc?.coursework;
+                  const t2 = isPrathom
+                    ? (sc?.term2Coursework != null || sc?.term2Final != null ? (sc?.term2Coursework ?? 0) + (sc?.term2Final ?? 0) : null)
+                    : sc?.finalExam;
+                  const gradeDisplay = sc ? effectiveGrade(sc) : '';
                   return (
                     <tr key={sub.code} style={{ borderBottom: '1px solid #E2E8F0' }}>
                       <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center', fontWeight: 700 }}>{sub.code}</td>
                       <td style={{ padding: '8px', border: '1px solid #E2E8F0' }}>{sub.name}</td>
                       <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center' }}>{sub.credits}</td>
-                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center' }}>{sc.coursework}</td>
-                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center' }}>{sc.finalExam}</td>
-                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center', fontWeight: 800 }}>{sc.total}</td>
-                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center', fontWeight: 900, color: '#FF6A01' }}>{sc.grade}</td>
+                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center' }}>{t1 ?? '-'}</td>
+                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center' }}>{t2 ?? '-'}</td>
+                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center', fontWeight: 800 }}>{sc?.total ?? '-'}</td>
+                      <td style={{ padding: '8px', border: '1px solid #E2E8F0', textAlign: 'center', fontWeight: 900, color: '#FF6A01' }}>{gradeDisplay === '' ? '-' : gradeDisplay}</td>
                     </tr>
                   );
                 })}

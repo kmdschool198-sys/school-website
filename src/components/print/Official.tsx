@@ -130,7 +130,7 @@ export function WordExportButton({
   style?: CSSProperties;
   className?: string;
   disabled?: boolean;
-  onBeforeExport?: () => Promise<void> | void;
+  onBeforeExport?: () => Promise<boolean | void> | boolean | void;
 }) {
   const [busy, setBusy] = useState(false);
 
@@ -139,7 +139,8 @@ export function WordExportButton({
     setBusy(true);
     try {
       if (onBeforeExport) {
-        await onBeforeExport();
+        const proceed = await onBeforeExport();
+        if (proceed === false) return;
         await new Promise(r => setTimeout(r, 80));
       }
       const ok = await exportElementToOfficialDocx(selector, { fileName, landscape });

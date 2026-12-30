@@ -39,7 +39,9 @@ export default function DocumentPrintCenterTab({
   const [activeFormId, setActiveFormId] = useState<SuppliesFormId | null>(initialFormId);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>(initialRefId || '');
   const [selectedAssetId, setSelectedAssetId] = useState<string>(initialRefId || '');
-  const [selectedRepairAssetId, setSelectedRepairAssetId] = useState<string>('');
+  const [selectedRepairAssetId, setSelectedRepairAssetId] = useState<string>(
+    initialFormId === 'repair_history' ? initialRefId || '' : '',
+  );
   const [selectedReqId, setSelectedReqId] = useState<string>(initialRefId || '');
   const [selectedBorrowId, setSelectedBorrowId] = useState<string>(initialRefId || '');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>(() => new Date().toISOString().slice(0, 7));

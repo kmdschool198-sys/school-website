@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { collection, doc, onSnapshot, setDoc, query, orderBy } from 'firebase/firestore';
+import { collection, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   Wrench, Sun, Sunset, CheckCircle2, AlertTriangle, XCircle,
@@ -12,6 +12,7 @@ import QuickDate from '../components/QuickDate';
 import DriveImage from '../components/DriveImage';
 import { toast } from '../components/GlobalToast';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, DIRECTOR_NAME } from '../config/siteLinks';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
@@ -82,11 +83,44 @@ export default function JanitorTaskPage() {
   return <JanitorTaskContent userName={auth.name} canEvaluate={canManageStaffUsers(auth.role)} />;
 }
 
+function normalizeJanitorRecord(id: string, raw: Partial<JanitorDailyRecord> | undefined): JanitorDailyRecord {
+  return {
+    id,
+    date: raw?.date || '',
+    staffName: raw?.staffName || '',
+    staffId: raw?.staffId || '',
+    assignedBy: raw?.assignedBy || DIRECTOR_NAME,
+    morningOrder: raw?.morningOrder || '',
+    morningChecklist: Array.isArray(raw?.morningChecklist) ? raw.morningChecklist : [],
+    morningDetail: raw?.morningDetail || '',
+    morningPhotos: Array.isArray(raw?.morningPhotos) ? raw.morningPhotos : [],
+    afternoonOrder: raw?.afternoonOrder || '',
+    afternoonChecklist: Array.isArray(raw?.afternoonChecklist) ? raw.afternoonChecklist : [],
+    afternoonDetail: raw?.afternoonDetail || '',
+    afternoonPhotos: Array.isArray(raw?.afternoonPhotos) ? raw.afternoonPhotos : [],
+    complianceStatus: raw?.complianceStatus || 'รอตรวจประเมิน',
+    qualityStars: typeof raw?.qualityStars === 'number' ? raw.qualityStars : 0,
+    evaluatorName: raw?.evaluatorName || '',
+    evaluatorComment: raw?.evaluatorComment || '',
+    updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
+  };
+}
+
 function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEvaluate: boolean }) {
   const [date, setDate] = useState<string>(todayIso());
   const [activeTab, setActiveTab] = useState<'daily' | 'history'>('daily');
-  const [staffList, setStaffList] = useState<string[]>(['นักการภารโรงประจำโรงเรียน']);
-  const [selectedStaff, setSelectedStaff] = useState<string>('นักการภารโรงประจำโรงเรียน');
+  const supportPeople = usePersonnel('support');
+  const staffList = useMemo(() => {
+    const names = supportPeople.filter(isJanitor).map(p => p.name).filter(Boolean);
+    return names.length > 0 ? names : ['นักการภารโรงประจำโรงเรียน'];
+  }, [supportPeople]);
+  const staffLoaded = useMemo(() => supportPeople.some(p => isJanitor(p) && !!p.name), [supportPeople]);
+  const [selectedStaff, setSelectedStaff] = useState<string>('');
+  const activeSelectedStaff = staffList.includes(selectedStaff) ? selectedStaff : staffList[0];
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  const tasksLoadedRef = useRef(false);
+  const staffLoadedRef = useRef(false);
+  useEffect(() => { staffLoadedRef.current = staffLoaded; }, [staffLoaded]);
   const [weeklyStaffFilter, setWeeklyStaffFilter] = useState<'selected' | 'all'>('selected');
   const [morningPhotoInput, setMorningPhotoInput] = useState<string>('');
   const [afternoonPhotoInput, setAfternoonPhotoInput] = useState<string>('');
@@ -95,7 +129,12 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
   const [recordsMap, setRecordsMap] = useState<Record<string, JanitorDailyRecord>>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_JANITOR_KEY);
-      if (raw) return JSON.parse(raw);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, Partial<JanitorDailyRecord>>;
+        const norm: Record<string, JanitorDailyRecord> = {};
+        for (const [k, v] of Object.entries(parsed)) norm[k] = normalizeJanitorRecord(k, v);
+        return norm;
+      }
     } catch { /* ignore */ }
     return {};
   });
@@ -104,64 +143,40 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     recordsMapRef.current = recordsMap;
   }, [recordsMap]);
 
-  // ดึงรายชื่อนักการภารโรงจากคอลเลกชัน personnel อัตโนมัติ (ไม่รวมธุรการ)
+  const firestoreAuthed = useFirestoreAuthed();
+  // ซิงค์ข้อมูลจาก Firestore คอลเลกชัน janitor_tasks (แทนที่ทั้ง map จาก snapshot เพื่อให้รายการที่ลบใน DB หลุดออกด้วย)
   useEffect(() => {
-    const q = query(collection(db, 'personnel'), orderBy('order', 'asc'));
-    return onSnapshot(
-      q,
-      snap => {
-        const supports: string[] = [];
-        snap.forEach(d => {
-          const data = d.data() as { name?: string; category?: string; position?: string; role?: string };
-          if (isJanitor(data) && data.name) {
-            supports.push(data.name);
-          }
-        });
-        if (supports.length > 0) {
-          setStaffList(supports);
-          setSelectedStaff(prev => (supports.includes(prev) ? prev : supports[0]));
-        }
-      },
-      err => {
-        console.error('Failed to watch personnel for janitor tasks:', err);
-      },
-    );
-  }, []);
-
-  // ซิงค์ข้อมูลจาก Firestore คอลเลกชัน janitor_tasks
-  useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'janitor_tasks'),
       snap => {
         const nextMap: Record<string, JanitorDailyRecord> = {};
         snap.forEach(d => {
-          nextMap[d.id] = d.data() as JanitorDailyRecord;
+          nextMap[d.id] = normalizeJanitorRecord(d.id, d.data() as Partial<JanitorDailyRecord>);
         });
-        if (Object.keys(nextMap).length > 0) {
-          setRecordsMap(prev => {
-            const merged = { ...prev, ...nextMap };
-            recordsMapRef.current = merged;
-            try {
-              localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(merged));
-            } catch { /* ignore */ }
-            return merged;
-          });
-        }
+        recordsMapRef.current = nextMap;
+        tasksLoadedRef.current = true;
+        setRecordsMap(nextMap);
+        setTasksLoaded(true);
+        try {
+          localStorage.setItem(STORAGE_JANITOR_KEY, JSON.stringify(nextMap));
+        } catch { /* ignore */ }
       },
       err => {
         console.error('Failed to watch janitor_tasks:', err);
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   // One record per staff member per day. Records saved before this change used
   // `janitor_<date>` for whoever was selected; they stay where they are and are still
   // read and updated for that staff member, so no existing data moves or is lost.
   const legacyDocId = `janitor_${date}`;
-  const supportPeople = usePersonnel('support');
-  const docId = recordsMap[legacyDocId]?.staffName === selectedStaff
-    ? legacyDocId
-    : janitorDocId(date, selectedStaff);
+  const docId =
+    normalizeThaiName(recordsMap[legacyDocId]?.staffName) !== '' &&
+    normalizeThaiName(recordsMap[legacyDocId]?.staffName) === normalizeThaiName(activeSelectedStaff)
+      ? legacyDocId
+      : janitorDocId(date, activeSelectedStaff);
 
   // A day nobody has recorded yet starts blank and "รอตรวจประเมิน", so printed reports never
   // show work or ratings that did not happen. The orders are the usual assignment and can be edited.
@@ -170,7 +185,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     return {
       id: docId,
       date,
-      staffName: selectedStaff,
+      staffName: activeSelectedStaff,
       assignedBy: DIRECTOR_NAME,
       morningOrder: 'ดูแลความสะอาดรอบอาคารเรียน ตัดแต่งกิ่งไม้ และตรวจเช็กระบบน้ำประปา',
       morningChecklist: [],
@@ -186,7 +201,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
       evaluatorComment: '',
       updatedAt: 0,
     };
-  }, [recordsMap, docId, date, selectedStaff]);
+  }, [recordsMap, docId, date, activeSelectedStaff]);
 
   type TextField = 'morningOrder' | 'morningDetail' | 'afternoonOrder' | 'afternoonDetail' | 'evaluatorComment' | 'evaluatorName';
   const [textDraft, setTextDraft] = useState<Partial<Pick<JanitorDailyRecord, TextField>>>({});
@@ -220,8 +235,12 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     baseRecord: JanitorDailyRecord,
     patch: Partial<JanitorDailyRecord>,
   ) => {
+    if (!tasksLoadedRef.current || !staffLoadedRef.current) {
+      toast.warn('กำลังโหลดข้อมูลเดิมจากฐานข้อมูล กรุณารอสักครู่ก่อนบันทึก');
+      return;
+    }
     const nextStaffName = patch.staffName || targetStaffName || baseRecord.staffName;
-    if (!nextStaffName.trim()) return;
+    if (!nextStaffName.trim() || nextStaffName === 'นักการภารโรงประจำโรงเรียน') return;
     const existing = recordsMapRef.current[targetDocId] || baseRecord;
     const next: JanitorDailyRecord = {
       ...existing,
@@ -232,7 +251,8 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
       staffId: personnelIdByName(supportPeopleRef.current, nextStaffName) || existing.staffId || '',
       updatedAt: Date.now(),
     };
-    const updatedMap = { ...recordsMapRef.current, [targetDocId]: next };
+    const prevMap = recordsMapRef.current;
+    const updatedMap = { ...prevMap, [targetDocId]: next };
     recordsMapRef.current = updatedMap;
     if (mountedRef.current) setRecordsMap(updatedMap);
     try {
@@ -243,6 +263,8 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
       if (mountedRef.current) setToastMsg({ ok: true, text: 'บันทึกข้อมูลการปฏิบัติงานลงระบบแล้ว' });
     } catch (err) {
       console.error('Failed to save janitor task to Firestore:', err);
+      recordsMapRef.current = prevMap;
+      if (mountedRef.current) setRecordsMap(prevMap);
       toast.error('บันทึกข้อมูลลงฐานข้อมูลไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตหรือสิทธิ์การใช้งาน');
       if (mountedRef.current) setToastMsg({ ok: false, text: 'บันทึกข้อมูลลงระบบไม่สำเร็จ' });
     }
@@ -274,6 +296,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
   }, [docId, flushPendingText]);
 
   const updateTextField = (field: TextField, value: string) => {
+    if (!tasksLoaded || !staffLoaded) return;
     if (!canEvaluate && (field === 'evaluatorComment' || field === 'evaluatorName')) return;
     if (pendingRef.current && pendingRef.current.docId !== docId) {
       flushPendingText();
@@ -282,7 +305,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     pendingRef.current = {
       docId,
       date,
-      staffName: selectedStaff,
+      staffName: activeSelectedStaff,
       baseRecord: currentRecord,
       patch: { ...(pendingRef.current?.patch || {}), [field]: value },
     };
@@ -298,6 +321,10 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
   );
 
   const saveRecord = async (patch: Partial<JanitorDailyRecord>) => {
+    if (!tasksLoaded || !staffLoaded) {
+      toast.warn('กำลังโหลดข้อมูลเดิมจากฐานข้อมูล กรุณารอสักครู่');
+      return;
+    }
     let mergedPatch: Partial<JanitorDailyRecord> = patch;
     if (pendingRef.current) {
       if (pendingRef.current.docId === docId) {
@@ -312,7 +339,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
         flushPendingText();
       }
     }
-    await persistRecord(docId, date, selectedStaff, currentRecord, mergedPatch);
+    await persistRecord(docId, date, activeSelectedStaff, currentRecord, mergedPatch);
   };
 
   const toggleChecklist = (period: 'morning' | 'afternoon', item: string) => {
@@ -349,20 +376,24 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
   const addPhotoUrl = (period: 'morning' | 'afternoon') => {
     const raw = (period === 'morning' ? morningPhotoInput : afternoonPhotoInput).trim();
     if (!raw) return;
+    if (!/^https?:\/\//i.test(raw)) {
+      toast.error('กรุณากรอกลิงก์รูปภาพที่ขึ้นต้นด้วย http:// หรือ https:// เท่านั้น');
+      return;
+    }
     if (period === 'morning') {
-      saveRecord({ morningPhotos: [...currentRecord.morningPhotos, raw] });
+      void saveRecord({ morningPhotos: [...(currentRecord.morningPhotos || []), raw] });
       setMorningPhotoInput('');
     } else {
-      saveRecord({ afternoonPhotos: [...currentRecord.afternoonPhotos, raw] });
+      void saveRecord({ afternoonPhotos: [...(currentRecord.afternoonPhotos || []), raw] });
       setAfternoonPhotoInput('');
     }
   };
 
   const removePhotoUrl = (period: 'morning' | 'afternoon', idx: number) => {
     if (period === 'morning') {
-      saveRecord({ morningPhotos: currentRecord.morningPhotos.filter((_, i) => i !== idx) });
+      void saveRecord({ morningPhotos: (currentRecord.morningPhotos || []).filter((_, i) => i !== idx) });
     } else {
-      saveRecord({ afternoonPhotos: currentRecord.afternoonPhotos.filter((_, i) => i !== idx) });
+      void saveRecord({ afternoonPhotos: (currentRecord.afternoonPhotos || []).filter((_, i) => i !== idx) });
     }
   };
 
@@ -375,11 +406,11 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     [staffList]
   );
   const weekRecords = useMemo(() => {
-    const selectedNorm = normalizeThaiName(selectedStaff);
+    const selectedNorm = normalizeThaiName(activeSelectedStaff);
     const isValidStaff = (staffName?: string) => {
       if (!staffName) return false;
       if (weeklyStaffFilter === 'selected') {
-        if (staffName === selectedStaff) return true;
+        if (staffName === activeSelectedStaff) return true;
         const norm = normalizeThaiName(staffName);
         return selectedNorm !== '' && norm === selectedNorm;
       }
@@ -401,7 +432,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
     return Object.values(recordsMap)
       .filter(r => week.includes(r.date) && isValidStaff(r.staffName) && hasActivity(r))
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [recordsMap, week, staffList, validStaffNorms, selectedStaff, weeklyStaffFilter]);
+  }, [recordsMap, week, staffList, validStaffNorms, activeSelectedStaff, weeklyStaffFilter]);
 
   const weekStats = useMemo(() => {
     const total = weekRecords.length;
@@ -506,7 +537,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
             <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#64748B' }}>บันทึกงานสัปดาห์นี้ ({weekLabel})</div>
             <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#0F172A', marginTop: 4 }}>{weekStats.total} วัน</div>
             <div style={{ fontSize: '0.73rem', color: '#0284C7', fontWeight: 700 }}>
-              ผู้ปฏิบัติงาน: {weeklyStaffFilter === 'all' ? 'นักการทุกคน' : selectedStaff}
+              ผู้ปฏิบัติงาน: {weeklyStaffFilter === 'all' ? 'นักการทุกคน' : activeSelectedStaff}
             </div>
           </div>
           <div style={{ background: '#FFFFFF', borderRadius: 14, padding: '14px 16px', border: '1px solid #E2E8F0', borderLeft: '5px solid #16A34A' }}>
@@ -547,7 +578,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
             <div>
               <label style={lbl}>👷 ชื่อนักการภารโรง / ผู้ปฏิบัติงาน</label>
               <select
-                value={selectedStaff}
+                value={activeSelectedStaff}
                 onChange={e => setSelectedStaff(e.target.value)}
                 style={{ ...inp, minWidth: 230, fontWeight: 800, background: '#FFFFFF' }}
               >
@@ -1022,7 +1053,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
                       color: weeklyStaffFilter === 'selected' ? '#0369A1' : '#475569',
                     }}
                   >
-                    เฉพาะ {selectedStaff}
+                    เฉพาะ {activeSelectedStaff}
                   </button>
                   <button
                     type="button"
@@ -1122,7 +1153,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
             <OfficialHeader
               title="แบบรายงานสรุปการปฏิบัติงานของนักการภารโรงประจำสัปดาห์"
               lines={[
-                `ประจำสัปดาห์ ${weekLabel}${weeklyStaffFilter === 'selected' ? `   ผู้ปฏิบัติงาน ${selectedStaff}` : ''}`,
+                `ประจำสัปดาห์ ${weekLabel}${weeklyStaffFilter === 'selected' ? `   ผู้ปฏิบัติงาน ${activeSelectedStaff}` : ''}`,
               ]}
             />
 
@@ -1191,7 +1222,7 @@ function JanitorTaskContent({ userName, canEvaluate }: { userName: string; canEv
             </div>
 
             <SignatureBlock signers={[
-              { role: 'ผู้ปฏิบัติงาน', name: weeklyStaffFilter === 'selected' ? selectedStaff : '', position: 'นักการภารโรง' },
+              { role: 'ผู้ปฏิบัติงาน', name: weeklyStaffFilter === 'selected' ? activeSelectedStaff : '', position: 'นักการภารโรง' },
               DIRECTOR_SIGNER,
             ]} />
           </>

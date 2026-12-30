@@ -95,7 +95,10 @@ export default function SuppliesDashboardTab({
     [procurementRecords, fiscalYear],
   );
   const totalProcurementSpent = useMemo(
-    () => fyProcurementRecords.reduce((s, r) => s + summarizeItems(r.items, r.vatMode).grandTotal, 0),
+    () =>
+      fyProcurementRecords
+        .filter((r) => r.approvalStatus !== 'rejected')
+        .reduce((s, r) => s + summarizeItems(r.items, r.vatMode).grandTotal, 0),
     [fyProcurementRecords],
   );
 
@@ -119,8 +122,8 @@ export default function SuppliesDashboardTab({
     [audits, fiscalYear],
   );
   const auditProgress = useMemo(
-    () => computeAuditProgress(currentAudit, assets, materials),
-    [currentAudit, assets, materials],
+    () => computeAuditProgress(currentAudit, assets, materials, stockLogs, fiscalYear),
+    [currentAudit, assets, materials, stockLogs, fiscalYear],
   );
 
   const monthlyChart = useMemo(

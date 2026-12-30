@@ -4,6 +4,7 @@ import { collection, doc as fbDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ChevronLeft, Printer } from 'lucide-react';
 import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { namesInclude } from '../utils/staffScope';
 import { defaultSemesterForDate } from '../data/academicData';
 import TeacherLoginGate from '../components/TeacherLoginGate';
@@ -53,7 +54,9 @@ function App({ role, userName }: { role: Role; userName: string }) {
   );
   const activeClubId = clubs.some(c => c.id === clubId) ? clubId : (clubs[0]?.id || '');
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'clubs'),
       snap => {
@@ -69,9 +72,10 @@ function App({ role, userName }: { role: Role; userName: string }) {
         setClubsLoaded(true);
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'club_attendance'),
       snap => {
@@ -84,10 +88,10 @@ function App({ role, userName }: { role: Role; userName: string }) {
         toast.error('โหลดข้อมูลเช็คชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   useEffect(() => {
-    if (!activeClubId) return;
+    if (!firestoreAuthed || !activeClubId) return;
     return onSnapshot(
       fbDoc(db, 'club_evaluations', activeClubId),
       snap => {
@@ -99,7 +103,7 @@ function App({ role, userName }: { role: Role; userName: string }) {
         toast.error('โหลดข้อมูลประเมินผลชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       },
     );
-  }, [activeClubId]);
+  }, [firestoreAuthed, activeClubId]);
 
   const current = clubs.find(c => c.id === activeClubId);
   const activeEvals = useMemo(() => (activeClubId ? evals : {}), [activeClubId, evals]);

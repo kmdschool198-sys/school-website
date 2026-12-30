@@ -22,7 +22,10 @@ export interface ResolvedDay {
   label: string;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 export function isWeekend(date: string): boolean {
+  if (!ISO_DATE_RE.test(date)) return false;
   const day = new Date(date + 'T00:00:00').getDay();
   return day === 0 || day === 6;
 }
@@ -36,6 +39,9 @@ export function resolveSchoolDay(
   overrides: Record<string, SchoolDayOverride>,
   holidays: Record<string, string>,
 ): ResolvedDay {
+  if (!date || !ISO_DATE_RE.test(date)) {
+    return { open: false, reason: 'holiday', label: 'วันที่ไม่ถูกต้อง' };
+  }
   const override = overrides[date];
   if (override) {
     return {

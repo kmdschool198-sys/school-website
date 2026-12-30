@@ -227,9 +227,23 @@ export default function CalendarPage() {
       </section>
 
       <main className="container" style={{ padding: '3rem 0 6rem' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '2rem', alignItems: 'start' }}>
+        <style>{`
+          .cal-main-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+            gap: 2rem;
+            align-items: start;
+          }
+          @media (max-width: 900px) {
+            .cal-main-grid {
+              grid-template-columns: minmax(0, 1fr);
+              gap: 1.25rem;
+            }
+          }
+        `}</style>
+        <div className="cal-main-grid">
           {/* Calendar Grid */}
-          <div style={{ background: 'white', borderRadius: '24px', padding: '1.75rem', boxShadow: '0 10px 40px rgba(255,106,1,0.08)', border: '1px solid #FFEDD5' }}>
+          <div style={{ minWidth: 0, background: 'white', borderRadius: '24px', padding: '1.25rem', boxShadow: '0 10px 40px rgba(255,106,1,0.08)', border: '1px solid #FFEDD5' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', flexWrap: 'wrap', gap: '12px' }}>
               <h3 style={{ margin: 0, fontWeight: 900, color: '#0F172A' }}>{THAI_MONTHS[month]} {year + 543}</h3>
               <div style={{ display: 'flex', gap: '8px' }}>

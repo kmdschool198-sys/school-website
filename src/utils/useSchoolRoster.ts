@@ -8,7 +8,7 @@ import {
   type DmcStudentMaster,
 } from '../data/dmcStudentMaster';
 import { useStudentDetails, type StudentDetailsMap } from '../data/studentDetails';
-import { useSignedIn } from './useSignedIn';
+import { useFirestoreAuthed } from './useSignedIn';
 
 export interface UnifiedStudent {
   id: string;
@@ -110,9 +110,10 @@ export function mergeWithFirestoreClasses(
     const mergedStudents: UnifiedStudent[] = activeCloudStudents.map((st, idx) => {
       const dmc = findDmcStudent(st.code || st.id, st.name);
       const gender = inferGender(st.name, st.emoji, dmc);
+      const stableId = st.id || dmc?.id || `${cloud.classId}_s${idx + 1}`;
       return {
-        id: st.id || dmc?.id || `${cloud.classId}_s${idx + 1}`,
-        code: st.code || dmc?.code || String(idx + 1),
+        id: stableId,
+        code: st.code || dmc?.code || stableId,
         name: st.name || dmc?.name || '',
         emoji: st.emoji || dmc?.emoji || (gender === 'male' ? '👦' : '👧'),
         gender,
@@ -139,15 +140,12 @@ export function mergeWithFirestoreClasses(
 
 export function useSchoolRoster() {
   const [cloudClasses, setCloudClasses] = useState<Array<{ classId: string; label: string; students?: Array<{ id: string; code?: string; name: string; emoji?: string; status?: string; exitDate?: string }> }>>([]);
-  const [loaded, setLoaded] = useState(false);
-  const signedIn = useSignedIn();
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const signedIn = useFirestoreAuthed();
 
   // the live roster is staff data; visitors keep the built-in seed list
   useEffect(() => {
-    if (!signedIn) {
-      setLoaded(true);
-      return;
-    }
+    if (!signedIn) return;
     return onSnapshot(
       doc(db, 'config', 'attendance_classes'),
       snap => {
@@ -157,11 +155,13 @@ export function useSchoolRoster() {
             setCloudClasses(d.classes);
           }
         }
-        setLoaded(true);
+        setCloudLoaded(true);
       },
-      () => setLoaded(true)
+      () => setCloudLoaded(true)
     );
   }, [signedIn]);
+
+  const loaded = !signedIn || cloudLoaded;
 
   // visitors: class sizes from the public summary (config/students_count, kept in step with the
   // roster by the roster manager); the seed list alone is out of date once students move
@@ -179,7 +179,7 @@ export function useSchoolRoster() {
     const merged = mergeWithFirestoreClasses(cloudClasses, details);
     if (signedIn) return merged;
     return merged.map(c => {
-      const n = publicCounts[c.label];
+      const n = publicCounts[c.label] || publicCounts[c.fullClassName] || publicCounts[c.shortClass];
       return n ? { ...c, maleCount: n.male, femaleCount: n.female, totalCount: n.male + n.female } : c;
     });
   }, [cloudClasses, details, signedIn, publicCounts]);

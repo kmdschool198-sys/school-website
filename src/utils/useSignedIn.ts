@@ -35,3 +35,10 @@ export function useSignedIn(): boolean {
   }, []);
   return signedIn;
 }
+
+/** True ONLY when an actual Firebase Auth user session exists (prevents permission-denied onSnapshot storms in dev mock auth). */
+export function useFirestoreAuthed(): boolean {
+  const [authed, setAuthed] = useState(() => !!auth.currentUser);
+  useEffect(() => onAuthStateChanged(auth, user => setAuthed(!!user)), []);
+  return authed;
+}

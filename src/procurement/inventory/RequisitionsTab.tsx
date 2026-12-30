@@ -180,12 +180,6 @@ export default function RequisitionsTab({
     });
     if (req.assetId) {
       const asset = assets.find((a) => a.id === req.assetId);
-      if (asset) {
-        await store.saveAsset({
-          ...asset,
-          status: nextStatus === 'in_repair' ? 'repairing' : 'active',
-        });
-      }
       // ซิงค์บันทึกประวัติการซ่อมเข้าทะเบียนซ่อมบำรุงด้วย
       const existingRepair = store.repairs.find((rp) => rp.requisitionId === req.id);
       if (nextStatus === 'in_repair' && !existingRepair) {
@@ -214,6 +208,23 @@ export default function RequisitionsTab({
           status: 'completed',
           completedDate: todayISO(),
         });
+      }
+      if (asset) {
+        if (nextStatus === 'in_repair') {
+          await store.saveAsset({ ...asset, status: 'repairing' });
+        } else {
+          // Only switch asset back to 'active' if no OTHER open repair ticket remains for this asset
+          const hasOtherOpenRepair = store.repairs.some(
+            (rp) =>
+              rp.assetId === req.assetId &&
+              rp.id !== existingRepair?.id &&
+              rp.requisitionId !== req.id &&
+              (rp.status === 'reported' || rp.status === 'in_repair'),
+          );
+          if (!hasOtherOpenRepair) {
+            await store.saveAsset({ ...asset, status: 'active' });
+          }
+        }
       }
     }
     onNotify(nextStatus === 'in_repair' ? `รับแจ้งซ่อม ${req.reqNo} และบันทึกลงประวัติซ่อมบำรุงแล้ว` : `ปิดงานซ่อม ${req.reqNo} และอัปเดตครุภัณฑ์เป็น "ใช้งานได้ปกติ"`);

@@ -160,9 +160,14 @@ export default function StockLedgerTab({
     [activeMaterials, detailMaterialId],
   );
 
+  const countMonthFY = useMemo(() => fiscalYearOfDate(`${countMonth}-01`), [countMonth]);
+
   const currentMonthlyDoc = useMemo(
-    () => monthlyCounts.find((c) => c.id === `${fiscalYear}_${countMonth}` || (c.fiscalYear === fiscalYear && c.monthKey === countMonth)),
-    [monthlyCounts, fiscalYear, countMonth],
+    () =>
+      monthlyCounts.find(
+        (c) => c.id === `${countMonthFY}_${countMonth}` || (c.fiscalYear === countMonthFY && c.monthKey === countMonth),
+      ),
+    [monthlyCounts, countMonthFY, countMonth],
   );
 
   const nextFY = String((Number.parseInt(fiscalYear, 10) || 2570) + 1);
@@ -178,12 +183,13 @@ export default function StockLedgerTab({
   };
 
   const handleSaveMonthlyEntry = async (mat: InventoryMaterial, actualQty: number, note: string, countDate: string, applyAdjust: boolean) => {
-    const bookQty = mat.quantityOnHand;
+    const entryFY = fiscalYearOfDate(countDate || `${countMonth}-01`);
+    const bookQty = computeMaterialFiscalSummary(mat, stockLogs, entryFY).closingQty;
     const diff = Math.round((actualQty - bookQty) * 100) / 100;
-    const docId = `${fiscalYear}_${countMonth}`;
+    const docId = `${entryFY}_${countMonth}`;
     const nextDoc: MonthlyStockCount = {
       id: docId,
-      fiscalYear,
+      fiscalYear: entryFY,
       monthKey: countMonth,
       countDate,
       counterName: currentUser.name,

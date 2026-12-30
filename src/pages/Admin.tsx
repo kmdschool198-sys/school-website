@@ -454,7 +454,8 @@ function Admin() {
 
   useEffect(() => {
     if (!isLoggedIn) return;
-    refreshAll();
+    void refreshAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional one-time load when admin signs in
   }, [isLoggedIn]);
 
   useEffect(() => {
@@ -476,7 +477,8 @@ function Admin() {
       setStaffUsers([]);
       return;
     }
-    loadStaffUsers();
+    void loadStaffUsers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload only when login or user-management permission changes
   }, [isLoggedIn, canManageUsers]);
 
   useEffect(() => {
@@ -556,17 +558,26 @@ function Admin() {
     try {
       const snap = await getDoc(doc(db, 'config', 'attendance_classes'));
       if (snap.exists()) {
-        const data = snap.data() as { classes: any[] };
-        const isMale = (n: string) => /เด็กชาย|นาย|ด\.ช\./.test(n);
-        const isFemale = (n: string) => /เด็กหญิง|น\.ส\.|ด\.ญ\.|นางสาว|นาง/.test(n);
+        const data = snap.data() as { classes: Array<{ classId?: string; label: string; students?: Array<{ name?: string; emoji?: string; status?: string }> }> };
+        const isFemale = (n: string, emoji?: string) =>
+          /เด็กหญิง|น\.ส\.|ด\.ญ\.|นางสาว|นาง/.test(n) || emoji === '👧';
+        const shortToFull: Record<string, string> = {
+          'อ.2/1': 'อนุบาล 2', 'อ.3/1': 'อนุบาล 3',
+          'ป.1/1': 'ประถมศึกษาปีที่ 1', 'ป.2/1': 'ประถมศึกษาปีที่ 2', 'ป.3/1': 'ประถมศึกษาปีที่ 3',
+          'ป.4/1': 'ประถมศึกษาปีที่ 4', 'ป.5/1': 'ประถมศึกษาปีที่ 5', 'ป.6/1': 'ประถมศึกษาปีที่ 6',
+          'ม.1/1': 'มัธยมศึกษาปีที่ 1', 'ม.2/1': 'มัธยมศึกษาปีที่ 2', 'ม.3/1': 'มัธยมศึกษาปีที่ 3',
+        };
         
         const newRows = data.classes.map(c => {
-          const activeStudents = (c.students || []).filter((s: any) => s.status !== 'transferred');
-          const male = activeStudents.filter((s: any) => isMale(s.name)).length;
-          const female = activeStudents.filter((s: any) => isFemale(s.name)).length;
-          const existing = studentRows.find(r => r.class === c.label);
+          const activeStudents = (c.students || []).filter(s => s.status !== 'transferred');
+          const female = activeStudents.filter(s => isFemale(s.name || '', s.emoji)).length;
+          const male = activeStudents.length - female;
+          const fullName = shortToFull[c.label] || '';
+          const existing = studentRows.find(
+            r => r.class === c.label || (fullName && r.class === fullName) || r.class.replace('/1', '') === c.label.replace('/1', '')
+          );
           return {
-            class: c.label,
+            class: existing?.class || fullName || c.label,
             male,
             female,
             teacher: existing?.teacher || '',
@@ -947,7 +958,7 @@ function Admin() {
         const data = {
           title,
           date,
-          category: 'ข่าวประชาสัมพันธ์',
+          category: String(record.category || '').trim() || 'ข่าวประชาสัมพันธ์',
           content: String(record.content || '').trim(),
           imageUrl: String(record.imageUrl || '').trim(),
           imageType: record.imageType === 'pdf' ? 'pdf' : 'image',
@@ -956,6 +967,7 @@ function Admin() {
           facebookUrl,
           websiteUrl: String(record.websiteUrl || '').trim(),
           documentUrl: String(record.documentUrl || '').trim(),
+          childMediaConsent: record.childMediaConsent !== false,
         };
 
         const existing = facebookUrl ? existingByFacebookUrl.get(facebookUrl) : undefined;
@@ -1993,9 +2005,12 @@ function Admin() {
                     <option value="campus">อาคารสถานที่</option>
                     <option value="contact">แผนที่และติดต่อ</option>
                   </optgroup>
-                  <optgroup label="สารสนเทศ">
+                  <optgroup label="สารสนเทศ / วิชาการ">
                     <option value="students">จำนวนนักเรียน</option>
-                    <option value="academic-results">ผลสัมฤทธิ์ทางการเรียน</option>
+                    <option value="assessment">ระบบวัดและประเมินผล</option>
+                    <option value="sar">รายงานการประเมินตนเอง (SAR)</option>
+                    <option value="strategy">แผนพัฒนาคุณภาพการศึกษา</option>
+                    <option value="community">คณะกรรมการสถานศึกษา / เครือข่าย</option>
                   </optgroup>
                 </select>
 

@@ -45,6 +45,18 @@ export default function ExcelPasteModal({
   const [confirmOutOfRange, setConfirmOutOfRange] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const columnsSignature = useMemo(() => columns.map(c => c.key).join('|'), [columns]);
+
+  // Reset modal inputs whenever it closes or the target column schema changes
+  useEffect(() => {
+    if (!isOpen) {
+      setRawText('');
+      setMappingMode('all');
+      setSkipFirstRow(false);
+      setConfirmOutOfRange(false);
+    }
+  }, [isOpen, columnsSignature]);
+
   // Parse clipboard text whenever rawText changes
   const parsedTable = useMemo(() => {
     return parseClipboardTable(rawText);
@@ -125,20 +137,26 @@ export default function ExcelPasteModal({
               }
             });
           } else {
-            const val = cleanNumeric(row[0]);
-            newValues[mappingMode] = val;
-            const targetCol = columns.find(c => c.key === mappingMode);
-            if (val !== null && targetCol) {
-              if (targetCol.min !== undefined && val < targetCol.min) warnings.push(`${targetCol.label} ต่ำกว่าเกณฑ์ (${val} < ${targetCol.min})`);
-              if (targetCol.max !== undefined && val > targetCol.max) warnings.push(`${targetCol.label} เกินเกณฑ์สูงสุด (${val} > ${targetCol.max})`);
+            const firstCell = (row[0] ?? '').trim();
+            const val = cleanNumeric(firstCell);
+            if (val !== null) {
+              newValues[mappingMode] = val;
+              const targetCol = columns.find(c => c.key === mappingMode);
+              if (targetCol) {
+                if (targetCol.min !== undefined && val < targetCol.min) warnings.push(`${targetCol.label} ต่ำกว่าเกณฑ์ (${val} < ${targetCol.min})`);
+                if (targetCol.max !== undefined && val > targetCol.max) warnings.push(`${targetCol.label} เกินเกณฑ์สูงสุด (${val} > ${targetCol.max})`);
+              }
+              const cur = student.currentValues[mappingMode];
+              const curNum = cur === '' || cur === undefined || cur === null ? null : Number(cur);
+              if (val !== curNum) {
+                hasChanges = true;
+              }
             }
-            const cur = student.currentValues[mappingMode];
-            const curNum = cur === '' || cur === undefined || cur === null ? null : Number(cur);
-            if (val !== curNum && (val !== null || curNum !== null)) {
-              hasChanges = true;
-            }
+            hasData = val !== null;
           }
-          hasData = !!(row.some(cell => cell.trim() !== ''));
+          if (mappingMode === 'all') {
+            hasData = !!(row.some(cell => cell.trim() !== ''));
+          }
         }
       }
 

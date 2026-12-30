@@ -183,22 +183,26 @@ function Home() {
     return () => { unsubscribe(); unsubH(); unsubAct(); unsubPersonnel(); unsubRoster(); };
   }, []);
 
-  // Deep link: /?post=<id> opens that news item directly (for shared links)
-  useEffect(() => {
-    const id = new URLSearchParams(window.location.search).get('post');
-    if (!id || activePost || allPosts.length === 0) return;
-    const found = allPosts.find(p => String((p as any).id) === id);
-    if (found) setActivePost(found as unknown as NewsItem);
-  }, [allPosts, activePost]);
+  // Deep link: /?post=<id> opens that news item directly (derived without setState in effect)
+  const [urlPostDismissed, setUrlPostDismissed] = useState(false);
+  const urlPostId = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('post') : null;
+  const deepLinkedPost = useMemo(() => {
+    if (!urlPostId || urlPostDismissed || activePost || allPosts.length === 0) return null;
+    const found = allPosts.find(p => String((p as { id?: unknown }).id) === urlPostId);
+    return (found as unknown as NewsItem) || null;
+  }, [urlPostId, urlPostDismissed, activePost, allPosts]);
+  const shownPost = activePost || deepLinkedPost;
 
   // Keep the URL in sync so users can copy/share the address bar too
-  const openPost = (p: any) => {
-    setActivePost(p as NewsItem);
+  const openPost = (p: { id?: unknown }) => {
+    setUrlPostDismissed(false);
+    setActivePost(p as unknown as NewsItem);
     const url = new URL(window.location.href);
     url.searchParams.set('post', String(p.id));
     window.history.replaceState({}, '', url);
   };
   const closePost = () => {
+    setUrlPostDismissed(true);
     setActivePost(null);
     const url = new URL(window.location.href);
     url.searchParams.delete('post');
@@ -569,7 +573,7 @@ function Home() {
         </div>
       </section>
 
-      <NewsModal post={activePost} onClose={closePost} />
+      <NewsModal post={shownPost} onClose={closePost} />
       <Footer />
 
       <style>{`

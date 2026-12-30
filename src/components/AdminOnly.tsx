@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import { canManageStaffUsers, type Role } from '../utils/teacherAuth';
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function isAdminRole(role: Role | null | undefined): boolean {
   return canManageStaffUsers(role);
 }

@@ -32,20 +32,26 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
   onBatchSave?: (items: Array<{ studentCode: string; patch: Patch }>) => void;
 }) {
   const [view, setView] = useState<View>('all');
-  const tp = plan[term];
+  const tp = plan[term] || plan[0];
   const finalKey = term === 0 ? 'finalExam' : 'term2FinalExam';
 
   // Local drafts so typing is instant and Firestore writes are debounced (500ms)
   const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
   const pendingPatchesRef = useRef<Map<string, { st: AcademicStudentRecord; cells: Map<string, number | null> }>>(new Map());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onSaveRef = useRef(onSave);
+  const onBatchSaveRef = useRef(onBatchSave);
+  useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
+  useEffect(() => { onBatchSaveRef.current = onBatchSave; }, [onBatchSave]);
 
-  const columns: Column[] = [
-    ...tp.before.map((full, i) => ({ key: `b${i}`, label: `S${i + 1}`, full, half: 'pre' as const })),
-    ...(tp.midterm > 0 ? [{ key: 'mid', label: 'กลางภาค', full: tp.midterm, half: 'pre' as const }] : []),
-    ...tp.after.map((full, i) => ({ key: `a${i}`, label: `S${10 + i}`, full, half: 'post' as const })),
-    { key: 'final', label: 'ปลายภาค', full: tp.final, half: 'post' },
-  ];
+  const columns: Column[] = tp
+    ? [
+        ...tp.before.map((full, i) => ({ key: `b${i}`, label: `S${i + 1}`, full, half: 'pre' as const })),
+        ...(tp.midterm > 0 ? [{ key: 'mid', label: 'กลางภาค', full: tp.midterm, half: 'pre' as const }] : []),
+        ...tp.after.map((full, i) => ({ key: `a${i}`, label: `S${10 + i}`, full, half: 'post' as const })),
+        { key: 'final', label: 'ปลายภาค', full: tp.final, half: 'post' },
+      ]
+    : [];
   const shown = columns.filter(c => view === 'all' || c.half === view);
 
   const detailOf = useCallback(
@@ -101,10 +107,10 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
       patch: buildRowPatch(item.st, [...item.cells.entries()].map(([key, value]) => ({ key, value }))),
     }));
 
-    if (onBatchSave && batchItems.length > 1) {
-      onBatchSave(batchItems);
+    if (onBatchSaveRef.current && batchItems.length > 1) {
+      onBatchSaveRef.current(batchItems);
     } else {
-      batchItems.forEach(item => onSave(item.studentCode, item.patch));
+      batchItems.forEach(item => onSaveRef.current(item.studentCode, item.patch));
     }
 
     setDrafts(prev => {
@@ -112,12 +118,14 @@ export default function IndicatorGrid({ students, subjectCode, subjectHours, sch
       for (const [studentCode] of entries) delete next[studentCode];
       return next;
     });
-  }, [buildRowPatch, onBatchSave, onSave]);
+  }, [buildRowPatch]);
 
   // Flush any pending edits when switching subject/term or unmounting
   useEffect(() => {
     return () => { flushPending(); };
   }, [flushPending, subjectCode, term]);
+
+  if (!tp) return null;
 
   const queueCellEdit = (st: AcademicStudentRecord, key: string, raw: string, parsed: number | null) => {
     setDrafts(prev => ({

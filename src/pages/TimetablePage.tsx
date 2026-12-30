@@ -5,7 +5,7 @@ import { db } from '../firebase';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TimetableSmart, { type ApprovedLeaveItem, type TimetableSmartHandle } from '../components/TimetableSmart';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
-import { useSignedIn } from '../utils/useSignedIn';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { todayIso } from '../utils/dates';
 import { Calendar, Eye, Edit3, Printer, AlertCircle, ChevronLeft } from 'lucide-react';
 import { SCHOOL_NAME } from '../config/siteLinks';
@@ -17,13 +17,24 @@ export default function TimetablePage() {
   const initialSubDate = searchParams.get('date') || undefined;
   const timetableRef = useRef<TimetableSmartHandle>(null);
 
-  const [editMode, setEditMode] = useState<boolean>(() => Boolean(initialSubTeacher || initialSubDate));
+  const [bannerSub, setBannerSub] = useState<{ teacherName?: string; date?: string } | null>(null);
+  const querySubKey = `${initialSubTeacher || ''}|${initialSubDate || ''}|${bannerSub?.teacherName || ''}|${bannerSub?.date || ''}`;
+  const [editToggle, setEditToggle] = useState<{ key: string; value: boolean }>(() => ({
+    key: querySubKey,
+    value: Boolean(initialSubTeacher || initialSubDate),
+  }));
+  // Auto-enable edit mode whenever a ?subTeacher= / ?date= link or leave-banner action targets a substitute
+  const editMode = editToggle.key === querySubKey
+    ? editToggle.value
+    : Boolean(initialSubTeacher || initialSubDate || bannerSub);
+  const setEditMode = (next: boolean) => setEditToggle({ key: querySubKey, value: next });
   const [approvedLeaves, setApprovedLeaves] = useState<ApprovedLeaveItem[]>([]);
 
-  // leave records are staff data; visitors see the timetable without today's substitutes
-  const signedIn = useSignedIn();
+  // leave records are teacher/admin staff data; visitors and news editors must not subscribe
+  const signedIn = useFirestoreAuthed();
+  const canReadLeaves = signedIn && teacherAuth.authed && teacherAuth.role !== 'editor';
   useEffect(() => {
-    if (!signedIn) return;
+    if (!canReadLeaves) return;
     return onSnapshot(
       query(collection(db, 'teacher_leaves'), where('status', '==', 'อนุมัติ')),
       snap => {
@@ -39,11 +50,11 @@ export default function TimetablePage() {
         setApprovedLeaves([]);
       }
     );
-  }, [signedIn]);
+  }, [canReadLeaves]);
 
   const effectiveApprovedLeaves = useMemo(
-    () => (signedIn ? approvedLeaves : []),
-    [signedIn, approvedLeaves]
+    () => (canReadLeaves ? approvedLeaves : []),
+    [canReadLeaves, approvedLeaves]
   );
 
   const today = todayIso();
@@ -101,10 +112,11 @@ export default function TimetablePage() {
             {canEditTimetable && (
               <button
                 onClick={() => {
-                  setEditMode(true);
-                  setTimeout(() => {
-                    timetableRef.current?.openSubTab(activeLeaves[0]?.teacherName, today);
-                  }, 0);
+                  const target = { teacherName: activeLeaves[0]?.teacherName, date: today };
+                  setBannerSub(target);
+                  if (!isReadOnly) {
+                    timetableRef.current?.openSubTab(target.teacherName, target.date);
+                  }
                 }}
                 style={{
                   background: '#D97706', color: 'white', border: 'none', borderRadius: 8,
@@ -219,8 +231,8 @@ export default function TimetablePage() {
           ref={timetableRef}
           readOnly={isReadOnly}
           approvedLeaves={effectiveApprovedLeaves}
-          initialSubTeacher={initialSubTeacher}
-          initialSubDate={initialSubDate}
+          initialSubTeacher={bannerSub?.teacherName || initialSubTeacher}
+          initialSubDate={bannerSub?.date || initialSubDate}
         />
       </div>
     </SmartSchoolLayout>

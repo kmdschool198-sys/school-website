@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { createPortal } from 'react-dom';
-import { collection, deleteField, doc, onSnapshot, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { collection, deleteField, doc, onSnapshot, runTransaction, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { TIMETABLE_BACKUP } from '../data/timetableData';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { usePersonnel } from '../utils/usePersonnel';
-import { useSignedIn } from '../utils/useSignedIn';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { resolveSchoolDay } from '../data/schoolCalendar';
 import { todayIso } from '../utils/dates';
@@ -79,6 +79,7 @@ interface DailyAbsentEntry {
   teacherId: string;
   teacherName?: string;
   reason?: string;
+  type?: string; // legacy field used by older substitute entries
   coveredRoomId?: string; // ห้องที่ครูติดติว/ดูแลแทน (เช่น ป.1/1) เพื่อปลดล็อกสลับกับครูที่สอนห้องนั้น
   periods: DailySubPeriod[];
 }
@@ -295,8 +296,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
   { readOnly = false, approvedLeaves = EMPTY_APPROVED_LEAVES, initialSubTeacher, initialSubDate },
   ref
 ) {
-  const signedIn = useSignedIn();
-  const { classes: rosterClasses } = useSchoolRoster();
+  const signedIn = useFirestoreAuthed();
+  const { classes: rosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   const personnelTeachers = usePersonnel('teacher');
   const { holidays, schoolDays } = useSchoolDays();
   const [clubs, setClubs] = useState<Club[]>([]);
@@ -341,6 +342,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
   const [draftSubMap, setDraftSubMap] = useState<Record<string, string>>({}); // key: `${roomId}_${slotId}` -> subTeacherName
   const [allowCoTeachOverride, setAllowCoTeachOverride] = useState<boolean>(false);
   const appliedQueryRef = useRef<string>('');
+  const loadedDraftContextRef = useRef<string>('');
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -517,17 +519,18 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       if (matched) {
         setSubAbsentTeacherId(matched.id);
         appliedQueryRef.current = key;
+      } else {
+        // Wait for personnel, roster (for kindergarten homeroom), and cloud timetable to finish loading
+        if (personnelTeachers.length === 0 || !rosterLoaded || cloudStatus === 'connecting') return;
+        appliedQueryRef.current = key;
       }
-      // Wait for allTeachers (including personnel) to finish loading if not yet matched
-      if (!matched && personnelTeachers.length === 0) return;
-      appliedQueryRef.current = key;
     } else {
       appliedQueryRef.current = key;
     }
     setView('sub');
-  }, [readOnly, initialSubTeacher, initialSubDate, allTeachers, personnelTeachers.length]);
+  }, [readOnly, initialSubTeacher, initialSubDate, allTeachers, personnelTeachers.length, rosterLoaded, cloudStatus]);
 
-  // Firestore listener (never silently wipe unsaved dirty local edits)
+  // Firestore listener (never silently wipe unsaved dirty local edits, but always keep daily substitutes synced)
   useEffect(() => {
     return onSnapshot(
       doc(db, 'config', 'timetable'),
@@ -537,6 +540,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           if (d.rooms?.length && d.teachers && d.subjects && d.slots && d.days && d.sched) {
             if (dirtyRef.current) {
               setRemoteUpdatePending(d);
+              setData(prev => ({ ...prev, substitute: d.substitute }));
             } else {
               setData(d);
               setRemoteUpdatePending(null);
@@ -658,7 +662,15 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         const d: TTData = parsed.profiles
           ? parsed.profiles[Object.keys(parsed.profiles)[0]].data
           : parsed;
-        if (!d.rooms || !d.teachers) throw new Error('โครงสร้างไฟล์ไม่ถูกต้อง');
+        if (
+          !Array.isArray(d.rooms) || d.rooms.length === 0 ||
+          !Array.isArray(d.teachers) ||
+          !Array.isArray(d.slots) || d.slots.length === 0 ||
+          !Array.isArray(d.days) || d.days.length === 0 ||
+          !d.sched || typeof d.sched !== 'object'
+        ) {
+          throw new Error('โครงสร้างไฟล์ไม่ครบถ้วน (ต้องมี rooms, teachers, slots, days และ sched)');
+        }
         if (!confirm(`โหลดข้อมูลจากไฟล์? (${d.rooms.length} ห้อง, ${d.teachers.length} ครู — ของเดิมจะถูกแทนที่)`)) return;
         setData(d);
         markDirty(true);
@@ -895,7 +907,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         const k = cellKey(room.id, slot.id, subWeekday);
         const cell = data.sched[k];
         if (!cell || cell.free) return;
-        if (cell.teacher && normalizePersonName(cell.teacher) === targetNorm) {
+        const activeT = cell.substitute || getEffectiveTeacher(cell);
+        if (activeT && normalizePersonName(activeT) === targetNorm) {
           list.push({
             slot,
             room,
@@ -945,8 +958,23 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     return list.sort((a, b) => a.slot.id - b.slot.id);
   }, [selectedAbsentName, subWeekday, isSubDateBlockedWeekend, data.slots, data.rooms, data.sched, getKindergartenRoomForTeacher, clubs]);
 
-  // Load existing saved daily sub assignments when date / absent teacher changes
+  const stripCoveredRoomSuffix = useCallback((reason?: string) => {
+    return (reason || '').replace(/\s*\(ติว\/ดูแล [^)]+\)/g, '').trim();
+  }, []);
+
+  const entryBaseReason = useCallback(
+    (entry?: Pick<DailyAbsentEntry, 'reason' | 'type'>) =>
+      stripCoveredRoomSuffix(entry?.reason || entry?.type || ''),
+    [stripCoveredRoomSuffix]
+  );
+
+  // Load existing saved daily sub assignments ONLY when date/teacher/cloud readiness changes
+  // (never wipe an in-progress draft when an unrelated snapshot arrives)
   useEffect(() => {
+    const contextKey = `${subDate}|${subAbsentTeacherId}|${cloudStatus === 'connecting' ? '0' : '1'}`;
+    if (loadedDraftContextRef.current === contextKey) return;
+    loadedDraftContextRef.current = contextKey;
+
     const dailyRec = data.substitute?.[subDate];
     const targetNorm = normalizePersonName(selectedAbsentName);
     const existingEntry = dailyRec?.absentList?.find(
@@ -954,39 +982,43 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     );
     const nextDraft: Record<string, string> = {};
     if (existingEntry) {
-      if (existingEntry.reason) setSubReason(existingEntry.reason);
+      const cleanReason = entryBaseReason(existingEntry);
+      setSubReason(cleanReason || LEAVE_REASONS[0]);
       setSubCoveredRoomId(existingEntry.coveredRoomId || '');
       existingEntry.periods?.forEach(p => {
         if (p.subTeacher) {
-          nextDraft[`${p.roomId}_${p.slotId}`] = p.subTeacher;
+          const matchedT = allTeachers.find(
+            t => normalizePersonName(teacherName(t)) === normalizePersonName(p.subTeacher)
+          );
+          nextDraft[`${p.roomId}_${p.slotId}`] = matchedT ? teacherName(matchedT) : p.subTeacher;
         }
       });
     } else {
       setSubCoveredRoomId('');
       const leaveMatch = getApprovedLeaveForTeacher(selectedAbsentName, subAbsentTeacherId);
-      if (leaveMatch?.type) {
-        const matchedReason = LEAVE_REASONS.find(r => r.includes(leaveMatch.type));
-        if (matchedReason) setSubReason(matchedReason);
-      }
+      const matchedReason = leaveMatch?.type
+        ? LEAVE_REASONS.find(r => r.includes(leaveMatch.type))
+        : undefined;
+      setSubReason(matchedReason || LEAVE_REASONS[0]);
     }
     setDraftSubMap(nextDraft);
-  }, [subDate, subAbsentTeacherId, selectedAbsentName, data.substitute, getApprovedLeaveForTeacher]);
+  }, [subDate, subAbsentTeacherId, selectedAbsentName, cloudStatus, data.substitute, allTeachers, getApprovedLeaveForTeacher, entryBaseReason]);
 
   const formatEntryReason = useCallback((reason?: string, coveredRoomId?: string) => {
-    const base = (reason || 'ไปราชการ / ลา').trim();
+    const base = stripCoveredRoomSuffix(reason) || 'ไปราชการ / ลา';
     if (!coveredRoomId) return base;
     const roomMatch = data.rooms.find(r => r.id === coveredRoomId);
     const rLabel = roomMatch?.label || coveredRoomId;
-    if (base.includes(rLabel)) return base;
     return `${base} (ติว/ดูแล ${rLabel})`;
-  }, [data.rooms]);
+  }, [data.rooms, stripCoveredRoomSuffix]);
 
   // Helper: Find available free teachers for a given (day, slotId)
   const getAvailableTeachersForSlot = (
     day: string,
     slotId: number,
     excludeTeacherName: string,
-    excludeDraftKey?: string
+    excludeDraftKey?: string,
+    ignoreDraftSubMap = false
   ) => {
     const dailyRec = data.substitute?.[subDate];
     const excludeNorm = normalizePersonName(excludeTeacherName);
@@ -1019,21 +1051,23 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       });
     });
 
-    // Also check current draftSubMap for another room in the same slotId
-    Object.entries(draftSubMap).forEach(([dKey, subT]) => {
-      if (!subT || dKey === excludeDraftKey) return;
-      const lastUnderscore = dKey.lastIndexOf('_');
-      if (lastUnderscore < 0) return;
-      const dRoomId = dKey.slice(0, lastUnderscore);
-      const dSlotId = Number(dKey.slice(lastUnderscore + 1));
-      if (dSlotId === slotId) {
-        const norm = normalizePersonName(subT);
-        const roomLabel = findRoomById(dRoomId)?.label || dRoomId;
-        const prev = subbingOtherMap.get(norm) || [];
-        prev.push(roomLabel);
-        subbingOtherMap.set(norm, prev);
-      }
-    });
+    // Also check current draftSubMap for another room in the same slotId (skip when recomputing auto-assign from scratch)
+    if (!ignoreDraftSubMap) {
+      Object.entries(draftSubMap).forEach(([dKey, subT]) => {
+        if (!subT || dKey === excludeDraftKey) return;
+        const lastUnderscore = dKey.lastIndexOf('_');
+        if (lastUnderscore < 0) return;
+        const dRoomId = dKey.slice(0, lastUnderscore);
+        const dSlotId = Number(dKey.slice(lastUnderscore + 1));
+        if (dSlotId === slotId) {
+          const norm = normalizePersonName(subT);
+          const roomLabel = findRoomById(dRoomId)?.label || dRoomId;
+          const prev = subbingOtherMap.get(norm) || [];
+          prev.push(roomLabel);
+          subbingOtherMap.set(norm, prev);
+        }
+      });
+    }
 
     // Count how many periods each teacher teaches on `day`
     const dayLoadMap: Record<string, number> = {};
@@ -1148,7 +1182,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
 
     periodsToAssign.forEach(item => {
       const usedInThisSlot = assignedAtSlot.get(item.slot.id) || new Set<string>();
-      const candidates = getAvailableTeachersForSlot(subWeekday, item.slot.id, selectedAbsentName)
+      const candidates = getAvailableTeachersForSlot(subWeekday, item.slot.id, selectedAbsentName, undefined, true)
         .filter(c => c.isFree && !usedInThisSlot.has(normalizePersonName(c.name)));
 
       if (candidates.length > 0) {
@@ -1182,9 +1216,70 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     }
   };
 
-  // Save Daily Substitute Record into `config/timetable` via targeted dot-notation update
+  // Atomic transaction updater for `substitute.<dateStr>` so concurrent admins never clobber each other's absentList
+  const mutateDailySubTransaction = async (
+    dateStr: string,
+    updater: (currentDay: DailySubRecord | undefined) => DailySubRecord | null,
+    successMsg: string
+  ): Promise<{ ok: boolean; updatedDay: DailySubRecord | null }> => {
+    if (readOnly) return { ok: false, updatedDay: null };
+    setLoading(true);
+    setCloudStatus('saving');
+    setCloudError('');
+    const refDoc = doc(db, 'config', 'timetable');
+    const meta = {
+      updatedAt: serverTimestamp(),
+      updatedBy: auth.currentUser?.email || null,
+    };
+    try {
+      let finalDay: DailySubRecord | null = null;
+      await runTransaction(db, async tx => {
+        const snap = await tx.get(refDoc);
+        if (!snap.exists()) {
+          finalDay = updater(undefined);
+          const cleanBase = JSON.parse(JSON.stringify(data)) as TTData;
+          const nextSub = { ...(cleanBase.substitute || {}) };
+          if (finalDay) nextSub[dateStr] = finalDay;
+          else delete nextSub[dateStr];
+          tx.set(refDoc, { ...cleanBase, substitute: nextSub, schemaVersion: 1, ...meta }, { merge: true });
+          return;
+        }
+        const remote = snap.data() as TTData;
+        const remoteDay = remote.substitute?.[dateStr];
+        finalDay = updater(remoteDay);
+        if (finalDay) {
+          tx.update(refDoc, { [`substitute.${dateStr}`]: finalDay, ...meta });
+        } else {
+          tx.update(refDoc, { [`substitute.${dateStr}`]: deleteField(), ...meta });
+        }
+      });
+      setData(prev => {
+        const nextSub = { ...(prev.substitute || {}) };
+        if (finalDay) nextSub[dateStr] = finalDay;
+        else delete nextSub[dateStr];
+        return { ...prev, substitute: nextSub };
+      });
+      setSavedAt(new Date());
+      setCloudStatus('ready');
+      showToast(successMsg);
+      return { ok: true, updatedDay: finalDay };
+    } catch (e: unknown) {
+      setCloudStatus('error');
+      setCloudError('บันทึกไม่สำเร็จ กรุณาตรวจสอบสิทธิ์ผู้ใช้และอินเทอร์เน็ต');
+      alert('❌ บันทึกไม่สำเร็จ: ' + (e instanceof Error ? e.message : String(e)));
+      return { ok: false, updatedDay: null };
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Save Daily Substitute Record into `config/timetable` atomically via Firestore transaction
   const saveDailySubAssignment = async (): Promise<boolean> => {
     if (readOnly) return false;
+    if (cloudStatus === 'connecting') {
+      alert('⏳ กำลังโหลดข้อมูลตารางสอนจากระบบกลาง กรุณารอสักครู่แล้วกดบันทึกอีกครั้ง');
+      return false;
+    }
     if (!subDate || !parseLocalIso(subDate)) {
       alert('กรุณาเลือกวันที่ที่ถูกต้อง');
       return false;
@@ -1222,6 +1317,30 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       return false;
     }
 
+    // Reverse conflict check: warn if this newly-absent teacher was already assigned as a subTeacher for someone else today
+    const targetNorm = normalizePersonName(selectedAbsentName);
+    const reverseConflicts: string[] = [];
+    (data.substitute?.[subDate]?.absentList || []).forEach(other => {
+      const isSelf =
+        other.teacherId === subAbsentTeacherId ||
+        (other.teacherName && targetNorm && normalizePersonName(other.teacherName) === targetNorm);
+      if (isSelf) return;
+      const otherName = other.teacherName || teacherName(allTeachers.find(t => t.id === other.teacherId)) || other.teacherId;
+      (other.periods || []).forEach(p => {
+        if (p.subTeacher && targetNorm && normalizePersonName(p.subTeacher) === targetNorm) {
+          const slotLabel = data.slots.find(s => s.id === p.slotId)?.label || `คาบ ${p.slotId}`;
+          const roomLabel = findRoomById(p.roomId)?.label || p.roomId;
+          reverseConflicts.push(`- ${slotLabel} ชั้น ${roomLabel} (เดิมจัดให้สอนแทน ${otherName})`);
+        }
+      });
+    });
+    if (reverseConflicts.length > 0) {
+      const okReverse = confirm(
+        `⚠️ แจ้งเตือนครูลาซ้ำซ้อนในวันที่ ${subDate}:\n${selectedAbsentName} ถูกจัดเป็น "ครูผู้สอนแทน" ให้ครูท่านอื่นอยู่แล้ว:\n\n${reverseConflicts.join('\n')}\n\nต้องการบันทึกต่อไปหรือไม่? (อย่าลืมกลับไปเปลี่ยนผู้สอนแทนให้ครูท่านนั้นด้วย)`
+      );
+      if (!okReverse) return false;
+    }
+
     // Validate double-booking & absent/leave teacher conflicts before saving
     const hardBlocks: string[] = [];
     const busyConflicts: string[] = [];
@@ -1253,41 +1372,35 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       if (!okOverride) return false;
     }
 
-    const existingDay = data.substitute?.[subDate];
-    const dayRecord: DailySubRecord = existingDay
-      ? JSON.parse(JSON.stringify(existingDay))
-      : { absentList: [] };
-
-    const targetNorm = normalizePersonName(selectedAbsentName);
-    const existingIdx = dayRecord.absentList.findIndex(
-      a => a.teacherId === subAbsentTeacherId || (a.teacherName && targetNorm && normalizePersonName(a.teacherName) === targetNorm)
-    );
+    const baseReason = stripCoveredRoomSuffix(subReason) || LEAVE_REASONS[0];
     const entry: DailyAbsentEntry = {
       teacherId: subAbsentTeacherId,
       teacherName: selectedAbsentName,
-      reason: formatEntryReason(subReason, subCoveredRoomId),
+      reason: baseReason,
       ...(subCoveredRoomId ? { coveredRoomId: subCoveredRoomId } : {}),
       periods: periodsPayload,
     };
 
-    if (existingIdx >= 0) {
-      dayRecord.absentList[existingIdx] = entry;
-    } else {
-      dayRecord.absentList.push(entry);
-    }
-    dayRecord.updatedAt = new Date().toISOString();
-
-    const ok = await patchTimetableFields(
-      { [`substitute.${subDate}`]: dayRecord },
-      { substitute: { ...(data.substitute || {}), [subDate]: dayRecord } },
+    const { ok } = await mutateDailySubTransaction(
+      subDate,
+      remoteDay => {
+        const dayRecord: DailySubRecord = remoteDay
+          ? JSON.parse(JSON.stringify(remoteDay))
+          : { absentList: [] };
+        if (!Array.isArray(dayRecord.absentList)) dayRecord.absentList = [];
+        const existingIdx = dayRecord.absentList.findIndex(
+          a => a.teacherId === subAbsentTeacherId || (a.teacherName && targetNorm && normalizePersonName(a.teacherName) === targetNorm)
+        );
+        if (existingIdx >= 0) {
+          dayRecord.absentList[existingIdx] = entry;
+        } else {
+          dayRecord.absentList.push(entry);
+        }
+        dayRecord.updatedAt = new Date().toISOString();
+        return dayRecord;
+      },
       `✅ บันทึกใบจัดสอนแทนประจำวันที่ ${subDate} เรียบร้อยแล้ว`
     );
-    if (ok) {
-      setData(prev => ({
-        ...prev,
-        substitute: { ...(prev.substitute || {}), [subDate]: dayRecord },
-      }));
-    }
     return ok;
   };
 
@@ -1300,14 +1413,18 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       a => a.teacherId === subAbsentTeacherId || (a.teacherName && targetNorm && normalizePersonName(a.teacherName) === targetNorm)
     );
     if (!saved) return true;
-    const savedMap = new Map((saved.periods || []).map(p => [`${p.roomId}_${p.slotId}`, p.subTeacher]));
+    const savedMap = new Map(
+      (saved.periods || []).map(p => [`${p.roomId}_${p.slotId}`, normalizePersonName(p.subTeacher)])
+    );
+    const savedReasonBase = entryBaseReason(saved) || LEAVE_REASONS[0];
+    const curReasonBase = stripCoveredRoomSuffix(subReason) || LEAVE_REASONS[0];
     return (
       filled.length !== savedMap.size ||
-      filled.some(([k, v]) => savedMap.get(k) !== v) ||
-      (saved.reason || '') !== formatEntryReason(subReason, subCoveredRoomId) ||
+      filled.some(([k, v]) => savedMap.get(k) !== normalizePersonName(v)) ||
+      savedReasonBase !== curReasonBase ||
       (saved.coveredRoomId || '') !== subCoveredRoomId
     );
-  }, [draftSubMap, data.substitute, subDate, subAbsentTeacherId, selectedAbsentName, subReason, subCoveredRoomId, formatEntryReason]);
+  }, [draftSubMap, data.substitute, subDate, subAbsentTeacherId, selectedAbsentName, subReason, subCoveredRoomId, entryBaseReason, stripCoveredRoomSuffix]);
 
   // Print the substitute sheet of subDate; unsaved assignments are saved first so the paper matches the record
   const printDailySubSheet = async () => {
@@ -1342,35 +1459,22 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
   }));
 
   const removeDailyAbsentEntry = async (dateStr: string, teacherId: string) => {
-    if (!confirm('ต้องการลบรายการจัดสอนแทนนี้ใช่หรือไม่?')) return;
-    const existingDay = data.substitute?.[dateStr];
-    if (!existingDay) return;
-    const filtered = (existingDay.absentList || []).filter(a => a.teacherId !== teacherId);
-
-    const nextSub = { ...(data.substitute || {}) };
-    let dotPayload: Record<string, unknown>;
-    if (filtered.length === 0) {
-      delete nextSub[dateStr];
-      dotPayload = { [`substitute.${dateStr}`]: deleteField() };
-    } else {
-      const updatedDay: DailySubRecord = { ...existingDay, absentList: filtered, updatedAt: new Date().toISOString() };
-      nextSub[dateStr] = updatedDay;
-      dotPayload = { [`substitute.${dateStr}`]: updatedDay };
+    if (cloudStatus === 'connecting') {
+      alert('⏳ กำลังโหลดข้อมูลจากระบบกลาง กรุณารอสักครู่');
+      return;
     }
-
-    const ok = await patchTimetableFields(
-      dotPayload,
-      { substitute: nextSub },
+    if (!confirm('ต้องการลบรายการจัดสอนแทนนี้ใช่หรือไม่?')) return;
+    await mutateDailySubTransaction(
+      dateStr,
+      remoteDay => {
+        if (!remoteDay) return null;
+        const filtered = (remoteDay.absentList || []).filter(a => a.teacherId !== teacherId);
+        if (filtered.length === 0) return null;
+        return { ...remoteDay, absentList: filtered, updatedAt: new Date().toISOString() };
+      },
       '🗑️ ลบรายการจัดสอนแทนเรียบร้อยแล้ว'
     );
-    if (ok) {
-      setData(prev => {
-        const s = { ...(prev.substitute || {}) };
-        if (filtered.length === 0) delete s[dateStr];
-        else s[dateStr] = { ...existingDay, absentList: filtered, updatedAt: new Date().toISOString() };
-        return { ...prev, substitute: s };
-      });
-    }
+    loadedDraftContextRef.current = '';
   };
 
   const cancelStandingSubstitute = async (cellKeyStr: string) => {
@@ -2085,7 +2189,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                   slot: p.slotId,
                   day: p.day || getThaiWeekdayFromDate(dateStr) || '-',
                   dateStr,
-                  reason: absent.reason || 'ไปราชการ / ลา',
+                  reason: formatEntryReason(absent.reason || absent.type || 'ไปราชการ / ลา', absent.coveredRoomId),
                   room: findRoomById(p.roomId),
                   slotInfo: data.slots.find(s => s.id === p.slotId),
                   subject: p.subject || '-',
@@ -2125,7 +2229,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         if (isCurrentWithDraft) return;
         const periods = (ab.periods || []).filter(p => p.subTeacher);
         if (!periods.length) return;
-        const entry = grouped.get(abName) || { reason: formatEntryReason(ab.reason, ab.coveredRoomId), lines: [] };
+        const entry = grouped.get(abName) || { reason: formatEntryReason(ab.reason || ab.type, ab.coveredRoomId), lines: [] };
         periods.forEach(p => {
           const sInfo = data.slots.find(s => s.id === p.slotId);
           const rLabel = findRoomById(p.roomId)?.label || p.roomId;
@@ -2279,7 +2383,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                 <select
                   value={subWeekday}
                   disabled={isSubDateBlockedWeekend}
-                  onChange={e => setSubWeekday(e.target.value)}
+                  onChange={e => {
+                    setSubWeekday(e.target.value);
+                    setDraftSubMap({});
+                  }}
                   style={{
                     width: '100%', padding: '8px 10px', borderRadius: 9,
                     border: isWeekdayMismatch ? '1.5px solid #F59E0B' : '1px solid #CBD5E1',
@@ -2342,8 +2449,18 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                   onChange={e => {
                     const nextRoom = e.target.value;
                     setSubCoveredRoomId(nextRoom);
-                    if (nextRoom && subReason === LEAVE_REASONS[0]) {
-                      setSubReason('ติดภารกิจโรงเรียน');
+                    if (nextRoom) {
+                      if (subReason === LEAVE_REASONS[0]) {
+                        setSubReason('ติดภารกิจโรงเรียน');
+                      }
+                      // Remove any stale draft sub assignments for the room this teacher is covering
+                      setDraftSubMap(prev => {
+                        const next: Record<string, string> = {};
+                        Object.entries(prev).forEach(([k, v]) => {
+                          if (!k.startsWith(`${nextRoom}_`)) next[k] = v;
+                        });
+                        return next;
+                      });
                     }
                   }}
                   style={{
@@ -2650,6 +2767,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                   ? `— ไม่ต้องจัดแทน (ครูอยู่ชั้น ${item.room.label} อยู่แล้ว) —`
                                   : `— เลือกครูสอนแทน (${freeCandidates.length} คนว่างในคาบนี้) —`}
                               </option>
+                              {currentSub && !candidates.some(c => c.name === currentSub) && (
+                                <option value={currentSub}>⚠️ {currentSub} (ชื่อเดิมในระบบ)</option>
+                              )}
                               {swapCandidates.length > 0 && (
                                 <optgroup label={`🔄 ครูที่ว่างจากการสลับห้อง ${findRoomById(subCoveredRoomId)?.label || ''} (แนะนำ)`}>
                                   {swapCandidates.map(c => (
@@ -2723,12 +2843,13 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 14 }}>
                   <button
                     onClick={() => void saveDailySubAssignment()}
-                    disabled={loading || isSubDateBlockedWeekend}
+                    disabled={loading || isSubDateBlockedWeekend || cloudStatus === 'connecting'}
                     style={{
                       background: 'linear-gradient(135deg,#059669,#10B981)', color: 'white',
                       border: 'none', padding: '10px 22px', borderRadius: 12, fontWeight: 900,
-                      fontSize: '0.9rem', cursor: loading ? 'wait' : 'pointer',
+                      fontSize: '0.9rem', cursor: loading || cloudStatus === 'connecting' ? 'wait' : 'pointer',
                       display: 'inline-flex', alignItems: 'center', gap: 8,
+                      opacity: cloudStatus === 'connecting' ? 0.6 : 1,
                       boxShadow: '0 6px 16px rgba(5,150,105,0.28)',
                     }}
                   >
@@ -2892,10 +3013,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       const room = data.rooms.find(r => r.id === roomId);
       const roomLabel = room?.label || roomId;
       const effT = getEffectiveTeacher(cell);
-      const matches =
-        (cell.substitute && normalizePersonName(cell.substitute) === tNorm) ||
-        (cell.teacher && normalizePersonName(cell.teacher) === tNorm) ||
-        (effT && normalizePersonName(effT) === tNorm);
+      const matches = cell.substitute
+        ? normalizePersonName(cell.substitute) === tNorm
+        : ((cell.teacher && normalizePersonName(cell.teacher) === tNorm) ||
+            (effT && normalizePersonName(effT) === tNorm));
       if (matches) {
         const subj = data.subjects.find(s => s.name === cell.subject);
         const code = subj?.code || '-';
@@ -2964,8 +3085,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
             const cell = data.sched[k];
             if (!cell || cell.free) return;
             const effT = getEffectiveTeacher(cell);
-            if (cell.substitute && normalizePersonName(cell.substitute) === activeNorm) {
-              match = { roomLabel: r.label, subject: cell.subject || '-', isSub: true };
+            if (cell.substitute) {
+              if (normalizePersonName(cell.substitute) === activeNorm) {
+                match = { roomLabel: r.label, subject: cell.subject || '-', isSub: true };
+              }
             } else if ((cell.teacher && normalizePersonName(cell.teacher) === activeNorm) || (effT && normalizePersonName(effT) === activeNorm)) {
               match = { roomLabel: r.label, subject: cell.subject || '-', isSub: false };
             }
@@ -3069,6 +3192,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                       data.slots.map(s => {
                         const cellData = matrix[day]?.[s.id];
                         const schoolAct = SCHOOL_ACTIVITIES_MAP[`${s.id}${SEP}${day}`];
+                        const slotClubs = !cellData
+                          ? getClubsForTeacherAtSlotFromList(clubs, activeTeacher, day, s.id)
+                          : [];
 
                         return (
                           <React.Fragment key={s.id}>
@@ -3082,7 +3208,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                             )}
                             <td style={{
                               border: '1px solid #000', padding: '2px',
-                              background: cellData ? '#FFFFFF' : schoolAct ? '#FFFBEB' : '#FFFFFF',
+                              background: cellData ? '#FFFFFF' : slotClubs.length > 0 ? '#ECFDF5' : schoolAct ? '#FFFBEB' : '#FFFFFF',
                               verticalAlign: 'middle',
                             }}>
                               {cellData ? (
@@ -3092,6 +3218,15 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                   </div>
                                   <div style={{ fontSize: '6.8pt', color: '#475569', fontWeight: 700, marginTop: 1 }}>
                                     {cellData.roomLabel} {cellData.isSub && '(สอนแทน)'}
+                                  </div>
+                                </div>
+                              ) : slotClubs.length > 0 ? (
+                                <div>
+                                  <div style={{ fontWeight: 800, fontSize: '7.2pt', color: '#065F46', lineHeight: 1.2 }}>
+                                    {slotClubs.map(c => c.name).join(' / ')}
+                                  </div>
+                                  <div style={{ fontSize: '6.5pt', color: '#047857', fontWeight: 700 }}>
+                                    {slotClubs[0].type === 'ลูกเสือ-เนตรนารี' ? 'ลูกเสือ/เนตรนารี' : 'ชุมนุม'}
                                   </div>
                                 </div>
                               ) : schoolAct ? (
@@ -3379,7 +3514,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         return {
           id: a.teacherId,
           name: a.teacherName || teacherName(t) || '-',
-          reason: formatEntryReason(a.reason || 'ลา', a.coveredRoomId),
+          reason: formatEntryReason(a.reason || a.type || 'ลา', a.coveredRoomId),
           count: (a.periods || []).filter(p => p.subTeacher).length,
         };
       });
@@ -3702,7 +3837,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           selector=".tt-print-portal .tt-official-print-doc"
           landscape={view !== 'sub'}
           label="Word (.docx)"
-          onBeforeExport={view === 'sub' && hasUnsavedDraft && !readOnly ? async () => { await saveDailySubAssignment(); } : undefined}
+          onBeforeExport={view === 'sub' && hasUnsavedDraft && !readOnly ? async () => await saveDailySubAssignment() : undefined}
           style={{ padding: '8px 12px', borderRadius: 10, fontSize: '0.82rem' }}
         />
         <button
@@ -4206,7 +4341,7 @@ function CellEditor({
               </optgroup>
               <optgroup label="🟡 ครูที่ติดสอนห้องอื่นในคาบนี้ / ติดชุมนุม (เลือกสลับ/สอนควบได้)">
                 {teacherOptions.filter(o => !o.isFree).map(o => (
-                  <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff && !allowConflict}>
+                  <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff}>
                     {o.isPhattaraOff
                       ? `⚪ ${o.name} (${o.busyText})`
                       : `🟡 ${o.name} — ${o.busyText || 'ติดสอนห้องอื่น'}`}
@@ -4239,7 +4374,7 @@ function CellEditor({
                   {teacherOptions
                     .filter(o => !o.isFree && o.name !== teacher)
                     .map(o => (
-                      <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff && !allowConflict}>
+                      <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff}>
                         {o.isPhattaraOff
                           ? `⚪ ${o.name} (${o.busyText})`
                           : `🟡 ${o.name} (${o.busyText || 'ติดสอนห้องอื่น'})`}

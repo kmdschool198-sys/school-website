@@ -47,6 +47,20 @@ service cloud.firestore {
         );
     }
 
+    // ครูและผู้ดูแลระบบเท่านั้น (ไม่รวม role 'editor' ซึ่งเป็นผู้ดูแลข่าว/ประชาสัมพันธ์หน้าเว็บ)
+    function isTeacherOrAdmin() {
+      return request.auth != null
+        && (
+          request.auth.token.admin == true
+          || request.auth.token.role in ['owner', 'admin', 'teacher', 'super']
+          || isLegacyStaffAccount()
+          || (
+            isListedStaff()
+            && get(/databases/$(database)/documents/staff_users/$(authEmail())).data.role in ['owner', 'admin', 'teacher', 'super']
+          )
+        );
+    }
+
     function isStaffAdmin() {
       return request.auth != null
         && (
@@ -147,7 +161,7 @@ service cloud.firestore {
     // การนิเทศภายใน: admin บันทึก ครูอ่านได้เฉพาะผลของตนเอง (teacherEmail = อีเมลบัญชีตัวพิมพ์เล็ก)
     match /supervisions/{id} {
       allow read: if isStaffAdmin()
-        || (isStaff() && hasAuthEmail() && resource.data.teacherEmail == authEmail());
+        || (isTeacherOrAdmin() && hasAuthEmail() && resource.data.teacherEmail == authEmail());
       allow write: if isStaffAdmin();
     }
 
@@ -192,7 +206,8 @@ service cloud.firestore {
     //   home visits, janitor roster per commit bab4138, daily lunch/duty)
     // - Admin-only write: attendance_classes, timetable, grading_status_*, substitute_alerts, etc.
     match /config/{documentId} {
-      allow read: if isStaff()
+      allow read: if isTeacherOrAdmin()
+        || (isWebsiteEditor() && documentId in ['school_info', 'home_assets', 'students_count', 'timetable'])
         || documentId in ['school_info', 'home_assets', 'students_count', 'timetable'];
       allow write: if isStaffAdmin()
         || (
@@ -209,7 +224,7 @@ service cloud.firestore {
           )
         )
         || (
-          isStaff()
+          isTeacherOrAdmin()
           && (
             documentId in [
               'behavior_logs',
@@ -238,13 +253,13 @@ service cloud.firestore {
 
     // Public lookup is single-document only; collection listing is staff-only; publishing is admin-only.
     match /result_lookup/{lookupId} {
-      allow get: if isStaff() || resource.data.visible == true;
-      allow list: if isStaff();
+      allow get: if isTeacherOrAdmin() || resource.data.visible == true;
+      allow list: if isTeacherOrAdmin();
       allow write: if isStaffAdmin();
     }
 
     match /results/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isStaffAdmin();
     }
 
@@ -255,81 +270,116 @@ service cloud.firestore {
       allow write: if isStaffAdmin();
     }
 
-    // Sensitive school operations data (teachers & staff).
+    // Sensitive school operations data (teachers & admins only; website-only 'editor' excluded).
     match /attendance/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     // บันทึกกิจกรรมโฮมรูมรายวัน (ข้อมูลภายในโรงเรียน)
     match /homeroom/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_body_metrics/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_saving/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_plc/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_media/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_lesson_plan/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_remedial/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /log_project/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
+    // ใบลาครู: ครูส่ง/แก้/ลบได้เฉพาะใบลาที่รออนุมัติ (ห้ามอนุมัติเอง) แอดมินจัดการ/อนุมัติทั้งหมด
     match /teacher_leaves/{documentId} {
-      allow read, write: if isStaff();
+      allow read: if isTeacherOrAdmin();
+      allow create: if isStaffAdmin()
+        || (
+          isTeacherOrAdmin()
+          && request.resource.data.status == 'รออนุมัติ'
+          && (!('approverNote' in request.resource.data) || request.resource.data.approverNote == '')
+        );
+      allow update: if isStaffAdmin()
+        || (
+          isTeacherOrAdmin()
+          && resource.data.status == 'รออนุมัติ'
+          && request.resource.data.status == 'รออนุมัติ'
+          && request.resource.data.get('approverNote', '') == resource.data.get('approverNote', '')
+        );
+      allow delete: if isStaffAdmin()
+        || (isTeacherOrAdmin() && resource.data.status == 'รออนุมัติ');
     }
 
     match /teacher_trainings/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     // ชุมนุม: การสร้าง/แก้รายชื่อชุมนุมเฉพาะแอดมิน (ManageClubs ใช้ AdminOnly)
     // ครูที่ปรึกษาเช็คชื่อและประเมินผลใน club_attendance / club_evaluations
     match /clubs/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isStaffAdmin();
     }
 
     match /club_attendance/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
     match /club_evaluations/{documentId} {
-      allow read, write: if isStaff();
+      allow read, write: if isTeacherOrAdmin();
     }
 
-    // งานนักการภารโรง: ครูทุกคนบันทึกและประเมินได้ตาม commit bab4138
+    // งานนักการภารโรง: ครูบันทึกภารกิจเช้า-บ่ายได้ แต่ฟิลด์ประเมินผล (ดาว/ผลตามคำสั่ง/ความเห็นผู้ประเมิน) เฉพาะแอดมิน
     match /janitor_tasks/{documentId} {
-      allow read, write: if isStaff();
+      allow read: if isTeacherOrAdmin();
+      allow create: if isStaffAdmin()
+        || (
+          isTeacherOrAdmin()
+          && (!('complianceStatus' in request.resource.data) || request.resource.data.complianceStatus == 'รอตรวจประเมิน')
+          && (!('qualityStars' in request.resource.data) || request.resource.data.qualityStars == 0)
+          && (!('evaluatorName' in request.resource.data) || request.resource.data.evaluatorName == '')
+          && (!('evaluatorComment' in request.resource.data) || request.resource.data.evaluatorComment == '')
+        );
+      allow update: if isStaffAdmin()
+        || (
+          isTeacherOrAdmin()
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'complianceStatus',
+            'qualityStars',
+            'evaluatorName',
+            'evaluatorComment'
+          ])
+        );
+      allow delete: if isStaffAdmin();
     }
 
     // ข้อมูลรายวิชา (หากมีการใช้งานในระบบ)
     match /subjects/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isStaffAdmin();
     }
 
-    // ข้อมูลส่วนบุคคลนักเรียนจาก DMC (เลขบัตร ที่อยู่ ผู้ปกครอง สุขภาพ) — เฉพาะครูอ่าน แอดมินเขียน
+    // ข้อมูลส่วนบุคคลนักเรียนจาก DMC (เลขบัตร ที่อยู่ ผู้ปกครอง สุขภาพ) — เฉพาะครู/แอดมินอ่าน (ไม่รวม editor), แอดมินเขียน
     match /student_details/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isStaffAdmin();
     }
 
@@ -361,12 +411,10 @@ service cloud.firestore {
       allow read, write: if isStaffAdmin();
     }
 
-    // ระบบงานพัสดุและจัดซื้อจัดจ้างครบวงจร (ครูอ่านและสร้างคำขอ/ฉบับร่างได้ เจ้าหน้าที่พัสดุและแอดมินจัดการทั้งหมด)
-    // หมายเหตุ: คง allow read: if isStaff() เพื่อให้ onSnapshot(collection(...)) ฝั่งครูไม่พังด้วย permission-denied
-    // การซ่อนข้อมูลอ่อนไหวของผู้ขาย (เช่น idCardImage) สำหรับผู้ที่ไม่ใช่เจ้าของ/เจ้าหน้าที่ทำที่ UI
+    // ระบบงานพัสดุและจัดซื้อจัดจ้างครบวงจร (ครูและแอดมินอ่าน/สร้างคำขอได้ ไม่รวม editor; สำเนาบัตร ปชช. เก็บแยกใน subcollection /private)
     match /procurement_records/{documentId} {
-      allow read: if isStaff();
-      allow create: if isStaff()
+      allow read: if isTeacherOrAdmin();
+      allow create: if isTeacherOrAdmin()
         && (
           isSuppliesManager()
           || (
@@ -381,7 +429,7 @@ service cloud.firestore {
         );
       allow update: if isSuppliesManager()
         || (
-          isStaff()
+          isTeacherOrAdmin()
           && hasVerifiedAuthEmail()
           && resource.data.createdByEmail == authEmail()
           && request.resource.data.createdByEmail == authEmail()
@@ -394,42 +442,53 @@ service cloud.firestore {
         );
       allow delete: if isSuppliesManager()
         || (
-          isStaff()
+          isTeacherOrAdmin()
           && hasVerifiedAuthEmail()
           && resource.data.createdByEmail == authEmail()
           && (!('approvalStatus' in resource.data) || resource.data.approvalStatus in ['draft', 'rejected'])
         );
+
+      // เอกสารแนบอ่อนไหว (เช่น สำเนาบัตรประชาชนผู้ขาย/ผู้สำรองจ่าย) — อ่าน/เขียนได้เฉพาะเจ้าหน้าที่พัสดุหรือผู้สร้างชุดนั้น
+      match /private/{privateId} {
+        allow read, write: if isSuppliesManager()
+          || (
+            isTeacherOrAdmin()
+            && hasVerifiedAuthEmail()
+            && exists(/databases/$(database)/documents/procurement_records/$(documentId))
+            && get(/databases/$(database)/documents/procurement_records/$(documentId)).data.createdByEmail == authEmail()
+          );
+      }
     }
 
     match /procurement_projects/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /procurement_vendors/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow create, update, delete: if isSuppliesManager();
     }
 
     match /inventory_assets/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_materials/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_stock_logs/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow create: if isSuppliesManager();
       allow update, delete: if isStaffAdmin();
     }
 
     match /inventory_requisitions/{documentId} {
-      allow read: if isStaff();
-      allow create: if isStaff()
+      allow read: if isTeacherOrAdmin();
+      allow create: if isTeacherOrAdmin()
         && (
           isSuppliesManager()
           || (
@@ -448,7 +507,7 @@ service cloud.firestore {
       allow update: if isSuppliesManager();
       allow delete: if isSuppliesManager()
         || (
-          isStaff()
+          isTeacherOrAdmin()
           && hasVerifiedAuthEmail()
           && resource.data.requesterEmail == authEmail()
           && resource.data.status == 'pending'
@@ -456,27 +515,27 @@ service cloud.firestore {
     }
 
     match /inventory_audits/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_monthly_counts/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_borrows/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_repairs/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 
     match /inventory_fy_closures/{documentId} {
-      allow read: if isStaff();
+      allow read: if isTeacherOrAdmin();
       allow write: if isSuppliesManager();
     }
 

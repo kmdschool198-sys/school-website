@@ -208,11 +208,11 @@ function DashboardView({ userName, role, suppliesOfficer }: { userName: string; 
       const attDoc = todayAttDocs.find(d => d.classId === rm.classId);
       const isChecked = !!(attDoc && attDoc.records && Object.keys(attDoc.records).length > 0);
 
-      let presentCount = total;
+      let presentCount = 0;
       if (isChecked && attDoc) {
         presentCount = Object.values(attDoc.records).filter(r => r.status === 'present').length;
       }
-      const pct = total > 0 ? Math.round((presentCount / total) * 100) : 100;
+      const pct = isChecked && total > 0 ? Math.round((presentCount / total) * 100) : 0;
 
       return {
         roomId: rm.classId,

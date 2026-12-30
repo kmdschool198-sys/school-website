@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { arrayRemove, arrayUnion, collection, doc, onSnapshot, setDoc, deleteDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { usePersonnel } from '../utils/usePersonnel';
 import { OFFICIAL_PERSONNEL } from '../data/personnelRoster';
@@ -44,7 +45,9 @@ export default function ClubsManager() {
     return names;
   }, [personnel]);
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'clubs'),
       snap => {
@@ -58,7 +61,7 @@ export default function ClubsManager() {
         toast.error('โหลดรายชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   const create = () => setEditing({
     isNew: true,

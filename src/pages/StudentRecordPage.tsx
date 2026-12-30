@@ -9,6 +9,7 @@ import { Printer } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useAcademicData } from '../utils/academicStorage';
 import {
   INITIAL_ACADEMIC_DATA,
@@ -64,17 +65,19 @@ function StudentRecord({ auth }: { auth: { role: Role; name: string; authed: boo
   const cls = classesData.find(c => c.classId === classId) || classesData[0];
   const student = cls?.students.find(s => s.code === studentCode);
 
-  // earlier years: one score document per year, read once
+  // earlier years: one score document per year, read once (only with real Firebase Auth session)
+  const firestoreAuthed = useFirestoreAuthed();
   const [pastYears, setPastYears] = useState<{ year: string; saved: SavedYear }[]>([]);
   const currentYear = cls?.year || '2569';
   useEffect(() => {
+    if (!firestoreAuthed) return;
     let cancelled = false;
     Promise.all(yearsBack(currentYear, YEARS_TO_LOOK_BACK).map(async year => {
       const snap = await getDoc(doc(db, 'config', `academic_scores_${year}`)).catch(() => null);
       return snap?.exists() ? { year, saved: (snap.data().scores || {}) as SavedYear } : null;
     })).then(list => { if (!cancelled) setPastYears(list.filter((x): x is { year: string; saved: SavedYear } => !!x)); });
     return () => { cancelled = true; };
-  }, [currentYear]);
+  }, [firestoreAuthed, currentYear]);
 
   if (!cls) {
     const stillLoading = allClasses.length === 0;

@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react';
 import {
+  PORPOR6_EXCLUDED_TECH_CODES,
   calculateStudentGPA,
   scoreScheme,
   type ClassAcademicData,
@@ -174,11 +175,15 @@ export default function SssPorPor6PrintBook({
     [classData.subjects]
   );
 
-  // รวมและลำดับที่ของ ระหว่างเรียน 1, ระหว่างเรียน 2 และคะแนนสอบ (only students with every subject recorded)
+  // รวมและลำดับที่ของ ระหว่างเรียน 1, ระหว่างเรียน 2 และคะแนนสอบ (only students on the same scale get ranked)
   const termRanks = {
     t1: rowTotals(classData.students, st => classData.subjects.map(sub => half(0, st, sub.code))),
     t2: rowTotals(classData.students, st => classData.subjects.map(sub => half(1, st, sub.code))),
-    ex: rowTotals(classData.students, st => classData.subjects.map(sub => examOf(yearly, st.scores[sub.code]))),
+    ex: rowTotals(classData.students, st => classData.subjects.map(sub => {
+      const sc = st.scores[sub.code];
+      if (yearly && anyTerm2 && !hasTerm2(sc)) return null;
+      return examOf(yearly, sc);
+    })),
   };
 
   // แบ่งรายวิชาเป็นชุดละ 4 วิชาสำหรับชีต "สรุปผลสัมฤทธิ์ทางการเรียน" (เหมือน col_breaks ใน Excel)
@@ -381,7 +386,9 @@ export default function SssPorPor6PrintBook({
                 </td>
                 <td style={{ ...cellTd, fontWeight: 700 }}>กิจกรรมพัฒนาผู้เรียน (แนะแนว / ลูกเสือ / ชุมนุม / เพื่อสังคมฯ)</td>
                 <td style={{ ...cellTd, textAlign: 'center' }}>กิจกรรมเพิ่มเติม</td>
-                <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>120</td>
+                <td style={{ ...cellTd, textAlign: 'center', fontWeight: 800 }}>
+                  {classData.activities.reduce((n, a) => n + a.hours, 0)}
+                </td>
                 <td style={{ ...cellTd, textAlign: 'center' }}>-</td>
               </tr>
             </tbody>
@@ -749,12 +756,16 @@ export default function SssPorPor6PrintBook({
         const compRes = effectiveCompetencyResult(student);
         const isLastStudent = idx === targetStudents.length - 1;
         const actResult = student.activityResult;
+        const hasExcludedTechSubjects = classData.subjects.some(s => PORPOR6_EXCLUDED_TECH_CODES.includes(s.code));
         const reportSubjectRow = (subj: (typeof classData.subjects)[number]) => {
           const sc = student.scores[subj.code];
           const t2 = hasTerm2(sc);
+          const isExcludedGpa = PORPOR6_EXCLUDED_TECH_CODES.includes(subj.code);
           return (
             <tr key={subj.code}>
-              <td style={{ ...cellTd, textAlign: 'center', fontWeight: 700 }}>{subj.code}</td>
+              <td style={{ ...cellTd, textAlign: 'center', fontWeight: 700 }}>
+                {subj.code}{isExcludedGpa ? '*' : ''}
+              </td>
               <td style={cellTd}>{subj.name}</td>
               <td style={{ ...cellTd, textAlign: 'center' }}>{subj.hours}</td>
               {splits(subj.code) ? (
@@ -918,12 +929,19 @@ export default function SssPorPor6PrintBook({
                       ลำดับที่ในห้องเรียน: {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
                     </td>
                     <td colSpan={5} style={{ ...cellTd, textAlign: 'right', paddingRight: 10 }}>
-                      ระดับผลการเรียนเฉลี่ย (GPA)
+                      ระดับผลการเรียนเฉลี่ย (GPA){hasExcludedTechSubjects ? ' *' : ''}
                     </td>
                     <td colSpan={2} style={{ ...cellTd, textAlign: 'center', fontSize: '10pt' }}>
                       {gpaStats.gpaFormatted}
                     </td>
                   </tr>
+                  {hasExcludedTechSubjects && (
+                    <tr>
+                      <td colSpan={12} style={{ ...cellTd, fontSize: '7.5pt', color: '#475569' }}>
+                        * หมายเหตุ: รายวิชาที่มีเครื่องหมาย * (เทคโนโลยี/วิทยาการคำนวณ/ออกแบบฯ) แสดงผลการเรียนรายวิชาแต่ไม่นำไปคำนวณเกรดเฉลี่ยสะสม (GPA) ตามโครงสร้างหลักสูตรโรงเรียน
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
 
@@ -950,32 +968,35 @@ export default function SssPorPor6PrintBook({
                   </tbody>
                 </table>
 
-                {/* ขวา: อ่านคิดวิเคราะห์ + คุณลักษณะอันพึงประสงค์ + สมรรถนะสำคัญของผู้เรียน */}
-                <table style={{ width: '100%', borderCollapse: 'collapse', border: '1.2px solid #000', fontSize: '8.5pt' }}>
+                {/* ขวา: อ่านคิดวิเคราะห์ + คุณลักษณะอันพึงประสงค์ + สมรรถนะสำคัญของผู้เรียน (ครบ 4 ระดับ) */}
+                <table style={{ width: '100%', borderCollapse: 'collapse', border: '1.2px solid #000', fontSize: '8.2pt' }}>
                   <tbody>
                     <tr style={{ background: '#F8FAFC' }}>
-                      <th colSpan={3} style={cellTh}>การอ่าน คิดวิเคราะห์ และเขียนสื่อความ</th>
+                      <th colSpan={4} style={cellTh}>การอ่าน คิดวิเคราะห์ และเขียนสื่อความ</th>
                     </tr>
                     <tr>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.readThinkResult === 'ดีเยี่ยม')}ดีเยี่ยม</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.readThinkResult === 'ดี')}ดี</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.readThinkResult === 'ผ่าน')}ผ่าน</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.readThinkResult === 'ไม่ผ่าน')}ไม่ผ่าน</td>
                     </tr>
                     <tr style={{ background: '#F8FAFC' }}>
-                      <th colSpan={3} style={cellTh}>คุณลักษณะอันพึงประสงค์</th>
+                      <th colSpan={4} style={cellTh}>คุณลักษณะอันพึงประสงค์</th>
                     </tr>
                     <tr>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.traitResult === 'ดีเยี่ยม')}ดีเยี่ยม</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.traitResult === 'ดี')}ดี</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.traitResult === 'ผ่าน')}ผ่าน</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(student.traitResult === 'ไม่ผ่าน')}ไม่ผ่าน</td>
                     </tr>
                     <tr style={{ background: '#F8FAFC' }}>
-                      <th colSpan={3} style={cellTh}>สมรรถนะสำคัญของผู้เรียน</th>
+                      <th colSpan={4} style={cellTh}>สมรรถนะสำคัญของผู้เรียน</th>
                     </tr>
                     <tr>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ดีเยี่ยม')}ดีเยี่ยม</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ดี')}ดี</td>
                       <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ผ่าน')}ผ่าน</td>
+                      <td style={{ ...cellTd, textAlign: 'center' }}>{chk(compRes === 'ไม่ผ่าน')}ไม่ผ่าน</td>
                     </tr>
                   </tbody>
                 </table>

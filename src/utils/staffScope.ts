@@ -71,5 +71,6 @@ export function buildStaffScope(auth: { role: Role; name: string; authed: boolea
 }
 
 export function useStaffScope(auth: { role: Role; name: string; authed: boolean }, classes: ClassLike[]): StaffScope {
-  return useMemo(() => buildStaffScope(auth, classes), [auth.role, auth.name, auth.authed, classes]);
+  const { role, name, authed } = auth;
+  return useMemo(() => buildStaffScope({ role, name, authed }, classes), [role, name, authed, classes]);
 }

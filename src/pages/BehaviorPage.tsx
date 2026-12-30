@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
-import { arrayRemove, arrayUnion, doc, onSnapshot, runTransaction, setDoc } from 'firebase/firestore';
+import { arrayUnion, doc, onSnapshot, runTransaction, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { sameStudent } from '../utils/studentKey';
 import { useSchoolRoster, type UnifiedClassRoster } from '../utils/useSchoolRoster';
@@ -11,6 +11,7 @@ import {
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { downloadCsvReport } from '../utils/csvReport';
 import { SCHOOL_NAME, SCHOOL_AFFILIATION, DIRECTOR_NAME } from '../config/siteLinks';
 import { OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
@@ -159,8 +160,10 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
   const [printMode, setPrintMode] = useState<PrintDocMode>('none');
   const [printStudentCode, setPrintStudentCode] = useState<string | null>(null);
 
+  const firestoreAuthed = useFirestoreAuthed();
   // Subscribe to Firestore config/behavior_logs if available
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
       if (snap.exists()) {
         const data = snap.data() as { logs?: BehaviorLogEntry[] };
@@ -175,7 +178,7 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       console.error('BehaviorPage: failed to load behavior_logs', err);
       showToast('⚠️ โหลดข้อมูลพฤติกรรมไม่สำเร็จ (ใช้ข้อมูลล่าสุดในเครื่อง)', true);
     });
-  }, []);
+  }, [firestoreAuthed]);
 
   const BEHAVIOR_DOC = doc(db, 'config', 'behavior_logs');
 
@@ -200,7 +203,14 @@ function BehaviorContent({ userName, role }: { userName: string; role: Role }) {
       if (adds.length > 0) {
         await setDoc(BEHAVIOR_DOC, { logs: arrayUnion(...adds), updatedAt: Date.now() }, { merge: true });
       } else if (remove) {
-        await setDoc(BEHAVIOR_DOC, { logs: arrayRemove(remove), updatedAt: Date.now() }, { merge: true });
+        // Use atomic transaction filtering by id so legacy/mutated fields never break arrayRemove matching
+        await runTransaction(db, async tx => {
+          const snap = await tx.get(BEHAVIOR_DOC);
+          if (!snap.exists()) return;
+          const remoteLogs = Array.isArray(snap.data()?.logs) ? (snap.data().logs as BehaviorLogEntry[]) : [];
+          const filtered = remoteLogs.filter(l => l.id !== remove.id);
+          tx.set(BEHAVIOR_DOC, { logs: filtered, updatedAt: Date.now() }, { merge: true });
+        });
       }
       return true;
     } catch (err) {

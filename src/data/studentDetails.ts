@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { findDmcStudent } from './dmcStudentMaster';
-import { useSignedIn } from '../utils/useSignedIn';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
+import { studentCodeOf } from '../utils/studentKey';
 
 // Personal and health fields from the DMC 1/2569 student file. They are PDPA-protected, so they
 // live in Firestore (staff-only by firestore.rules) instead of the public JS bundle.
@@ -33,6 +34,15 @@ let cache: StudentDetailsMap = {};
 const listeners = new Set<(map: StudentDetailsMap) => void>();
 let unsubscribe: (() => void) | null = null;
 
+function clearDetailsSession() {
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  cache = {};
+  listeners.forEach(l => l(cache));
+}
+
 function subscribe(listener: (map: StudentDetailsMap) => void) {
   listeners.add(listener);
   if (!unsubscribe) {
@@ -42,30 +52,52 @@ function subscribe(listener: (map: StudentDetailsMap) => void) {
         cache = (snap.exists() ? (snap.data().students as StudentDetailsMap) : null) || {};
         listeners.forEach(l => l(cache));
       },
-      // Visitors who are not signed-in staff get permission-denied: they simply see no details
+      // Visitors or non-teacher editors get permission-denied: keep empty & detach cleanly
       () => {
         cache = {};
         listeners.forEach(l => l(cache));
-        unsubscribe = null;
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
       },
     );
+  } else {
+    listener(cache);
   }
   return () => {
     listeners.delete(listener);
+    if (listeners.size === 0 && unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
   };
 }
 
-/** Details for one student, matched the same way as findDmcStudent (code/id, then name). */
+/** Details for one student, matched by direct key / canonical student_<code> / DMC master fallback. */
 export function findStudentDetails(map: StudentDetailsMap, codeOrId?: string, name?: string): StudentDetails | undefined {
+  if (codeOrId) {
+    if (map[codeOrId]) return map[codeOrId];
+    const cleanCode = studentCodeOf(codeOrId);
+    if (cleanCode) {
+      if (map[`student_${cleanCode}`]) return map[`student_${cleanCode}`];
+      if (map[cleanCode]) return map[cleanCode];
+    }
+  }
   const dmc = findDmcStudent(codeOrId, name);
   return dmc ? map[dmc.id] : undefined;
 }
 
-/** Details keyed by DMC student id (e.g. "student_3206"); empty for visitors who are not staff. */
+/** Details keyed by DMC student id (e.g. "student_3206"); cleared immediately when user signs out. */
 export function useStudentDetails(): StudentDetailsMap {
-  const signedIn = useSignedIn();
-  const [map, setMap] = useState<StudentDetailsMap>(cache);
-  // a visitor's browser never asks for the details at all
-  useEffect(() => (signedIn ? subscribe(setMap) : undefined), [signedIn]);
+  const signedIn = useFirestoreAuthed();
+  const [map, setMap] = useState<StudentDetailsMap>(() => (signedIn ? cache : {}));
+  useEffect(() => {
+    if (!signedIn) {
+      clearDetailsSession();
+      return;
+    }
+    return subscribe(setMap);
+  }, [signedIn]);
   return signedIn ? map : {};
 }

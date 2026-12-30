@@ -27,8 +27,19 @@ export function studentCodeOf(idOrCode?: string): string {
 }
 
 export function sameStudent(rec: StudentLinked, s: StudentRef): boolean {
-  if (rec.studentId) return rec.studentId === s.id;
   const code = studentCodeOf(s.code || s.id);
-  if (rec.studentCode) return studentCodeOf(rec.studentCode) === code;
+  if (rec.studentId) {
+    if (rec.studentId === s.id) return true;
+    // Canonical student_<digits> id explicitly identifies a distinct student if its code disagrees
+    if (/^student_\d+$/.test(rec.studentId)) {
+      return !!code && studentCodeOf(rec.studentId) === code;
+    }
+    // Class-scoped legacy id (e.g. p1_3206 after grade promotion to p2_3206): fall back to studentCode
+    if (rec.studentCode && code) {
+      return studentCodeOf(rec.studentCode) === code;
+    }
+    return false;
+  }
+  if (rec.studentCode) return !!code && studentCodeOf(rec.studentCode) === code;
   return !!rec.studentName && normalizeThaiName(rec.studentName) === normalizeThaiName(s.name);
 }

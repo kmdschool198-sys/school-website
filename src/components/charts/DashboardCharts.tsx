@@ -4,6 +4,7 @@
 // direct value labels and the official report table on the same page is the table view.
 import { useState } from 'react';
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const SERIES = { blue: '#2a78d6', orange: '#eb6834', aqua: '#1baf7a' };
 const INK = '#0F172A';
 const INK_2 = '#475569';

@@ -10,6 +10,8 @@ import { Printer, Download, Calendar, Layers, Package } from 'lucide-react';
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
+import { useStaffScope } from '../utils/staffScope';
 import { downloadCsvReport } from '../utils/csvReport';
 import { DIRECTOR_NAME, DIRECTOR_POSITION, SCHOOL_AFFILIATION, SCHOOL_NAME } from '../config/siteLinks';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
@@ -60,12 +62,17 @@ export default function PrintHubPage() {
   if (!auth.authed) {
     return <TeacherLoginGate title="🖨️ ศูนย์รวมการพิมพ์ (One-Stop Print Hub)" />;
   }
-  return <OneStopPrintHub />;
+  return <OneStopPrintHub auth={auth} />;
 }
 
-function OneStopPrintHub() {
+function OneStopPrintHub({ auth }: { auth: ReturnType<typeof useTeacherAuth> }) {
   const { classesData } = useAcademicData();
-  const { classes: availableRooms } = useSchoolRoster();
+  const { classes: allRosterRooms } = useSchoolRoster();
+  const staffScope = useStaffScope(auth, allRosterRooms);
+  const availableRooms = useMemo(() => {
+    if (staffScope.isAdmin) return allRosterRooms;
+    return allRosterRooms.filter(r => staffScope.canManageClass(r));
+  }, [allRosterRooms, staffScope]);
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [month, setMonth] = useState<string>(() => {
     const d = new Date();
@@ -75,6 +82,7 @@ function OneStopPrintHub() {
   const [docs, setDocs] = useState<AttDoc[]>([]);
   const [bundleBusy, setBundleBusy] = useState(false);
   const { holidays, schoolDays } = useSchoolDays();
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
     if (availableRooms.length && !availableRooms.some(r => r.id === selectedRoomId)) {
       setSelectedRoomId(availableRooms[0].id);
@@ -82,7 +90,7 @@ function OneStopPrintHub() {
   }, [availableRooms, selectedRoomId]);
 
   useEffect(() => {
-    if (!selectedRoomId || !month) return;
+    if (!firestoreAuthed || !selectedRoomId || !month) return;
     let alive = true;
     const start = `${month}-01`;
     const end = `${month}-31`;
@@ -107,7 +115,7 @@ function OneStopPrintHub() {
       }
     })();
     return () => { alive = false; };
-  }, [selectedRoomId, month]);
+  }, [firestoreAuthed, selectedRoomId, month]);
 
   const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLogEntry[]>(() => {
     try {
@@ -119,6 +127,7 @@ function OneStopPrintHub() {
   });
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
       if (snap.exists() && Array.isArray(snap.data()?.logs)) {
         setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
@@ -126,7 +135,7 @@ function OneStopPrintHub() {
     }, err => {
       console.error('Failed to load behavior_logs in PrintHub:', err);
     });
-  }, []);
+  }, [firestoreAuthed]);
 
   const getStudentBehaviorSummary = (st: { id?: string; code?: string; name: string }) => {
     const ref = { id: st.id || '', code: st.code, name: st.name };
@@ -165,7 +174,7 @@ function OneStopPrintHub() {
     instantDoc === 'attendance';
 
   const isUnavailableForRoom =
-    (instantDoc === 'academic_class' || instantDoc === 'behavior_class') && !currentAcadClass;
+    instantDoc === 'academic_class' && !currentAcadClass;
 
   const formInfo = isMonthlyGridDoc ? FORM_INFO[instantDoc as FormType] : FORM_INFO.milk;
 
@@ -200,9 +209,10 @@ function OneStopPrintHub() {
     let totalDays = 0;
     days.forEach(d => {
       const dateStr = `${yearStr}-${monStr}-${String(d).padStart(2, '0')}`;
+      if (!resolveSchoolDay(dateStr, schoolDays, holidays).open) return;
       const docItem = docs.find(x => x.date === dateStr);
       const rec = docItem?.records?.[studentId];
-      if (!rec) return;
+      if (!rec?.status) return;
       totalDays++;
       if (didTargetFor(formType, rec)) present++;
     });
@@ -891,22 +901,13 @@ function OneStopPrintHub() {
           );
         })()}
 
-        {/* 3) BEHAVIOR CLASS SUMMARY FORM */}
-        {instantDoc === 'behavior_class' && (!currentAcadClass ? (
-          <div style={{ padding: '40px 24px', textAlign: 'center', color: '#475569' }}>
-            <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#0F172A', marginBottom: 8 }}>
-              ชั้น {currentRoom?.label} (ระดับปฐมวัย) ไม่มีแบบสรุปคะแนนความประพฤติและคุณลักษณะฯ (ปพ.5 / ปพ.6)
-            </div>
-            <div style={{ fontSize: '0.9rem' }}>
-              กรุณาเลือกชั้น ป.1/1 – ม.3/1 สำหรับแบบสรุปความประพฤติ หรือเลือกแบบฟอร์มรายเดือนสำหรับชั้นปฐมวัย
-            </div>
-          </div>
-        ) : (
+        {/* 3) BEHAVIOR CLASS SUMMARY FORM (supports อ.2–ม.3) */}
+        {instantDoc === 'behavior_class' && currentRoom && (
           <div>
             <OfficialHeader
               title="แบบสรุปผลการประเมินคะแนนความประพฤติและคุณลักษณะอันพึงประสงค์ประจำชั้น"
               lines={[
-                `ชั้น${currentAcadClass.className} (${currentAcadClass.shortName}/1)   ประจำเดือน ${THAI_MONTHS[monthNum - 1]} พ.ศ. ${year + 543}`,
+                `ชั้น${currentAcadClass ? `${currentAcadClass.className} (${currentAcadClass.shortName}/1)` : `${currentRoom.fullClassName} (${currentRoom.label})`}   ประจำเดือน ${THAI_MONTHS[monthNum - 1]} พ.ศ. ${year + 543}`,
               ]}
             />
 
@@ -926,10 +927,13 @@ function OneStopPrintHub() {
                 </tr>
               </thead>
               <tbody>
-                {currentAcadClass.students.map(st => {
+                {(currentAcadClass
+                  ? currentAcadClass.students.map(st => ({ id: st.code, no: st.no, code: st.code, name: st.name, traitResult: st.traitResult }))
+                  : currentRoom.students.map(st => ({ id: st.id, no: st.no, code: st.code, name: st.name, traitResult: '-' }))
+                ).map(st => {
                   const beh = getStudentBehaviorSummary(st);
                   return (
-                    <tr key={st.code}>
+                    <tr key={st.id}>
                       <td style={officialTd}>{st.no}</td>
                       <td style={officialTd}>{st.code}</td>
                       <td style={{ ...officialTdLeft, paddingLeft: 6 }}>{st.name}</td>
@@ -947,11 +951,11 @@ function OneStopPrintHub() {
             </div>
 
             <SignatureBlock signers={[
-              { role: 'ครูประจำชั้น', name: currentAcadClass.homeroomTeachers.join(' / '), position: `ครูประจำชั้น ${currentAcadClass.shortName}/1` },
+              { role: 'ครูประจำชั้น', name: homeroomTeacher, position: `ครูประจำชั้น ${currentRoom.label}` },
               DIRECTOR_SIGNER,
             ]} />
           </div>
-        ))}
+        )}
       </OfficialDocument>
 
       <style>{`

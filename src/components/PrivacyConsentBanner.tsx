@@ -1,15 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ShieldCheck, X } from 'lucide-react';
 
 const STORAGE_KEY = 'kmd_privacy_notice_v1';
 
 export default function PrivacyConsentBanner() {
-  const [visible, setVisible] = useState(false);
-
-  useEffect(() => {
-    setVisible(localStorage.getItem(STORAGE_KEY) !== 'accepted');
-  }, []);
+  const [visible, setVisible] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem(STORAGE_KEY) !== 'accepted' && sessionStorage.getItem(STORAGE_KEY) !== 'dismissed';
+  });
 
   const accept = () => {
     localStorage.setItem(STORAGE_KEY, 'accepted');

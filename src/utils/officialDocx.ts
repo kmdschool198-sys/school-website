@@ -50,6 +50,7 @@ export interface DocxParagraphBlock {
   keepNext?: boolean;
   borderBox?: boolean;
   borderTopDashed?: boolean;
+  borderBottomSolid?: boolean;
   lineExact?: number; // twips (exact line height)
   rightTabPos?: number; // twips (-1 = section contentWidth)
 }
@@ -278,6 +279,8 @@ function renderParagraphXml(block: DocxParagraphBlock, contentWidth = 9071): str
       + '</w:pBdr>';
   } else if (block.borderTopDashed) {
     pBdr = '<w:pBdr><w:top w:val="dashed" w:sz="8" w:space="6" w:color="000000"/></w:pBdr>';
+  } else if (block.borderBottomSolid) {
+    pBdr = '<w:pBdr><w:bottom w:val="single" w:sz="8" w:space="2" w:color="000000"/></w:pBdr>';
   }
   const tabPos = block.rightTabPos === -1 ? contentWidth : block.rightTabPos;
   const tabs = tabPos && tabPos > 0
@@ -1073,6 +1076,30 @@ function extractSignaturesBlock(el: HTMLElement): DocxSignaturesBlock {
   return { type: 'signatures', signers, columns: cols };
 }
 
+function parseCssLengthCm(raw?: string): number | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  const cm = s.match(/^([0-9.]+)\s*cm$/);
+  if (cm) return Number(cm[1]);
+  const mm = s.match(/^([0-9.]+)\s*mm$/);
+  if (mm) return Number(mm[1]) / 10;
+  const px = s.match(/^([0-9.]+)\s*px$/);
+  if (px) return Number(px[1]) / 37.795;
+  const pt = s.match(/^([0-9.]+)\s*pt$/);
+  if (pt) return Number(pt[1]) / 28.346;
+  return null;
+}
+
+function parseCssFontPt(el: HTMLElement): number | null {
+  const raw = (el.style.fontSize || '').trim().toLowerCase();
+  if (!raw) return null;
+  const pt = raw.match(/^([0-9.]+)\s*pt$/);
+  if (pt) return Number(pt[1]);
+  const px = raw.match(/^([0-9.]+)\s*px$/);
+  if (px) return Math.round((Number(px[1]) * 0.75) * 2) / 2;
+  return null;
+}
+
 function extractBlocksFromContainer(container: Element, blocks: DocxBlock[], logoSrcs: Set<string>): void {
   for (const child of Array.from(container.children)) {
     if (isHiddenNoPrint(child)) continue;
@@ -1140,12 +1167,27 @@ function extractBlocksFromContainer(container: Element, blocks: DocxBlock[], log
       continue;
     }
 
-    // Image directly (e.g. logo inside custom header)
+    // Horizontal rule (<hr>)
+    if (tag === 'hr') {
+      blocks.push({
+        type: 'paragraph',
+        runs: [{ text: '' }],
+        borderBottomSolid: true,
+        spaceBefore: 40,
+        spaceAfter: 80,
+      });
+      continue;
+    }
+
+    // Image directly (e.g. Garuda emblem or school logo inside custom header)
     if (tag === 'img') {
       const img = el as HTMLImageElement;
       if (img.src) {
         logoSrcs.add(img.src);
-        blocks.push({ type: 'logo', widthCm: 1.8, heightCm: 1.8 });
+        const isGaruda = /garuda|ครุฑ/i.test(`${img.src} ${img.alt || ''}`);
+        const hCm = parseCssLengthCm(img.style.height) ?? (isGaruda ? 1.5 : 1.8);
+        const wCm = parseCssLengthCm(img.style.width) ?? (isGaruda ? Number((hCm * 0.909).toFixed(2)) : hCm);
+        blocks.push({ type: 'logo', widthCm: wCm, heightCm: hCm });
       }
       continue;
     }
@@ -1167,11 +1209,12 @@ function extractBlocksFromContainer(container: Element, blocks: DocxBlock[], log
       continue;
     }
 
-    // Headings
+    // Headings (preserve explicit official font sizes such as 29pt บันทึกข้อความ / 20pt / 18pt)
     if (/^h[1-6]$/.test(tag)) {
       const text = cleanText(el.innerText || el.textContent || '');
       if (text) {
-        const pt = tag === 'h1' || tag === 'h2' ? 18 : 16;
+        const explicitPt = parseCssFontPt(el);
+        const pt = explicitPt && explicitPt >= 14 ? explicitPt : (tag === 'h1' || tag === 'h2' ? 18 : 16);
         blocks.push({
           type: 'paragraph',
           runs: [{ text, bold: true, sizePt: pt }],
@@ -1185,10 +1228,10 @@ function extractBlocksFromContainer(container: Element, blocks: DocxBlock[], log
       continue;
     }
 
-    // Container containing block children (tables, nested divs, signatures, headers, images)
+    // Container containing block children (tables, nested divs, signatures, headers, images, hr)
     const hasBlockChild = Array.from(el.children).some(c => {
       const ct = c.tagName.toLowerCase();
-      return ['div', 'table', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'section', 'article', 'img'].includes(ct);
+      return ['div', 'table', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'section', 'article', 'img', 'hr'].includes(ct);
     });
     if (hasBlockChild) {
       // Handle dashed tear-off divider
@@ -1230,17 +1273,25 @@ function extractBlocksFromContainer(container: Element, blocks: DocxBlock[], log
     const runs = normalizeRuns(extractInlineRuns(el));
     if (runs.length > 0) {
       const align = inferAlign(el, 'left');
-      const hasIndent = !!(el.style.textIndent && el.style.textIndent !== '0' && el.style.textIndent !== '0px');
+      const indentCm = parseCssLengthCm(el.style.textIndent);
+      const leftCm = parseCssLengthCm(el.style.marginLeft) ?? parseCssLengthCm(el.style.paddingLeft);
       const hasBox = !!(el.style.border && el.style.border.includes('solid'));
       const boldBlock = el.style.fontWeight === 'bold' || Number(el.style.fontWeight) >= 700;
-      const finalRuns = boldBlock ? runs.map(r => ({ ...r, bold: true })) : runs;
+      const explicitPt = parseCssFontPt(el);
       const isTitleLike = el.classList.contains('sgs-section-title') || el.classList.contains('official-title');
+      const blockPt = explicitPt && explicitPt >= 12 ? explicitPt : (isTitleLike ? 18 : 16);
+      const finalRuns = runs.map(r => ({
+        ...r,
+        bold: boldBlock ? true : r.bold,
+        sizePt: r.sizePt ?? blockPt,
+      }));
       blocks.push({
         type: 'paragraph',
         runs: finalRuns,
         align: isTitleLike ? 'center' : align,
-        sizePt: isTitleLike ? 17 : 16,
-        indentFirstLine: hasIndent ? 567 : undefined,
+        sizePt: blockPt,
+        indentFirstLine: indentCm && indentCm > 0 ? Math.round(indentCm * 567) : undefined,
+        indentLeft: leftCm && leftCm > 0 ? Math.round(leftCm * 567) : undefined,
         borderBox: hasBox,
         spaceBefore: isTitleLike ? 80 : 0,
         spaceAfter: 40,

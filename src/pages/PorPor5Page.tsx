@@ -8,13 +8,14 @@ import {
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useAssessmentPlans, useGradingStatus } from '../utils/assessmentStorage';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { resolveSchoolDay } from '../data/schoolCalendar';
 import { useStaffScope } from '../utils/staffScope';
 import { findStudentDetails, useStudentDetails } from '../data/studentDetails';
-import { DEFAULT_ACTIVITIES } from '../data/defaultActivities';
+import { sameStudent } from '../utils/studentKey';
 import {
   attendanceCount,
   attendanceRangesFor,
@@ -89,9 +90,10 @@ function PorPor5Content() {
     resetToDefault,
   } = useAcademicData();
   const { classes: rosterClasses } = useSchoolRoster();
-  const { holidays, schoolDays } = useSchoolDays();
+  const { activities: schoolActivities, holidays, schoolDays } = useSchoolDays();
   const studentDetails = useStudentDetails(); // birth dates for the public results lookup (staff-only)
   const auth = useTeacherAuth();
+  const firestoreAuthed = useFirestoreAuthed();
   const { plans, savePlan, deletePlan } = useAssessmentPlans();
   const { status: gradingStatus } = useGradingStatus();
   // SGS: once งานทะเบียน closes score entry only registrars can change scores
@@ -165,6 +167,7 @@ function PorPor5Content() {
 
   // ดึงข้อมูลคะแนนความประพฤติเพื่อใช้คำนวณคุณลักษณะ 8 ข้อ
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
       if (snap.exists() && Array.isArray(snap.data()?.logs)) {
         setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
@@ -172,7 +175,7 @@ function PorPor5Content() {
     }, err => {
       console.error('Failed to load behavior_logs for PorPor5:', err);
     });
-  }, []);
+  }, [firestoreAuthed]);
 
   const currentClass = useMemo(
     () => myClasses.find(c => c.classId === selectedClassId) || myClasses[0] || classesData[0],
@@ -285,8 +288,7 @@ function PorPor5Content() {
   // ================= 0. ตรวจเทียบเวลาเรียนจากระบบเช็คชื่อ (อ่านอย่างเดียว — ไม่เขียน Firestore ตอนเปิดหน้า!) =================
   useEffect(() => {
     let cancelled = false;
-    if (!scoresLoaded || baseLocked || (!staffScope.isAdmin && myClasses.length === 0)) {
-      setPendingAutoHours(null);
+    if (!firestoreAuthed || !scoresLoaded || baseLocked || (!staffScope.isAdmin && myClasses.length === 0)) {
       return;
     }
     const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
@@ -302,7 +304,7 @@ function PorPor5Content() {
     }
     let ranges: Array<{ from: string; to: string }>;
     try {
-      ranges = attendanceRangesFor(DEFAULT_ACTIVITIES, scheme.yearly, term);
+      ranges = attendanceRangesFor(schoolActivities, scheme.yearly, term);
     } catch {
       setPendingAutoHours(null);
       return;
@@ -335,7 +337,7 @@ function PorPor5Content() {
       if (!cancelled) setPendingAutoHours(null);
     });
     return () => { cancelled = true; };
-  }, [scoresLoaded, baseLocked, staffScope.isAdmin, myClasses.length, rosterClasses, currentClass, selectedTerm, scheme.yearly, holidays, schoolDays, semesterSubjects, canEditSubjectIn]);
+  }, [firestoreAuthed, scoresLoaded, baseLocked, staffScope.isAdmin, myClasses.length, rosterClasses, currentClass, selectedTerm, scheme.yearly, schoolActivities, holidays, schoolDays, semesterSubjects, canEditSubjectIn]);
 
   const applyPendingAutoHours = () => {
     if (!pendingAutoHours?.cells.length || baseLocked) return;
@@ -355,7 +357,7 @@ function PorPor5Content() {
     setSyncingAtt(true);
     try {
       const term: 1 | 2 = selectedTerm === '2' ? 2 : 1;
-      const ranges = attendanceRangesFor(DEFAULT_ACTIVITIES, scheme.yearly, term);
+      const ranges = attendanceRangesFor(schoolActivities, scheme.yearly, term);
       const isOpenDay = (d: string) => resolveSchoolDay(d, schoolDays, holidays).open;
       const snap = await getDocs(query(collection(db, 'attendance'), where('classId', '==', rosterClass.id)));
       const rawDays: AttendanceDay[] = snap.docs.map(d => d.data() as AttendanceDay);
@@ -407,8 +409,11 @@ function PorPor5Content() {
   const syncTraitFromBehavior = () => {
     if (!canRunShortcut()) return;
     if (!window.confirm(`ตั้งคุณลักษณะทั้ง ${TRAIT_ITEMS.length} ข้อของทั้งห้องตามแต้มความประพฤติ (95+ = 3, 80+ = 2, 60+ = 1, ต่ำกว่า = 0)? ค่าที่กรอกไว้จะถูกแทนที่`)) return;
+    const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
     const cells = currentClass.students.map(st => {
-      const stLogs = behaviorLogs.filter(l => l.studentCode === st.code);
+      const rs = rosterClass?.students.find(r => r.code === st.code) || rosterClass?.students.find(r => r.name.trim() === st.name.trim());
+      const stRef = { id: rs?.id || st.code, code: st.code, name: st.name };
+      const stLogs = behaviorLogs.filter(l => sameStudent(l, stRef));
       const added = stLogs.filter(l => l.type === 'add').reduce((s, l) => s + l.points, 0);
       const deducted = stLogs.filter(l => l.type === 'deduct').reduce((s, l) => s + l.points, 0);
       const net = 100 + added - deducted;
@@ -444,12 +449,17 @@ function PorPor5Content() {
       const publishedAt = Date.now();
       const noBirthDate: string[] = [];
 
-      const subjectsMeta = publishSubjects.map(s => ({
-        name: `${s.code} ${s.name}`,
-        // ประถม before term 2 is out of 50 (term 1 only)
-        maxScore: scheme.yearly && !currentClass.students.some(st => st.scores[s.code]?.term2Coursework !== undefined || st.scores[s.code]?.term2FinalExam !== undefined) ? 50 : 100,
-        teacher: s.teacher,
-      }));
+      const subjectsMeta = publishSubjects.map(s => {
+        const hasAnyTerm2 = currentClass.students.some(
+          st => st.scores[s.code]?.term2Coursework !== undefined || st.scores[s.code]?.term2FinalExam !== undefined,
+        );
+        return {
+          name: `${s.code} ${s.name}`,
+          // ประถม Term 1 publication is always out of 50; Term 2/full-year is 100 once Term 2 marks exist
+          maxScore: scheme.yearly && (selectedTerm === '1' || !hasAnyTerm2) ? 50 : 100,
+          teacher: s.teacher,
+        };
+      });
 
       batch.set(doc(db, 'result_announcements', announcementId), {
         id: announcementId,
@@ -464,10 +474,20 @@ function PorPor5Content() {
       for (const st of currentClass.students) {
         const normalizedCode = normalizeResultCode(st.code);
         const scoresObj: Record<string, number> = {};
+        let hasIncompleteTerm2 = false;
         for (const s of publishSubjects) {
           const sc = st.scores[s.code];
           const hasPublishedScore = sc && (sc.grade !== '' || (scheme.yearly && (sc.coursework > 0 || sc.finalExam > 0)));
-          if (hasPublishedScore && sc.total !== undefined) scoresObj[`${s.code} ${s.name}`] = sc.total;
+          if (!hasPublishedScore || sc.total === undefined) continue;
+          if (scheme.yearly && selectedTerm === '1') {
+            scoresObj[`${s.code} ${s.name}`] = (sc.coursework || 0) + (sc.finalExam || 0);
+          } else {
+            scoresObj[`${s.code} ${s.name}`] = sc.total;
+            const meta = subjectsMeta.find(m => m.name === `${s.code} ${s.name}`);
+            if (scheme.yearly && meta?.maxScore === 100 && sc.term2Coursework === undefined && sc.term2FinalExam === undefined) {
+              hasIncompleteTerm2 = true;
+            }
+          }
         }
         const rInfo = ranksMap[st.code];
         // found with code + birth date; a student without a birth date on file cannot be looked up
@@ -479,7 +499,7 @@ function PorPor5Content() {
           code: normalizedCode,
           name: st.name,
           scores: scoresObj,
-          note: `เกรดเฉลี่ย (GPA): ${rInfo?.hasGrades ? rInfo.gpa.toFixed(2) : '-'} · คุณลักษณะฯ: ${st.traitResult}`,
+          note: `เกรดเฉลี่ย (GPA): ${rInfo?.hasGrades ? rInfo.gpa.toFixed(2) : '-'} · คุณลักษณะฯ: ${st.traitResult}${hasIncompleteTerm2 ? ' · หมายเหตุ: บางวิชามีเฉพาะคะแนนภาค 1 (เต็ม 50)' : ''}`,
           className: `${currentClass.shortName}/${currentClass.room}`,
           publishedAt,
           visible: true, // firestore.rules lets visitors read only visible results
@@ -574,15 +594,23 @@ function PorPor5Content() {
     if (!items.length) return;
     pendingGridRef.current.clear();
     applyCells(items);
-    setGridDrafts({});
+    setGridDrafts(prev => (Object.keys(prev).length ? {} : prev));
   }, [applyCells]);
 
+  const flushGridDraftsRef = useRef(flushGridDrafts);
   useEffect(() => {
-    return () => { flushGridDrafts(); };
-  }, [flushGridDrafts, currentClass.classId, currentSubject.code]);
+    flushGridDraftsRef.current = flushGridDrafts;
+  }, [flushGridDrafts]);
+
+  useEffect(() => {
+    return () => {
+      flushGridDraftsRef.current();
+      setGridDrafts(prev => (Object.keys(prev).length ? {} : prev));
+    };
+  }, [currentClass.classId, currentSubject.code]);
 
   const handleGridInputChange = (stCode: string, row: number, col: GridCol, raw: string) => {
-    const key = `${stCode}|${col}`;
+    const key = `${currentSubject.code}|${stCode}|${col}`;
     setGridDrafts(prev => ({ ...prev, [key]: raw }));
     const isTerm2Col = col === 'term2Coursework' || col === 'term2FinalExam';
     let parsed: number | null;
@@ -655,9 +683,20 @@ function PorPor5Content() {
     return () => window.removeEventListener('mouseup', finish);
   }, [fill, currentClass.students, scoreOf, applyCells]);
 
+  const handleGridBatchSave = useCallback((items: Array<{ studentCode: string; patch: ScorePatch }>) => {
+    updateStudentScores(items.map(it => ({
+      classId: currentClass.classId,
+      studentCode: it.studentCode,
+      subjectCode: currentSubject.code,
+      patch: it.patch,
+    })));
+    setSavedToast(true);
+    setTimeout(() => setSavedToast(false), 1800);
+  }, [currentClass.classId, currentSubject.code, updateStudentScores]);
+
   const gridInput = (st: (typeof currentClass.students)[number], row: number, col: GridCol, style: React.CSSProperties) => {
     const sc = scoreOf(st);
-    const key = `${st.code}|${col}`;
+    const key = `${currentSubject.code}|${st.code}|${col}`;
     const displayValue = key in gridDrafts ? gridDrafts[key] : (sc[col] ?? '');
     const inFill = fill && fill.col === col && row >= Math.min(fill.from, fill.to) && row <= Math.max(fill.from, fill.to);
     return (
@@ -1020,7 +1059,7 @@ function PorPor5Content() {
               {currentSubject.code} {currentSubject.name} ({currentSubject.type})
             </div>
             <div style={{ fontSize: '0.8rem', color: '#64748B', marginTop: 2 }}>
-              ครูผู้สอน: <b>{currentSubject.teacher}</b> · {scheme.weightLabel}: <b>{currentSubject.credits}</b> · เวลาเรียน: <b>{currentSubject.hours} ชั่วโมง/ภาค</b>{scheme.yearly ? ' · ตัดเกรดจากผลรวม 2 ภาคเรียน' : ''}
+              ครูผู้สอน: <b>{currentSubject.teacher}</b> · {scheme.weightLabel}: <b>{currentSubject.credits}</b> · เวลาเรียน: <b>{currentSubject.hours} {scheme.yearly ? 'ชั่วโมง/ปี' : 'ชั่วโมง/ภาค'}</b>{scheme.yearly ? ' · ตัดเกรดจากผลรวม 2 ภาคเรียน' : ''}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1227,16 +1266,7 @@ function PorPor5Content() {
               subjectCode={currentSubject.code}
               locked={entryLocked}
               onSave={saveCell}
-              onBatchSave={items => {
-                updateStudentScores(items.map(it => ({
-                  classId: currentClass.classId,
-                  studentCode: it.studentCode,
-                  subjectCode: currentSubject.code,
-                  patch: it.patch,
-                })));
-                setSavedToast(true);
-                setTimeout(() => setSavedToast(false), 1800);
-              }}
+              onBatchSave={handleGridBatchSave}
             />
           </div>
         ) : subjectPlan ? (
@@ -1250,16 +1280,7 @@ function PorPor5Content() {
               term={scheme.yearly ? planTerm : 0}
               locked={entryLocked}
               onSave={saveCell}
-              onBatchSave={items => {
-                updateStudentScores(items.map(it => ({
-                  classId: currentClass.classId,
-                  studentCode: it.studentCode,
-                  subjectCode: currentSubject.code,
-                  patch: it.patch,
-                })));
-                setSavedToast(true);
-                setTimeout(() => setSavedToast(false), 1800);
-              }}
+              onBatchSave={handleGridBatchSave}
             />
           </div>
         ) : (
@@ -1341,10 +1362,13 @@ function PorPor5Content() {
                         ...tdP5,
                         fontWeight: 900,
                         fontSize: '1rem',
-                        color: !sc.grade ? '#64748B' : sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#DC2626' : '#15803D',
-                        background: !sc.grade ? '#F8FAFC' : sc.grade === '0' || sc.grade === 'ร' || sc.grade === 'มส' ? '#FEF2F2' : '#F0FDF4',
-                      }}>
-                        {sc.grade || (scheme.yearly ? <span style={{ fontSize: '0.72rem', fontWeight: 700 }}>รอภาค 2</span> : '-')}
+                        color: !effectiveGrade(sc) ? '#64748B' : effectiveGrade(sc) === '0' || effectiveGrade(sc) === 'ร' || effectiveGrade(sc) === 'มส' ? '#DC2626' : '#15803D',
+                        background: !effectiveGrade(sc) ? '#F8FAFC' : effectiveGrade(sc) === '0' || effectiveGrade(sc) === 'ร' || effectiveGrade(sc) === 'มส' ? '#FEF2F2' : '#F0FDF4',
+                      }} title={sc.remedial?.grade ? `เกรดเดิม ${sc.grade} → แก้ตัวเป็น ${sc.remedial.grade}` : undefined}>
+                        {effectiveGrade(sc) || (scheme.yearly ? <span style={{ fontSize: '0.72rem', fontWeight: 700 }}>รอภาค 2</span> : '-')}
+                        {sc.remedial?.grade && (
+                          <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#0369A1' }}>แก้ตัว</div>
+                        )}
                       </td>
                       <td style={tdP5}>
                         <select

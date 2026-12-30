@@ -82,7 +82,7 @@ export default function PdpaRequestForm() {
         </label>
         <label style={label}>
           ช่องทางติดต่อกลับ
-          <input value={contact} onChange={event => setContact(event.target.value)} style={input} maxLength={160} placeholder="เบอร์โทรหรืออีเมล" required />
+          <input value={contact} onChange={event => setContact(event.target.value)} style={input} minLength={3} maxLength={160} placeholder="เบอร์โทรหรืออีเมล" required />
         </label>
         <label style={label}>
           ความเกี่ยวข้อง

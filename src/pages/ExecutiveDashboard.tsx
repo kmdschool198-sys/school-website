@@ -12,6 +12,8 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import { toast } from '../components/GlobalToast';
 import { SCHOOL_NAME } from '../config/siteLinks';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
+import { useStaffScope } from '../utils/staffScope';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { useAcademicData } from '../utils/academicStorage';
@@ -39,86 +41,106 @@ const shortThai = (iso: string) => { const [, m, d] = iso.split('-').map(Number)
 export default function ExecutiveDashboard() {
   const auth = useTeacherAuth();
   if (!auth.authed) return <TeacherLoginGate title="📊 แดชบอร์ดผู้บริหาร" subtitle="ภาพรวมนักเรียนรายวัน การดูแลช่วยเหลือ และวิชาการ" />;
-  return <Dashboard userName={auth.name} />;
+  return <Dashboard auth={auth} />;
 }
 
-function Dashboard({ userName }: { userName: string }) {
+function Dashboard({ auth }: { auth: ReturnType<typeof useTeacherAuth> }) {
+  const userName = auth.name;
   const [date, setDate] = useState(todayIso());
   const { classes } = useSchoolRoster();
+  const staffScope = useStaffScope(auth, classes);
   const { holidays, schoolDays } = useSchoolDays();
   const { classesData } = useAcademicData();
+  const firestoreAuthed = useFirestoreAuthed();
   const [attDocs, setAttDocs] = useState<AttDoc[]>([]);
   const [behaviorLogs, setBehaviorLogs] = useState<BehaviorLogEntry[]>([]);
   const [visits, setVisits] = useState<Record<string, HomeVisitRecord>>({});
   const [bodyLogs, setBodyLogs] = useState<BodyLog[]>([]);
   const [trendDocs, setTrendDocs] = useState<AttDoc[]>([]);
 
-  useEffect(() => onSnapshot(query(collection(db, 'attendance'), where('date', '==', date)), snap => {
-    const arr: AttDoc[] = [];
-    snap.forEach(d => arr.push(d.data() as AttDoc));
-    setAttDocs(arr);
-  }, () => setAttDocs([])), [date]);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(query(collection(db, 'attendance'), where('date', '==', date)), snap => {
+      const arr: AttDoc[] = [];
+      snap.forEach(d => arr.push(d.data() as AttDoc));
+      setAttDocs(arr);
+    }, () => setAttDocs([]));
+  }, [firestoreAuthed, date]);
 
-  useEffect(() => onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
-    setBehaviorLogs(Array.isArray(snap.data()?.logs) ? snap.data()!.logs : []);
-  }, () => setBehaviorLogs([])), []);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
+      setBehaviorLogs(Array.isArray(snap.data()?.logs) ? snap.data()!.logs : []);
+    }, () => setBehaviorLogs([]));
+  }, [firestoreAuthed]);
 
-  useEffect(() => onSnapshot(doc(db, 'config', 'home_visits'), snap => {
-    setVisits((snap.data()?.records as Record<string, HomeVisitRecord>) || {});
-  }, () => setVisits({})), []);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(doc(db, 'config', 'home_visits'), snap => {
+      setVisits((snap.data()?.records as Record<string, HomeVisitRecord>) || {});
+    }, () => setVisits({}));
+  }, [firestoreAuthed]);
 
-  useEffect(() => onSnapshot(collection(db, 'log_body_metrics'), snap => {
-    const arr: BodyLog[] = [];
-    snap.forEach(d => arr.push(d.data() as BodyLog));
-    setBodyLogs(arr);
-  }, () => setBodyLogs([])), []);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(collection(db, 'log_body_metrics'), snap => {
+      const arr: BodyLog[] = [];
+      snap.forEach(d => arr.push(d.data() as BodyLog));
+      setBodyLogs(arr);
+    }, () => setBodyLogs([]));
+  }, [firestoreAuthed]);
 
   // ~2 months of attendance before the chosen day, for the trend chart
   useEffect(() => {
+    if (!firestoreAuthed) return;
     const from = new Date(`${date}T00:00:00`);
     from.setDate(from.getDate() - 70);
     const fromIso = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;
     getDocs(query(collection(db, 'attendance'), where('date', '>=', fromIso), where('date', '<=', date)))
       .then(snap => setTrendDocs(snap.docs.map(d => d.data() as AttDoc)))
       .catch(() => setTrendDocs([]));
-  }, [date]);
+  }, [firestoreAuthed, date]);
 
   const day = resolveSchoolDay(date, schoolDays, holidays);
 
-  // ── นักเรียนรายวัน ──
+  // ── นักเรียนรายวัน (นับเฉพาะนักเรียนที่มี status จริง ไม่เหมารวมคนที่ยังไม่เช็คชื่อเป็นมาเรียน) ──
   const daily = useMemo(() => classes.map(c => {
     const att = attDocs.find(a => a.classId === c.id);
     const recs = att?.records || {};
-    const checked = !!(att && att.records && Object.keys(att.records).length > 0);
+    const checked = Object.values(recs).some(r => !!r?.status);
     let present = 0, absent = 0, leave = 0, lunch = 0, milk = 0, brush = 0;
     if (checked) {
       c.students.forEach(s => {
         const r = recs[s.id];
-        const st = r?.status || 'present';
-        if (st === 'absent') absent++;
-        else if (st === 'leave') leave++;
-        else {
+        if (!r?.status) return;
+        if (r.status === 'absent') absent++;
+        else if (r.status === 'leave') leave++;
+        else if (r.status === 'present') {
           present++;
-          if (!r?.noLunch) lunch++;
-          if (!r?.noMilk) milk++;
-          if (!r?.noBrush) brush++;
+          if (!r.noLunch) lunch++;
+          if (!r.noMilk) milk++;
+          if (!r.noBrush) brush++;
         }
       });
     }
-    return { id: c.id, label: c.label, total: c.totalCount, checked, present, absent, leave, lunch, milk, brush };
+    return { id: c.id, label: c.label, total: c.totalCount, checkedCount: present + absent + leave, checked, present, absent, leave, lunch, milk, brush };
   }), [classes, attDocs]);
   const dailyTotal = daily.reduce((t, r) => ({
-    total: t.total + r.total, checkedTotal: t.checkedTotal + (r.checked ? r.total : 0), present: t.present + (r.checked ? r.present : 0), absent: t.absent + r.absent, leave: t.leave + r.leave,
+    total: t.total + r.total, checkedTotal: t.checkedTotal + (r.checked ? r.checkedCount : 0), present: t.present + (r.checked ? r.present : 0), absent: t.absent + r.absent, leave: t.leave + r.leave,
     lunch: t.lunch + (r.checked ? r.lunch : 0), milk: t.milk + (r.checked ? r.milk : 0), brush: t.brush + (r.checked ? r.brush : 0),
   }), { total: 0, checkedTotal: 0, present: 0, absent: 0, leave: 0, lunch: 0, milk: 0, brush: 0 });
   const notChecked = daily.filter(r => !r.checked).map(r => r.label);
 
   // ── ดูแลช่วยเหลือ ──
-  const allStudents = useMemo(() => classes.flatMap(c => c.students.map(s => ({ ...s, classLabel: c.label }))), [classes]);
+  const allStudents = useMemo(() => classes.flatMap(c => c.students.map(s => ({ ...s, classId: c.id, classLabel: c.label }))), [classes]);
   const care = useMemo(() => {
     const scoreOf = (s: { id: string; code?: string; name: string }) => behaviorLogs.filter(l => sameStudent(l, s))
       .reduce((n, l) => n + (l.type === 'add' ? l.points : -l.points), 100);
-    const lowBehavior = allStudents.map(s => ({ s, score: scoreOf(s) })).filter(x => x.score < LOW_BEHAVIOR_SCORE);
+    const lowBehaviorAll = allStudents.map(s => ({ s, score: scoreOf(s) })).filter(x => x.score < LOW_BEHAVIOR_SCORE);
+    // Restrict named student list to the teacher's managed classes (admins see all classes)
+    const lowBehaviorVisible = staffScope.isAdmin
+      ? lowBehaviorAll
+      : lowBehaviorAll.filter(x => staffScope.canManageClass(x.s.classId));
     const visitEntries = Object.entries(visits).map(([key, v]) => ({
       ...v,
       studentCode: v.studentCode || key,
@@ -133,8 +155,8 @@ function Dashboard({ userName }: { userName: string }) {
     const sortedBody = [...bodyLogs].filter(l => l.bmi).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     const bmiFlags = allStudents.map(s => ({ s, bmi: sortedBody.find(l => sameStudent(l, s))?.bmi ?? s.bmi }))
       .filter(x => x.bmi && bmiInterpretation(x.bmi) !== 'สมส่วน');
-    return { lowBehavior, visited, poor, scholarship, bmiFlags };
-  }, [allStudents, behaviorLogs, visits, bodyLogs]);
+    return { lowBehavior: lowBehaviorAll, lowBehaviorVisible, visited, poor, scholarship, bmiFlags };
+  }, [allStudents, behaviorLogs, visits, bodyLogs, staffScope]);
 
   // ── วิชาการ (aligned with ปพ.6 core-12 & includes GPA 0.00 students where totalCredits > 0) ──
   const academic = useMemo(() => {
@@ -312,12 +334,12 @@ function Dashboard({ userName }: { userName: string }) {
             </tbody>
           </table>
         </div>
-        {care.lowBehavior.length > 0 && (
+        {care.lowBehaviorVisible.length > 0 && (
           <div className="exec-table-scroll" style={{ marginTop: 6 }}>
             <table style={{ fontSize: '13pt' }}>
               <thead><tr><th style={officialTh}>ที่</th><th style={officialTh}>ชื่อ - สกุล</th><th style={officialTh}>ชั้น</th><th style={officialTh}>คะแนนความประพฤติ</th></tr></thead>
               <tbody>
-                {care.lowBehavior.map((x, i) => (
+                {care.lowBehaviorVisible.map((x, i) => (
                   <tr key={x.s.id}><td style={officialTd}>{i + 1}</td><td style={officialTdLeft}>{x.s.name}</td><td style={officialTd}>{x.s.classLabel}</td><td style={officialTd}>{x.score}</td></tr>
                 ))}
               </tbody>

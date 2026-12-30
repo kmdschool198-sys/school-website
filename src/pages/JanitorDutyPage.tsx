@@ -9,6 +9,7 @@ import { CalendarClock, Plus, Printer, Save, Trash2, Wrench } from 'lucide-react
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { usePersonnel, personnelIdByName, samePerson, type PersonnelRef, isJanitor } from '../utils/usePersonnel';
 import { useSchoolDays } from '../utils/useSchoolDays';
 import { resolveSchoolDay } from '../data/schoolCalendar';
@@ -46,6 +47,7 @@ function JanitorDuty({ userName }: { userName: string }) {
   const people = useMemo(() => supportStaff.filter(isJanitor), [supportStaff]);
   const staffList = useMemo(() => people.map(p => p.name), [people]);
   const [roster, setRoster] = useState<JanitorRoster>(EMPTY_ROSTER);
+  const [rosterLoaded, setRosterLoaded] = useState(false);
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
@@ -58,10 +60,13 @@ function JanitorDuty({ userName }: { userName: string }) {
   // สายสนับสนุนจากทะเบียนบุคลากร (personnel.category === 'support')
   useEffect(() => { setReportStaff(prev => prev || staffList[0] || ''); }, [staffList]);
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       doc(db, 'config', 'janitor_roster'),
       snap => {
+        setRosterLoaded(true);
         if (dirtyRef.current) return; // keep unsaved edits on screen
         const data = snap.exists() ? (snap.data() as Partial<JanitorRoster>) : {};
         setRoster({ weekly: data.weekly || {}, overrides: data.overrides || {}, updatedAt: data.updatedAt, updatedBy: data.updatedBy });
@@ -70,7 +75,7 @@ function JanitorDuty({ userName }: { userName: string }) {
         console.error('Failed to watch janitor_roster:', err);
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -83,6 +88,7 @@ function JanitorDuty({ userName }: { userName: string }) {
   }, [dirty]);
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'janitor_tasks'),
       snap => {
@@ -94,11 +100,20 @@ function JanitorDuty({ userName }: { userName: string }) {
         console.error('Failed to watch janitor_tasks:', err);
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
-  const edit = (next: JanitorRoster) => { dirtyRef.current = true; setRoster(next); setDirty(true); };
+  const edit = (next: JanitorRoster) => {
+    if (!rosterLoaded) return;
+    dirtyRef.current = true;
+    setRoster(next);
+    setDirty(true);
+  };
 
   const saveRoster = async () => {
+    if (!rosterLoaded) {
+      alert('กำลังโหลดตารางเวรเดิมจากฐานข้อมูล กรุณารอสักครู่ก่อนบันทึก');
+      return;
+    }
     setSaving(true);
     try {
       const updatedAt = Date.now();

@@ -455,7 +455,8 @@ function doc24(ctx: DocCtx): DocPage[] {
   const pages: DocPage[] = [];
   const ev = evalSummary(evalItemsOf(rp), rp.evalMeans ?? []);
   const hasTable = ev.valid.length > 0;
-  const first: Block[] = [space(hasTable ? 200 : 300), center([b('ภาคผนวก', { size: 36 })]), space(hasTable ? 200 : 0)];
+  // แยกหน้าปกภาคผนวกออกจากหน้าตารางสรุปแบบประเมิน เพื่อไม่ให้ตารางล้นหน้าแรก
+  pages.push({ blocks: [space(260), center([b('ภาคผนวก', { size: 36 })])] });
   if (hasTable) {
     const rows: CellDef[][] = [
       [
@@ -476,14 +477,15 @@ function doc24(ctx: DocCtx): DocPage[] {
         { content: satisfactionLevel(ev.overall), align: 'center', b: true },
       ],
     ];
-    first.push(
-      p('สรุปแบบประเมินความพึงพอใจ ดังตาราง'),
-      { kind: 'table', widths: [1.1, 0, 2.4, 2.4], total: 16.5, size: 14, headerRows: 1, rows },
-      p(`(หมายเหตุ: เกณฑ์การแปลผล ค่าเฉลี่ย ${satisfactionRange(ev.overall)} แปลผลว่าอยู่ในระดับ "${satisfactionLevel(ev.overall)}")`, { size: 14, align: 'center' }),
-      ...evalNarrative(ev, rp.evalRespondents),
-    );
+    pages.push({
+      blocks: [
+        p('สรุปแบบประเมินความพึงพอใจ ดังตาราง'),
+        { kind: 'table', widths: [1.1, 0, 2.4, 2.4], total: 16.5, size: 14, headerRows: 1, rows },
+        p(`(หมายเหตุ: เกณฑ์การแปลผล ค่าเฉลี่ย ${satisfactionRange(ev.overall)} แปลผลว่าอยู่ในระดับ "${satisfactionLevel(ev.overall)}")`, { size: 14, align: 'center' }),
+        ...evalNarrative(ev, rp.evalRespondents),
+      ],
+    });
   }
-  pages.push({ blocks: first });
   const att = (rp.attendance ?? []).filter((a) => a.level.trim());
   if (att.length) pages.push({ blocks: attendanceBlocks(att) });
 

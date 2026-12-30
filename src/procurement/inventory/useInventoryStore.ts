@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { collection, deleteDoc, doc, onSnapshot, setDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../../firebase';
+import { useFirestoreAuthed } from '../../utils/useSignedIn';
 import { stripUndefined } from '../useProcurementStore.ts';
 import {
   applyStockDelta,
@@ -143,7 +144,14 @@ export function useInventoryStore(
     flagsRef.current = flags;
   }, [flags]);
 
+  const firestoreAuthed = useFirestoreAuthed();
+
   useEffect(() => {
+    if (!firestoreAuthed) {
+      const done = { a: true, m: true, l: true, r: true, u: true, mc: true, br: true, rp: true, fc: true };
+      flagsRef.current = done;
+      return;
+    }
     let alive = true;
 
     const handleErr = (err: unknown) => {
@@ -206,9 +214,9 @@ export function useInventoryStore(
       alive = false;
       for (const u of unsubs) u();
     };
-  }, []);
+  }, [firestoreAuthed]);
 
-  const loading = !(flags.a && flags.m && flags.l && flags.r && flags.u && flags.mc && flags.br && flags.rp && flags.fc);
+  const loading = firestoreAuthed && !(flags.a && flags.m && flags.l && flags.r && flags.u && flags.mc && flags.br && flags.rp && flags.fc);
 
   const saveAsset = useCallback(
     async (asset: InventoryAsset) => {
@@ -220,17 +228,13 @@ export function useInventoryStore(
       assetsRef.current = next;
       setAssets(next);
       try {
-        void setDoc(doc(db, 'inventory_assets', clean.id), clean).catch((err) => {
-          console.error('saveAsset error', err);
-          assetsRef.current = prev;
-          setAssets(prev);
-          reportError('บันทึกครุภัณฑ์ลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
-        });
+        await setDoc(doc(db, 'inventory_assets', clean.id), clean);
       } catch (err) {
-        console.error('saveAsset sync error', err);
+        console.error('saveAsset error', err);
         assetsRef.current = prev;
         setAssets(prev);
-        reportError('บันทึกครุภัณฑ์ลงฐานข้อมูลไม่สำเร็จ');
+        reportError('บันทึกครุภัณฑ์ลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
+        throw err;
       }
     },
     [reportError],
@@ -246,17 +250,13 @@ export function useInventoryStore(
       materialsRef.current = next;
       setMaterials(next);
       try {
-        void setDoc(doc(db, 'inventory_materials', clean.id), clean).catch((err) => {
-          console.error('saveMaterial error', err);
-          materialsRef.current = prev;
-          setMaterials(prev);
-          reportError('บันทึกข้อมูลวัสดุลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_materials', clean.id), clean);
       } catch (err) {
-        console.error('saveMaterial sync error', err);
+        console.error('saveMaterial error', err);
         materialsRef.current = prev;
         setMaterials(prev);
         reportError('บันทึกข้อมูลวัสดุลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -359,22 +359,15 @@ export function useInventoryStore(
         const batch = writeBatch(db);
         batch.set(doc(db, 'inventory_materials', updatedMat.id), updatedMat);
         batch.set(doc(db, 'inventory_stock_logs', logEntry.id), logEntry);
-        void batch.commit().catch((err) => {
-          console.error('recordStockTransaction error', err);
-          materialsRef.current = prevMats;
-          stockLogsRef.current = prevLogs;
-          setMaterials(prevMats);
-          setStockLogs(prevLogs);
-          reportError('บันทึกรายการรับ-จ่ายลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
-        });
+        await batch.commit();
       } catch (err) {
-        console.error('recordStockTransaction sync error', err);
+        console.error('recordStockTransaction error', err);
         materialsRef.current = prevMats;
         stockLogsRef.current = prevLogs;
         setMaterials(prevMats);
         setStockLogs(prevLogs);
-        reportError('บันทึกรายการรับ-จ่ายลงฐานข้อมูลไม่สำเร็จ');
-        return { ok: false, error: 'บันทึกรายการรับ-จ่ายไม่สำเร็จ' };
+        reportError('บันทึกรายการรับ-จ่ายลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
+        return { ok: false, error: 'บันทึกรายการรับ-จ่ายลงฐานข้อมูลไม่สำเร็จ' };
       }
 
       return { ok: true, docNo: finalDocNo };
@@ -392,17 +385,13 @@ export function useInventoryStore(
       requisitionsRef.current = next;
       setRequisitions(next);
       try {
-        void setDoc(doc(db, 'inventory_requisitions', clean.id), clean).catch((err) => {
-          console.error('saveRequisition error', err);
-          requisitionsRef.current = prev;
-          setRequisitions(prev);
-          reportError('บันทึกใบเบิก/แจ้งซ่อมลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_requisitions', clean.id), clean);
       } catch (err) {
-        console.error('saveRequisition sync error', err);
+        console.error('saveRequisition error', err);
         requisitionsRef.current = prev;
         setRequisitions(prev);
         reportError('บันทึกใบเบิก/แจ้งซ่อมลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -415,17 +404,13 @@ export function useInventoryStore(
       requisitionsRef.current = next;
       setRequisitions(next);
       try {
-        void deleteDoc(doc(db, 'inventory_requisitions', id)).catch((err) => {
-          console.error('deleteRequisition error', err);
-          requisitionsRef.current = prev;
-          setRequisitions(prev);
-          reportError('ลบคำขอไม่สำเร็จ');
-        });
+        await deleteDoc(doc(db, 'inventory_requisitions', id));
       } catch (err) {
-        console.error('deleteRequisition sync error', err);
+        console.error('deleteRequisition error', err);
         requisitionsRef.current = prev;
         setRequisitions(prev);
         reportError('ลบคำขอไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -434,8 +419,9 @@ export function useInventoryStore(
   const saveAudit = useCallback(
     async (audit: AnnualAudit) => {
       if (!flagsRef.current.u) {
-        reportError('กำลังโหลดข้อมูลตรวจนับประจำปีเดิม กรุณารอสักครู่แล้วลองใหม่อีกครั้ง');
-        return;
+        const msg = 'กำลังโหลดข้อมูลตรวจนับประจำปีเดิม กรุณารอสักครู่แล้วลองใหม่อีกครั้ง';
+        reportError(msg);
+        throw new Error(msg);
       }
       const prev = auditsRef.current;
       const clean = stripUndefined({ ...audit, updatedAt: new Date().toISOString() });
@@ -445,17 +431,13 @@ export function useInventoryStore(
       auditsRef.current = next;
       setAudits(next);
       try {
-        void setDoc(doc(db, 'inventory_audits', clean.id), clean).catch((err) => {
-          console.error('saveAudit error', err);
-          auditsRef.current = prev;
-          setAudits(prev);
-          reportError('บันทึกผลตรวจนับประจำปีไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_audits', clean.id), clean);
       } catch (err) {
-        console.error('saveAudit sync error', err);
+        console.error('saveAudit error', err);
         auditsRef.current = prev;
         setAudits(prev);
         reportError('บันทึกผลตรวจนับประจำปีไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -464,8 +446,9 @@ export function useInventoryStore(
   const saveMonthlyCount = useCallback(
     async (count: MonthlyStockCount) => {
       if (!flagsRef.current.mc) {
-        reportError('กำลังโหลดข้อมูลตรวจนับรายเดือนเดิม กรุณารอสักครู่แล้วลองใหม่อีกครั้ง');
-        return;
+        const msg = 'กำลังโหลดข้อมูลตรวจนับรายเดือนเดิม กรุณารอสักครู่แล้วลองใหม่อีกครั้ง';
+        reportError(msg);
+        throw new Error(msg);
       }
       const prev = monthlyCountsRef.current;
       const clean = stripUndefined({ ...count, updatedAt: new Date().toISOString() });
@@ -475,17 +458,13 @@ export function useInventoryStore(
       monthlyCountsRef.current = next;
       setMonthlyCounts(next);
       try {
-        void setDoc(doc(db, 'inventory_monthly_counts', clean.id), clean).catch((err) => {
-          console.error('saveMonthlyCount error', err);
-          monthlyCountsRef.current = prev;
-          setMonthlyCounts(prev);
-          reportError('บันทึกผลตรวจนับรายเดือนลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_monthly_counts', clean.id), clean);
       } catch (err) {
-        console.error('saveMonthlyCount sync error', err);
+        console.error('saveMonthlyCount error', err);
         monthlyCountsRef.current = prev;
         setMonthlyCounts(prev);
         reportError('บันทึกผลตรวจนับรายเดือนลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -501,17 +480,13 @@ export function useInventoryStore(
       borrowsRef.current = next;
       setBorrows(next);
       try {
-        void setDoc(doc(db, 'inventory_borrows', clean.id), clean).catch((err) => {
-          console.error('saveBorrow error', err);
-          borrowsRef.current = prev;
-          setBorrows(prev);
-          reportError('บันทึกยืม-คืนครุภัณฑ์ลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_borrows', clean.id), clean);
       } catch (err) {
-        console.error('saveBorrow sync error', err);
+        console.error('saveBorrow error', err);
         borrowsRef.current = prev;
         setBorrows(prev);
         reportError('บันทึกยืม-คืนครุภัณฑ์ลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -527,17 +502,13 @@ export function useInventoryStore(
       repairsRef.current = next;
       setRepairs(next);
       try {
-        void setDoc(doc(db, 'inventory_repairs', clean.id), clean).catch((err) => {
-          console.error('saveRepair error', err);
-          repairsRef.current = prev;
-          setRepairs(prev);
-          reportError('บันทึกประวัติซ่อมบำรุงลงฐานข้อมูลไม่สำเร็จ');
-        });
+        await setDoc(doc(db, 'inventory_repairs', clean.id), clean);
       } catch (err) {
-        console.error('saveRepair sync error', err);
+        console.error('saveRepair error', err);
         repairsRef.current = prev;
         setRepairs(prev);
         reportError('บันทึกประวัติซ่อมบำรุงลงฐานข้อมูลไม่สำเร็จ');
+        throw err;
       }
     },
     [reportError],
@@ -599,21 +570,15 @@ export function useInventoryStore(
             batch.set(doc(db, 'inventory_materials', m.id), m);
           }
         }
-        void batch.commit().catch((err) => {
-          console.error('closeFiscalYearAndRollover error', err);
-          materialsRef.current = prevMaterials;
-          fyClosuresRef.current = prevClosures;
-          setMaterials(prevMaterials);
-          setFyClosures(prevClosures);
-          reportError('บันทึกปิดปีงบประมาณลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
-        });
+        await batch.commit();
       } catch (err) {
-        console.error('closeFiscalYearAndRollover sync error', err);
+        console.error('closeFiscalYearAndRollover error', err);
         materialsRef.current = prevMaterials;
         fyClosuresRef.current = prevClosures;
         setMaterials(prevMaterials);
         setFyClosures(prevClosures);
-        reportError('บันทึกปิดปีงบประมาณลงฐานข้อมูลไม่สำเร็จ');
+        reportError('บันทึกปิดปีงบประมาณลงฐานข้อมูลไม่สำเร็จ (ระบบคืนค่าเดิมแล้ว)');
+        throw err;
       }
 
       return closure;

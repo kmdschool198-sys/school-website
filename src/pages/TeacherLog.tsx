@@ -4,6 +4,7 @@ import { collection, doc, onSnapshot, setDoc, deleteDoc, query, orderBy } from '
 import { db } from '../firebase';
 import { ChevronLeft, LogOut, Plus, Trash2, Edit2, Save, X, Download, ExternalLink } from 'lucide-react';
 import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { namesInclude } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { TEACHER_LOGS, type LogConfig, type LogField } from '../data/teacherLogs';
@@ -34,13 +35,19 @@ function App({ config, userName, role, onLogout }: { config: LogConfig; userName
   const [editing, setEditing] = useState<LogEntry | null>(null);
   const [filterTeacher, setFilterTeacher] = useState('');
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
-    return onSnapshot(query(collection(db, config.collection), orderBy('createdAt', 'desc')), snap => {
-      const arr: LogEntry[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setItems(arr);
-    });
-  }, [config.collection]);
+    if (!firestoreAuthed) return;
+    return onSnapshot(
+      query(collection(db, config.collection), orderBy('createdAt', 'desc')),
+      snap => {
+        const arr: LogEntry[] = [];
+        snap.forEach(d => arr.push({ createdAt: 0, createdBy: '', ...d.data(), id: d.id } as LogEntry));
+        setItems(arr);
+      },
+      err => console.error('TeacherLog snapshot error:', err),
+    );
+  }, [firestoreAuthed, config.collection]);
 
   const teachers = useMemo(() =>
     Array.from(new Set(items.map(i => i.teacherName).filter(Boolean))).sort()

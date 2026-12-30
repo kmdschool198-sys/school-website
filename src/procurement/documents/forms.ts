@@ -1112,8 +1112,9 @@ function doc12(ctx: DocCtx): DocPage[] {
 // ---------------------------------------------------------------------------
 
 function doc13(ctx: DocCtx): DocPage[] {
-  const { r: rec } = ctx;
-  const n = rec.items.length;
+  const { r: rec, s: sm } = ctx;
+  const hasExcludedVat = rec.vatMode === 'EXCLUDED' && sm.vat > 0;
+  const n = rec.items.length + (hasExcludedVat ? 1 : 0);
   const rows: CellDef[][] = [
     [
       h('วัน/เดือน/ปี\n(ที่รับ)'),
@@ -1148,6 +1149,21 @@ ${rec.activityName}`, { size: 12 }),
         c(''),
       ];
     }),
+    ...(hasExcludedVat
+      ? [
+          [
+            c('', { align: 'center', noBorder: ['top'] as const }),
+            c('ภาษีมูลค่าเพิ่ม 7%'),
+            c('-', { align: 'center' }),
+            c(ms(sm.vat), { align: 'center' }),
+            c('', { align: 'center', noBorder: ['top'] as const }),
+            c('-', { align: 'center' }),
+            c('0', { align: 'center' }),
+            c('', { align: 'center', noBorder: ['top'] as const }),
+            c(''),
+          ],
+        ]
+      : []),
   ];
   return [
     {

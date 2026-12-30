@@ -1398,3 +1398,68 @@ test('Suite 31: Material opening/receive/issue ledger, straight-line depreciatio
   assert.equal(rollover.snapshots[0].closingQty, 11);
   assert.equal(rollover.totalCarriedValue, 1760);
 });
+
+// -------------------------------------------------------------
+// Test Suite 32: Regression Guard for Full-System Bug Hunt (2026-12-30)
+// -------------------------------------------------------------
+test('Suite 32: Bug-hunt regressions (P0 PII scrub, Excel blank-col1 shift, promoted studentKey, audit closingQty, empty date)', async () => {
+  // 1. P0-1: No real PII (13-digit personal taxId, personal teacher mobile phones, or DMC student names in defaultStudents)
+  const sampleSrc = fs.readFileSync(path.join(rootDir, 'src', 'procurement', 'sampleData.ts'), 'utf-8');
+  assert.ok(!sampleSrc.includes('ฐานันดร'), 'sampleData must not contain real individual PII');
+  assert.ok(!sampleSrc.includes('1-6201-'), 'sampleData must not contain real 13-digit citizen ID');
+
+  const defaultStudentsSrc = fs.readFileSync(path.join(rootDir, 'src', 'data', 'defaultStudents.ts'), 'utf-8');
+  assert.ok(!defaultStudentsSrc.includes('dmcStudentMaster'), 'public defaultStudents must not import dmcStudentMaster');
+
+  const contentPageSrc = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'ContentPage.tsx'), 'utf-8');
+  assert.ok(!contentPageSrc.includes('useSchoolRoster'), 'public ContentPage must not pull DMC student names into public bundle');
+
+  // 2. P0-5: Excel Smart Match does NOT shift final exam into coursework when col1 is blank / "-" / "ขาด"
+  const { matchPastedRowsToStudents } = await import('../src/utils/excelPaste.ts');
+  const students = [
+    { id: 's1', code: '3201', name: 'เด็กชายก ข' },
+    { id: 's2', code: '3202', name: 'เด็กหญิงค ง' },
+    { id: 's3', code: '3203', name: 'เด็กชายจ ฉ' },
+  ];
+  const matched = matchPastedRowsToStudents(
+    [
+      ['3201', '60', '25'],
+      ['3202', '-', '22'],
+      ['3203', '', '18'],
+    ],
+    students,
+    [{ key: 'cw', max: 70 }, { key: 'fin', max: 30 }],
+  );
+  assert.equal(matched.length, 3);
+  assert.deepEqual(matched[0].values, { cw: 60, fin: 25 });
+  assert.deepEqual(matched[1].values, { cw: null, fin: 22 }, 'blank/dash in col1 must NOT shift col2 into col1');
+  assert.deepEqual(matched[2].values, { cw: null, fin: 18 }, 'empty col1 must NOT shift col2 into col1');
+
+  // 3. P2-10: sameStudent matches promoted class-scoped IDs by studentCode while rejecting different canonical student_<id>
+  const { sameStudent } = await import('../src/utils/studentKey.ts');
+  const promoted = { id: 'p2_3206', code: '3206', name: 'เด็กชายสมชาย ใจดี' };
+  assert.equal(sameStudent({ studentId: 'p1_3206', studentCode: '3206' }, promoted), true);
+  assert.equal(sameStudent({ studentId: 'student_3206', studentCode: '3206' }, promoted), true);
+  assert.equal(sameStudent({ studentId: 'student_9999', studentCode: '3206' }, promoted), false);
+
+  // 4. P1-22: summarizeAudit compares material countedQty against closingQty of selected fiscalYear
+  const { summarizeAudit } = await import('../src/procurement/inventory/inventoryUtils.ts');
+  const mat = {
+    id: 'm1', code: 'V01', name: 'กระดาษ', category: 'วัสดุสำนักงาน', unit: 'รีม', unitPrice: 100,
+    quantityOnHand: 50, minStock: 5, openingBalances: { '2569': 20 }, location: '', notes: '', createdAt: '', updatedAt: '',
+  };
+  const fyLogs = [
+    { id: 'l1', materialId: 'm1', materialCode: 'V01', materialName: 'กระดาษ', unit: 'รีม', type: 'issue', date: '2026-08-01', fiscalYear: '2569', docNo: 'จ.1/2569', referenceText: '', quantity: 5, unitPrice: 100, totalPrice: 500, balanceAfter: 15, actorName: '', notes: '', createdAt: '' },
+  ];
+  const audit2569 = {
+    id: 'audit_2569', fiscalYear: '2569', auditDate: '2026-09-30', orderNo: '1/2569', orderDate: '2026-09-01',
+    committee: [], assetChecks: {}, materialChecks: { m1: { countedQty: 15 } }, summaryNote: '', status: 'in_progress', updatedAt: '',
+  };
+  const summary = summarizeAudit([], [mat], audit2569, fyLogs, '2569');
+  assert.equal(summary.materialsDiscrepancy, 0, 'closingQty=15 in FY 2569 should match countedQty=15 even when current quantityOnHand=50');
+
+  // 5. P3-3: resolveSchoolDay rejects empty / malformed date instead of returning open: true
+  const { resolveSchoolDay } = await import('../src/data/schoolCalendar.ts');
+  assert.equal(resolveSchoolDay('', {}, {}).open, false);
+  assert.equal(resolveSchoolDay('invalid-date', {}, {}).open, false);
+});

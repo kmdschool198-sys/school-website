@@ -252,7 +252,7 @@ function doc35(ctx: DocCtx): DocPage[] {
     [
       { content: certDate, rowSpan: spanRows, align: 'center', v: 'top' },
       { content: `ค่าจัดซื้อวัสดุ จำนวน ${list.length} รายการ`, b: true },
-      { content: ms(summary.subtotal), b: true, align: 'center' },
+      { content: ms(rec.vatMode === 'INCLUDED' ? summary.itemsTotal : summary.subtotal), b: true, align: 'center' },
       { content: '', rowSpan: spanRows },
     ],
     ...list.map((it) => [

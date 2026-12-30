@@ -454,6 +454,7 @@ function ProcurementWorkspace({
           fiscalYear={fiscalYear}
           inventoryStore={inventoryStore}
           procurementRecords={procurementStore.records}
+          canManage={canManageSupplies}
           onJump={handleJump}
         />
       )}

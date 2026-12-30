@@ -5,6 +5,7 @@ import { db } from '../firebase';
 import { usePersonnel, personnelIdByName } from '../utils/usePersonnel';
 import { ChevronLeft, LogOut, Plus, Trash2, Edit2, Save, X, Award, Download } from 'lucide-react';
 import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { namesInclude } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { SCHOOL_NAME } from '../config/siteLinks';
@@ -49,13 +50,19 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const people = usePersonnel();
   const [yearFilter, setYearFilter] = useState<string>('');
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
-    return onSnapshot(query(collection(db, 'teacher_trainings'), orderBy('startDate', 'desc')), snap => {
-      const arr: TrainingRecord[] = [];
-      snap.forEach(d => arr.push({ id: d.id, ...(d.data() as any) }));
-      setItems(arr);
-    });
-  }, []);
+    if (!firestoreAuthed) return;
+    return onSnapshot(
+      query(collection(db, 'teacher_trainings'), orderBy('startDate', 'desc')),
+      snap => {
+        const arr: TrainingRecord[] = [];
+        snap.forEach(d => arr.push({ id: d.id, ...(d.data() as Omit<TrainingRecord, 'id'>) }));
+        setItems(arr);
+      },
+      err => console.error('TeacherTraining snapshot error:', err),
+    );
+  }, [firestoreAuthed]);
 
   const teachers = useMemo(() => Array.from(new Set(items.map(i => i.teacherName))).filter(Boolean).sort(), [items]);
   const years = useMemo(() => {

@@ -6,6 +6,7 @@ import {
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useStaffScope } from '../utils/staffScope';
 import { useAcademicData } from '../utils/academicStorage';
 import {
   SUBJECT_GROUPS,
@@ -88,11 +89,12 @@ export default function AcademicSummaryPage() {
   if (!auth.authed) {
     return <TeacherLoginGate title="📊 สรุปผลสัมฤทธิ์ & แดชบอร์ดผู้บริหาร" />;
   }
-  return <AcademicSummaryContent />;
+  return <AcademicSummaryContent auth={auth} />;
 }
 
-function AcademicSummaryContent() {
+function AcademicSummaryContent({ auth }: { auth: ReturnType<typeof useTeacherAuth> }) {
   const { classesData } = useAcademicData();
+  const staffScope = useStaffScope(auth, classesData);
   const currentDefaultTerm = defaultSemesterForDate();
   const [viewMode, setViewMode] = useState<'director' | 'table'>('director');
   const [selectedGroup, setSelectedGroup] = useState<string>('ทั้งหมด (ทุกกลุ่มสาระฯ)');
@@ -122,6 +124,7 @@ function AcademicSummaryContent() {
         };
         let gradeSum = 0;
         let gradedCount = 0;
+        let scoredCount = 0;
         let undecidedCount = 0;
         let cwSum = 0;
         let finSum = 0;
@@ -144,26 +147,35 @@ function AcademicSummaryContent() {
             gradeSum += gNum;
             gradedCount += 1;
           }
-          const safeSc = sc || { coursework: 0, finalExam: 0, total: 0, grade: '' };
-          const pctOf = scorePercents(cls.level, {
-            coursework: Number(safeSc.coursework) || 0,
-            finalExam: Number(safeSc.finalExam) || 0,
-            term2Coursework: safeSc.term2Coursework,
-            term2FinalExam: safeSc.term2FinalExam,
-          });
-          cwSum += pctOf.courseworkPct;
-          finSum += pctOf.finalPct;
-          totalScoreSum += Number(safeSc.total) || 0;
+          const hasEnteredScore = !!sc && (
+            (Number(sc.coursework) || 0) > 0 ||
+            (Number(sc.finalExam) || 0) > 0 ||
+            sc.term2Coursework !== undefined ||
+            sc.term2FinalExam !== undefined ||
+            g !== ''
+          );
+          if (hasEnteredScore && sc) {
+            const pctOf = scorePercents(cls.level, {
+              coursework: Number(sc.coursework) || 0,
+              finalExam: Number(sc.finalExam) || 0,
+              term2Coursework: sc.term2Coursework,
+              term2FinalExam: sc.term2FinalExam,
+            });
+            cwSum += pctOf.courseworkPct;
+            finSum += pctOf.finalPct;
+            totalScoreSum += Number(sc.total) || 0;
+            scoredCount += 1;
+          }
         }
 
         const total = cls.students.length;
         const count3Up = counts['4'] + counts['3.5'] + counts['3'];
         const avgGrade = gradedCount > 0 ? gradeSum / gradedCount : 0;
         const pct3Up = gradedCount > 0 ? (count3Up / gradedCount) * 100 : 0;
-        // percentages, so ประถม (35/15 per term) and มัธยม (70/30) compare on one scale
-        const avgCourseworkPct = total > 0 ? cwSum / total : 0;
-        const avgFinalExamPct = total > 0 ? finSum / total : 0;
-        const avgTotalScore = total > 0 ? totalScoreSum / total : 0;
+        // Divide score averages only by students with entered scores so unentered cells don't drag averages down
+        const avgCourseworkPct = scoredCount > 0 ? cwSum / scoredCount : 0;
+        const avgFinalExamPct = scoredCount > 0 ? finSum / scoredCount : 0;
+        const avgTotalScore = scoredCount > 0 ? totalScoreSum / scoredCount : 0;
         const consistencyGap = Math.abs(avgCourseworkPct - avgFinalExamPct);
         const failOrIncomplete = counts['0'] + counts['ร'] + counts['มส'];
         const isPrimaryTerm1Only = cls.level === 'ประถม' && !hasAnyTerm2 && gradedCount === 0;
@@ -476,9 +488,18 @@ function AcademicSummaryContent() {
       }
     }
 
-    const filteredProfiles = selectedRiskClass === 'all'
+    // Scope individual student profiles to classes the teacher manages or teaches (admins see whole school)
+    const scopedProfiles = staffScope.isAdmin
       ? allStudentProfiles
-      : allStudentProfiles.filter(p => p.classId === selectedRiskClass);
+      : allStudentProfiles.filter(p => {
+          const cls = classesData.find(c => c.classId === p.classId);
+          if (!cls) return false;
+          return staffScope.canManageClass(cls) || subjectsForSemester(cls, selectedTerm).some(s => staffScope.canEditSubject(s.teacher));
+        });
+
+    const filteredProfiles = selectedRiskClass === 'all'
+      ? scopedProfiles
+      : scopedProfiles.filter(p => p.classId === selectedRiskClass);
 
     const topPerformersAll = [...filteredProfiles]
       .filter(p => p.hasGrades && p.gpa >= 3.5)
@@ -486,7 +507,7 @@ function AcademicSummaryContent() {
     const topPerformers = topPerformersAll.slice(0, 12);
 
     const risingStarsAll = [...filteredProfiles]
-      .filter(p => p.hasGrades && p.gpa >= 2.5)
+      .filter(p => p.hasGrades && p.gpa >= 2.5 && p.growthIndex > 0)
       .sort((a, b) => b.growthIndex - a.growthIndex || b.gpa - a.gpa);
     const risingStars = risingStarsAll.slice(0, 12);
 
@@ -524,7 +545,7 @@ function AcademicSummaryContent() {
       excellentSubjectCount: allSubjectMetrics.filter(m => m.teachingStatus === 'ดีเยี่ยม (วัดผลเที่ยงตรง)').length,
       gradedSubjectCount: allSubjectMetrics.filter(m => m.gradedCount > 0).length,
     };
-  }, [classesData, allSubjectMetrics, selectedRiskClass, selectedTerm]);
+  }, [classesData, allSubjectMetrics, selectedRiskClass, selectedTerm, staffScope]);
 
   const exportExcelCsv = () => {
     const safeSem = semester.replace(/[^\wก-๙-]/g, '_');
@@ -1350,7 +1371,7 @@ function AcademicSummaryContent() {
       <OfficialDocument className="only-print-exec-acad">
         <OfficialHeader
           title="รายงานสรุปผลสัมฤทธิ์ทางการเรียนและการวิเคราะห์คุณภาพการจัดการเรียนรู้ (สำหรับผู้บริหาร)"
-          lines={[`${semester}   GPA เฉลี่ยทั้งโรงเรียน ${directorAnalytics.schoolAvgGpa.toFixed(2)}`]}
+          lines={[`${semester}   GPA เฉลี่ยทั้งโรงเรียน ${directorAnalytics.gradedStudentsCount > 0 ? directorAnalytics.schoolAvgGpa.toFixed(2) : '-'}`]}
         />
 
         <div className="official-section-title">

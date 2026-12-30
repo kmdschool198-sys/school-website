@@ -215,7 +215,7 @@ export interface SigOpt {
 
 /** บล็อกลายเซ็น: ลงชื่อ.......ตำแหน่ง / (ชื่อ) / ตำแหน่ง / วันที่ */
 // ความกว้างตัวอักษร TH SarabunPSK (หน่วย em) วัดจากฟอนต์จริง
-const W_COMBINING = /[ัิ-ฺ็-๎​]/;
+const W_COMBINING = /[ัิ-ฺ็-๎\u200B]/;
 const W_LEADING = /[เ-ไ]/;
 function charEm(ch: string): number {
   if (W_COMBINING.test(ch)) return 0;

@@ -12,6 +12,7 @@ import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { downloadCsvReport } from '../utils/csvReport';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTh, officialTd, officialTdLeft } from '../components/print/officialStyles';
@@ -145,6 +146,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
   });
   const [toastState, setToastState] = useState<{ text: string; error?: boolean } | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [visitsLoaded, setVisitsLoaded] = useState(false);
   const toastTimerRef = useRef<number | undefined>(undefined);
   // latest records for writes that fire later (debounced inputs flushing on unmount)
   const recordsRef = useRef(records);
@@ -163,8 +165,10 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
     if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current);
   }, []);
 
+  const firestoreAuthed = useFirestoreAuthed();
   // Subscribe to Firestore: prefer remote snapshot as authoritative source of truth
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       doc(db, 'config', 'home_visits'),
       snap => {
@@ -175,15 +179,17 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
           setRecords(remote);
           try { localStorage.setItem(STORAGE_HOME_VISIT_KEY, JSON.stringify(remote)); } catch { /* ignore */ }
         }
+        setVisitsLoaded(true);
       },
       err => {
         console.error('HomeVisitPage: failed to load home_visits', err);
         const msg = '⚠️ โหลดข้อมูลเยี่ยมบ้านจากระบบไม่สำเร็จ (กำลังแสดงข้อมูลแคชในเครื่อง)';
         setSyncError(msg);
         showToast(msg, true);
+        setVisitsLoaded(true);
       },
     );
-  }, [showToast]);
+  }, [firestoreAuthed, showToast]);
 
   const currentClass = useMemo(
     () => rosters.find(c => c.classId === selectedClassId) || rosters[0],
@@ -195,18 +201,23 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
   const updateVisit = useCallback(async (
     st: UnifiedStudent,
     patch: Partial<HomeVisitRecord>,
-  ) => {
+  ): Promise<boolean> => {
+    if (!visitsLoaded || !rosterLoaded) {
+      showToast('⏳ กำลังโหลดข้อมูลเยี่ยมบ้านจากระบบ กรุณารอสักครู่', true);
+      return false;
+    }
     if ('photoUrl' in patch) {
       const trimmed = (patch.photoUrl || '').trim();
       if (trimmed && !isValidHttpUrl(trimmed)) {
         showToast('❌ ลิงก์รูปถ่ายต้องขึ้นต้นด้วย http:// หรือ https:// เท่านั้น', true);
-        return;
+        return false;
       }
       patch = { ...patch, photoUrl: trimmed };
     }
 
     const now = Date.now();
-    const { key, rec: existingFound } = findVisitForStudent(recordsRef.current, st);
+    const prevMap = recordsRef.current;
+    const { key, rec: existingFound } = findVisitForStudent(prevMap, st);
     const existing: HomeVisitRecord = existingFound || {
       studentCode: st.code,
       visited: false,
@@ -225,39 +236,53 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
       studentId: st.id,
       updatedAt: now,
     };
-    const nextMap = { ...recordsRef.current, [key]: nextRec };
+    const nextMap = { ...prevMap, [key]: nextRec };
     recordsRef.current = nextMap;
-    setRecords(prev => ({ ...prev, [key]: nextRec }));
+    setRecords(nextMap);
     try { localStorage.setItem(STORAGE_HOME_VISIT_KEY, JSON.stringify(nextMap)); } catch { /* ignore */ }
     try {
       // only this student's record: a stale copy of other students on this device never overwrites theirs
       await setDoc(doc(db, 'config', 'home_visits'), { records: { [key]: nextRec }, updatedAt: now }, { merge: true });
       setSyncError(null);
       showToast('บันทึกข้อมูลการเยี่ยมบ้านแล้ว');
+      return true;
     } catch (err) {
       console.error('HomeVisitPage: failed to save home_visits', err);
+      // Roll back optimistic state + cache on write failure
+      recordsRef.current = prevMap;
+      setRecords(prevMap);
+      try { localStorage.setItem(STORAGE_HOME_VISIT_KEY, JSON.stringify(prevMap)); } catch { /* ignore */ }
       const errText = '❌ บันทึกขึ้นฐานข้อมูลไม่สำเร็จ — ตรวจสอบอินเทอร์เน็ตหรือสิทธิ์แล้วลองใหม่';
       setSyncError(errText);
       showToast(errText, true);
+      return false;
     }
-  }, [showToast]);
+  }, [showToast, visitsLoaded, rosterLoaded]);
 
-  const captureGps = (st: UnifiedStudent, rec?: HomeVisitRecord) => {
+  const captureGps = (st: UnifiedStudent) => {
+    if (!visitsLoaded || !rosterLoaded) {
+      showToast('⏳ กำลังโหลดข้อมูลเยี่ยมบ้านจากระบบ กรุณารอสักครู่', true);
+      return;
+    }
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       showToast('❌ เบราว์เซอร์นี้ไม่รองรับการเก็บพิกัด GPS', true);
       return;
     }
     setGpsBusyCode(st.code);
     navigator.geolocation.getCurrentPosition(
-      pos => {
+      async pos => {
         setGpsBusyCode(null);
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
         const gpsTag = `[GPS: ${lat}, ${lng}]`;
-        const cleanedNote = (rec?.note || '').replace(/\[GPS:\s*[-0-9.,\s]+\]/g, '').trim();
+        // Always read latest record from ref (never stale closure)
+        const { rec: latestRec } = findVisitForStudent(recordsRef.current, st);
+        const cleanedNote = (latestRec?.note || '').replace(/\[GPS:\s*[-0-9.,\s]+\]/g, '').trim();
         const nextNote = cleanedNote ? `${cleanedNote} ${gpsTag}` : gpsTag;
-        void updateVisit(st, { gpsLat: lat, gpsLng: lng, note: nextNote });
-        showToast(`📌 เก็บพิกัด GPS ของ ${st.name} แล้ว (${lat}, ${lng})`);
+        const ok = await updateVisit(st, { gpsLat: lat, gpsLng: lng, note: nextNote });
+        if (ok) {
+          showToast(`📌 เก็บพิกัด GPS ของ ${st.name} แล้ว (${lat}, ${lng})`);
+        }
       },
       err => {
         setGpsBusyCode(null);
@@ -800,7 +825,7 @@ function HomeVisitContent({ role, userName }: { role: Role; userName: string }) 
                           <button
                             type="button"
                             disabled={gpsBusyCode === st.code}
-                            onClick={() => captureGps(st, rec)}
+                            onClick={() => captureGps(st)}
                             title="บันทึกพิกัด GPS ปัจจุบันของบ้านนักเรียน"
                             style={{
                               background: '#ECFDF5', color: '#047857', border: '1px solid #A7F3D0',

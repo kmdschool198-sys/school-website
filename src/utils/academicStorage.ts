@@ -19,7 +19,7 @@ import {
   type ScoreOverrides,
 } from './academicScores';
 import { toast } from '../components/GlobalToast';
-import { useSignedIn } from './useSignedIn';
+import { useFirestoreAuthed } from './useSignedIn';
 import { activityOverall, courseworkFromDetail, detailHasMarks, itemsLevel, type ActivityMark } from './assessment';
 
 // Teachers' entered scores (see academicScores.ts for the storage model). The local copy is
@@ -133,40 +133,49 @@ interface BuiltScoreWrite {
 export function useAcademicData() {
   const [overrides, setOverrides] = useState<ScoreOverrides>(readCache);
   // false until the score document is known; every save waits for it (see scoresSnapshotReady)
-  const [loaded, setLoaded] = useState(false);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadedRef = useRef(false);
   const canSaveRef = useRef(false);
+  const overridesRef = useRef<ScoreOverrides>(overrides);
   const { classes: unifiedRosters } = useSchoolRoster();
-  const signedIn = useSignedIn();
+  const signedIn = useFirestoreAuthed();
+  const loaded = !signedIn || cloudLoaded;
 
   // scores are staff data: a visitor's browser never asks for them.
   // Metadata changes too, so a cache miss followed by the server's answer still marks it loaded.
-  useEffect(() => (!signedIn ? undefined : onSnapshot(
-    SCORES_DOC,
-    { includeMetadataChanges: true },
-    snap => {
-      if (!scoresSnapshotReady(snap.exists(), snap.metadata.fromCache)) return;
-      const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
-      const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
-      writeCache(next);
-      setOverrides(next);
+  useEffect(() => {
+    if (!signedIn) {
       loadedRef.current = true;
-      canSaveRef.current = true;
-      setLoaded(true);
-      setLoadError(null);
-    },
-    err => {
-      console.error('Failed to subscribe to academic scores:', err);
-      const cached = readCache();
-      const hasCachedScores = !!cached.scores && Object.keys(cached.scores).length > 0;
-      loadedRef.current = true;
-      canSaveRef.current = hasCachedScores;
-      setLoaded(true);
-      setLoadError(err?.message || 'เชื่อมต่อฐานข้อมูลคะแนนไม่สำเร็จ');
-      toast.error('โหลดคะแนนจากเซิร์ฟเวอร์ไม่สำเร็จ — ตรวจสอบสัญญาณอินเทอร์เน็ตแล้วกดโหลดใหม่');
-    },
-  )), [signedIn]);
+      return;
+    }
+    return onSnapshot(
+      SCORES_DOC,
+      { includeMetadataChanges: true },
+      snap => {
+        if (!scoresSnapshotReady(snap.exists(), snap.metadata.fromCache)) return;
+        const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
+        const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
+        overridesRef.current = next;
+        writeCache(next);
+        setOverrides(next);
+        loadedRef.current = true;
+        canSaveRef.current = true;
+        setCloudLoaded(true);
+        setLoadError(null);
+      },
+      err => {
+        console.error('Failed to subscribe to academic scores:', err);
+        const cached = readCache();
+        const hasCachedScores = !!cached.scores && Object.keys(cached.scores).length > 0;
+        loadedRef.current = true;
+        canSaveRef.current = hasCachedScores;
+        setCloudLoaded(true);
+        setLoadError(err?.message || 'เชื่อมต่อฐานข้อมูลคะแนนไม่สำเร็จ');
+        toast.error('โหลดคะแนนจากเซิร์ฟเวอร์ไม่สำเร็จ — ตรวจสอบสัญญาณอินเทอร์เน็ตแล้วกดโหลดใหม่');
+      },
+    );
+  }, [signedIn]);
 
   // live roster order per academic class (classId 'm1' etc.), so new or moved students show up
   const rosterByClass = useMemo<RosterByClass>(() => {
@@ -183,7 +192,11 @@ export function useAcademicData() {
     [overrides, rosterByClass],
   );
 
-  // callbacks read the latest view through a ref so a quick series of edits never uses stale data
+  // callbacks read the latest view & overrides through refs so back-to-back edits in the same tick
+  // never read stale state, and failed Firestore writes roll back cleanly.
+  useEffect(() => { overridesRef.current = overrides; }, [overrides]);
+  const rosterByClassRef = useRef<RosterByClass>(rosterByClass);
+  useEffect(() => { rosterByClassRef.current = rosterByClass; }, [rosterByClass]);
   const viewRef = useRef(classesData);
   useEffect(() => { viewRef.current = classesData; }, [classesData]);
 
@@ -200,12 +213,21 @@ export function useAcademicData() {
       toast.error('ยังเชื่อมต่อฐานข้อมูลคะแนนไม่ได้ — กดโหลดคะแนนล่าสุดก่อนบันทึกเพื่อป้องกันข้อมูลทับ');
       return;
     }
-    setOverrides(prev => {
-      const next = applyLocalOverrides(prev, localWrite);
-      writeCache(next);
-      return next;
+    const prevSnapshot = overridesRef.current;
+    const nextSnapshot = applyLocalOverrides(prevSnapshot, localWrite);
+    overridesRef.current = nextSnapshot;
+    viewRef.current = applyScoreOverrides(INITIAL_ACADEMIC_DATA, nextSnapshot, rosterByClassRef.current);
+    writeCache(nextSnapshot);
+    setOverrides(nextSnapshot);
+
+    void saveCell(firestoreWrite, onError).then(ok => {
+      if (!ok && overridesRef.current === nextSnapshot) {
+        overridesRef.current = prevSnapshot;
+        viewRef.current = applyScoreOverrides(INITIAL_ACADEMIC_DATA, prevSnapshot, rosterByClassRef.current);
+        writeCache(prevSnapshot);
+        setOverrides(prevSnapshot);
+      }
     });
-    void saveCell(firestoreWrite, onError);
   }, []);
 
   /**
@@ -219,9 +241,10 @@ export function useAcademicData() {
     studentCode: string,
     subjectCode: string,
     patch: ScorePatch,
+    prevCellOverride?: Partial<StudentSubjectScore>,
   ): BuiltScoreWrite => {
     const cls = viewRef.current.find(c => c.classId === classId);
-    const prev: Partial<StudentSubjectScore> = cls?.students.find(s => s.code === studentCode)?.scores[subjectCode] || {};
+    const prev: Partial<StudentSubjectScore> = prevCellOverride ?? cls?.students.find(s => s.code === studentCode)?.scores[subjectCode] ?? {};
     const hours = cls?.subjects.find(s => s.code === subjectCode)?.hours ?? 40;
     const { specialGrade, ...fields } = patch;
     const keptSpecial = prev.grade === 'ร' || prev.grade === 'มส' ? prev.grade : undefined;
@@ -351,7 +374,8 @@ export function useAcademicData() {
     let localAcc: ScoreOverrides = {};
     let fsAcc: Record<string, unknown> = {};
     for (const c of cells) {
-      const built = buildScoreWrite(c.classId, c.studentCode, c.subjectCode, c.patch);
+      const accPrev = localAcc.scores?.[c.classId]?.[c.studentCode]?.[c.subjectCode];
+      const built = buildScoreWrite(c.classId, c.studentCode, c.subjectCode, c.patch, accPrev);
       localAcc = applyLocalOverrides(localAcc, built.localWrite);
       fsAcc = mergeFirestorePayload(fsAcc, built.firestoreWrite);
     }
@@ -435,11 +459,12 @@ export function useAcademicData() {
         const snap = await getDoc(SCORES_DOC);
         const server = (snap.exists() ? snap.data() : {}) as ScoreOverrides;
         const next = { scores: server.scores || {}, evaluations: server.evaluations || {} };
+        overridesRef.current = next;
         writeCache(next);
         setOverrides(next);
         loadedRef.current = true;
         canSaveRef.current = true;
-        setLoaded(true);
+        setCloudLoaded(true);
         setLoadError(null);
       } catch (err) {
         console.error('Failed to reload academic scores:', err);

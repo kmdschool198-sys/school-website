@@ -5,6 +5,7 @@ import { db } from '../firebase';
 import { useSchoolRoster, type UnifiedClassRoster } from '../utils/useSchoolRoster';
 import { ChevronLeft, LogOut, Download, Sparkles, Copy, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from './TeacherLoginGate';
 import QuickDate from './QuickDate';
 import { toast } from './GlobalToast';
@@ -88,7 +89,7 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
   const [csvScope, setCsvScope] = useState<string>('all');
   const [milkScope, setMilkScope] = useState<MilkScope>('all');
   const [allDocs, setAllDocs] = useState<AttDoc[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -115,7 +116,9 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
     return selectedMonthNum <= 4 ? `${selectedYear - 1}-05-01` : `${selectedYear}-01-01`;
   }, [date]);
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     let active = true;
     (async () => {
       setLoading(true);
@@ -138,7 +141,7 @@ function Report({ config, userName, onLogout }: { config: TallyConfig; userName:
       }
     })();
     return () => { active = false; };
-  }, [queryStartDate, reloadKey]);
+  }, [firestoreAuthed, queryStartDate, reloadKey]);
 
   const validDocs = useMemo(
     () => allDocs.filter(d =>

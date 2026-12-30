@@ -18,9 +18,8 @@ export default function CountUp({
   const target = match ? Number(match[2]) : null;
 
   const ref = useRef<HTMLSpanElement>(null);
-  // ตั้งต้นด้วยเลขจริงเสมอ ถ้าอนิเมชันไม่ทำงานก็ยังอ่านค่าถูก
-  // (ดีกว่าค้างที่ 0 ซึ่งเป็นตัวเลขที่ผิด)
-  const [shown, setShown] = useState(target);
+  // ตั้งต้นด้วยเลขจริงเสมอ (null = แสดง target ตรง ๆ) ถ้าอนิเมชันไม่ทำงานก็ยังอ่านค่าถูก
+  const [animValue, setAnimValue] = useState<number | null>(null);
 
   useEffect(() => {
     if (target === null) return;
@@ -32,7 +31,6 @@ export default function CountUp({
       window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
       !('IntersectionObserver' in window)
     ) {
-      setShown(target);
       return;
     }
 
@@ -41,12 +39,12 @@ export default function CountUp({
       entries => {
         if (!entries[0]?.isIntersecting) return;
         observer.disconnect();
-        setShown(0);
+        setAnimValue(0);
         const start = performance.now();
         const step = (now: number) => {
           const t = Math.min(1, (now - start) / duration);
           // easeOutCubic — วิ่งเร็วตอนต้นแล้วค่อยๆ หยุด
-          setShown(Math.round(target * (1 - Math.pow(1 - t, 3))));
+          setAnimValue(Math.round(target * (1 - Math.pow(1 - t, 3))));
           if (t < 1) frame = requestAnimationFrame(step);
         };
         frame = requestAnimationFrame(step);
@@ -60,6 +58,8 @@ export default function CountUp({
       if (frame) cancelAnimationFrame(frame);
     };
   }, [target, duration]);
+
+  const shown = animValue ?? target;
 
   if (target === null) {
     return <span ref={ref} className={className} style={style}>{raw}</span>;

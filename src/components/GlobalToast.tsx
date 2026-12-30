@@ -20,6 +20,7 @@ function push(message: string, variant: Variant) {
   }, variant === 'error' ? 6000 : 3500);
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const toast = {
   success: (msg: string) => push(msg, 'success'),
   error: (msg: string) => push(msg, 'error'),

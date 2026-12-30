@@ -8,6 +8,7 @@ import { bmiColor, bmiInterpretation, resolveStudentAge } from '../utils/bmi';
 import { sameStudent } from '../utils/studentKey';
 import { ChevronLeft, LogOut, Printer, Download, ClipboardPaste, Sparkles, CopyCheck } from 'lucide-react';
 import { useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { THAI_MONTHS_FULL, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
 import { SCHOOL_NAME } from '../config/siteLinks';
@@ -56,7 +57,7 @@ export default function BodyMetricsGridPage() {
 }
 
 function App({ userName, role, onLogout }: { userName: string; role: Role; onLogout: () => void }) {
-  const { classes: allRosterClasses } = useSchoolRoster();
+  const { classes: allRosterClasses, loaded: rosterLoaded } = useSchoolRoster();
   // a teacher sees and changes only the classes they are homeroom teacher of; admins see every class
   const staffScope = useStaffScope({ role, name: userName, authed: true }, allRosterClasses);
   const availableClasses = useMemo(() => allRosterClasses.filter(c => staffScope.canManageClass(c)), [allRosterClasses, staffScope]);
@@ -66,7 +67,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
   const [csvScope, setCsvScope] = useState<CsvScope>('class');
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [logsLoaded, setLogsLoaded] = useState(false);
+  const [cloudLogsLoaded, setCloudLogsLoaded] = useState(false);
+  const firestoreAuthed = useFirestoreAuthed();
+  const logsLoaded = !firestoreAuthed || cloudLogsLoaded;
   const [copyingPrev, setCopyingPrev] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [healthConsentOk] = useState(true);
@@ -76,34 +79,34 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const effectiveCsvScope: CsvScope = availableClasses.length <= 1 ? 'class' : csvScope;
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'log_body_metrics'),
       snap => {
         const arr: LogEntry[] = [];
         snap.forEach(d => arr.push({ ...(d.data() as Omit<LogEntry, 'id'>), id: d.id }));
         setLogs(arr);
-        setLogsLoaded(true);
+        setCloudLogsLoaded(true);
       },
       err => {
         console.error('[BodyMetricsGrid] onSnapshot error:', err);
         toast.error('โหลดข้อมูลน้ำหนัก-ส่วนสูงไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   const current = availableClasses.find(c => c.id === activeClassId);
   const students = useMemo(() => current?.students || [], [current]);
 
   const monthDocId = useCallback((s: UnifiedStudent) => `bm_${activeClassId}_${month}_${s.id}`, [activeClassId, month]);
 
-  // Find existing cloud log entry for a student in a given month (never returns a DMC fallback)
+  // Find existing cloud log entry for a student in a given month (prefers matching classLabel,
+  // falls back to cross-class studentId/studentCode match so history survives grade promotion)
   const findCloudEntryForMonth = useCallback((s: UnifiedStudent, targetMonth: string, classLabel?: string): LogEntry | undefined => {
-    const matched = logs.filter(l =>
-      l.date?.startsWith(targetMonth) &&
-      (l.classLabel === classLabel || !l.classLabel) &&
-      sameStudent(l, s)
-    );
-    return matched.find(l => !l.id.startsWith('dmc_')) || matched[0];
+    const monthMatches = logs.filter(l => l.date?.startsWith(targetMonth) && sameStudent(l, s));
+    const sameClass = monthMatches.filter(l => l.classLabel === classLabel || !l.classLabel);
+    const pool = sameClass.length > 0 ? sameClass : monthMatches;
+    return pool.find(l => !l.id.startsWith('dmc_')) || pool[0];
   }, [logs]);
 
   const findCloudEntry = useCallback((s: UnifiedStudent): LogEntry | undefined =>
@@ -147,26 +150,26 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     return { weight: w, height: h, bmi };
   };
 
-  const updateMetric = async (s: UnifiedStudent, patch: { weight?: number; height?: number }) => {
-    if (!logsLoaded) {
+  const updateMetric = async (s: UnifiedStudent, patch: { weight?: number; height?: number }): Promise<boolean> => {
+    if (!logsLoaded || !rosterLoaded) {
       toast.warn('กรุณารอข้อมูลเดิมโหลดเสร็จก่อนบันทึก');
-      return;
+      return false;
     }
     if (!healthConsentOk) {
       alert('กรุณารับทราบ notice ข้อมูลสุขภาพก่อนบันทึกน้ำหนัก-ส่วนสูง');
-      return;
+      return false;
     }
-    if (!current) return;
+    if (!current) return false;
     if ('weight' in patch && patch.weight !== undefined) {
       if (patch.weight <= 0 || patch.weight < WEIGHT_MIN || patch.weight > WEIGHT_MAX) {
         toast.error(`น้ำหนักไม่ถูกต้อง (${patch.weight} กก.) — ต้องอยู่ระหว่าง ${WEIGHT_MIN}–${WEIGHT_MAX} กก.`);
-        return;
+        return false;
       }
     }
     if ('height' in patch && patch.height !== undefined) {
       if (patch.height <= 0 || patch.height < HEIGHT_MIN || patch.height > HEIGHT_MAX) {
         toast.error(`ส่วนสูงไม่ถูกต้อง (${patch.height} ซม.) — ต้องอยู่ระหว่าง ${HEIGHT_MIN}–${HEIGHT_MAX} ซม.`);
-        return;
+        return false;
       }
     }
 
@@ -186,8 +189,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         await setDoc(doc(db, 'log_body_metrics', id), docData);
         setSavedAt(new Date());
       }
+      return true;
     } catch (e: unknown) {
       toast.error('❌ บันทึกไม่สำเร็จ: ' + errorMessage(e));
+      return false;
     }
   };
 
@@ -196,7 +201,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     if (!isTabularPaste(text)) return;
     e.preventDefault();
 
-    if (!logsLoaded) {
+    if (!logsLoaded || !rosterLoaded) {
       toast.warn('กรุณารอข้อมูลเดิมโหลดเสร็จก่อนวางข้อมูล');
       return;
     }
@@ -281,7 +286,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   };
 
   const handleModalApply = async (records: Array<{ studentId: string; values: Record<string, number | null> }>) => {
-    if (!logsLoaded) {
+    if (!logsLoaded || !rosterLoaded) {
       toast.warn('กรุณารอข้อมูลเดิมโหลดเสร็จก่อนบันทึก');
       return;
     }
@@ -301,21 +306,35 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       const existing = findCloudEntry(s);
       const id = resolveDocId(s, existing);
 
-      const rawW = rec.values.weight !== undefined ? (rec.values.weight ?? undefined) : existing?.weight;
-      const rawH = rec.values.height !== undefined ? (rec.values.height ?? undefined) : existing?.height;
+      let weight = existing?.weight;
+      let height = existing?.height;
+      let changed = false;
 
-      const weight = rawW !== undefined && rawW > 0 ? rawW : undefined;
-      const height = rawH !== undefined && rawH > 0 ? rawH : undefined;
-      if ((rawW !== undefined && rawW <= 0) || (rawH !== undefined && rawH <= 0)) {
-        skippedInvalid++;
+      if (rec.values.weight !== undefined && rec.values.weight !== null) {
+        if (rec.values.weight >= WEIGHT_MIN && rec.values.weight <= WEIGHT_MAX) {
+          weight = rec.values.weight;
+          changed = true;
+        } else {
+          skippedInvalid++;
+        }
+      }
+      if (rec.values.height !== undefined && rec.values.height !== null) {
+        if (rec.values.height >= HEIGHT_MIN && rec.values.height <= HEIGHT_MAX) {
+          height = rec.values.height;
+          changed = true;
+        } else {
+          skippedInvalid++;
+        }
       }
 
-      if (weight == null && height == null) {
-        if (existing && !existing.id.startsWith('dmc_')) batch.delete(doc(db, 'log_body_metrics', existing.id));
-      } else {
-        batch.set(doc(db, 'log_body_metrics', id), buildMetricPayload(id, s, weight, height, existing));
-      }
+      if (!changed) continue;
+      batch.set(doc(db, 'log_body_metrics', id), buildMetricPayload(id, s, weight, height, existing));
       count++;
+    }
+
+    if (count === 0) {
+      toast.warn(`ไม่มีตัวเลขที่อยู่ในเกณฑ์ (น้ำหนัก ${WEIGHT_MIN}–${WEIGHT_MAX} กก., ส่วนสูง ${HEIGHT_MIN}–${HEIGHT_MAX} ซม.)`);
+      return;
     }
 
     try {
@@ -323,7 +342,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
       setSavedAt(new Date());
       toast.success(
         skippedInvalid > 0
-          ? `บันทึกน้ำหนัก-ส่วนสูง ${count} คนแล้ว (ข้ามค่าที่ ≤ 0 จำนวน ${skippedInvalid} รายการ)`
+          ? `บันทึกน้ำหนัก-ส่วนสูง ${count} คนแล้ว (ข้ามค่านอกเกณฑ์ ${skippedInvalid} ช่อง)`
           : `บันทึกข้อมูลน้ำหนัก-ส่วนสูง ${count} คน เรียบร้อย`
       );
     } catch (err: unknown) {
@@ -333,7 +352,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
 
   // Workload Upgrade: 1-Click copy previous month's (or latest prior month's) measurements into unfilled students
   const copyFromPreviousMonth = async () => {
-    if (!logsLoaded || !current || copyingPrev) return;
+    if (!logsLoaded || !rosterLoaded || !current || copyingPrev) return;
     const directPrev = previousMonthOf(month);
 
     // Collect candidate prior entries per unfilled student (prefer directPrev, else latest month < month)
@@ -420,7 +439,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         ? classItem.students.map((s, i) => {
           const e = findCloudEntryForMonth(s, month, classItem.label);
           const dmc = findStudentDetails(studentDetails, s.code || s.id, s.name);
-          const age = resolveStudentAge(s, dmc);
+          const age = resolveStudentAge(s, dmc, monthRefDate);
           return [
             String(i + 1),
             s.code || '',
@@ -467,7 +486,12 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     downloadCsvReport(`น้ำหนักส่วนสูง_${effectiveCsvScope === 'all' ? 'ทุกชั้น' : current.label}_${csvPeriod === 'month' ? `รายเดือน_${month}` : `รายปี_${year}`}`, reportRows);
   };
 
-  const inputsDisabled = !healthConsentOk || !logsLoaded;
+  const monthRefDate = useMemo(() => {
+    const [y, m] = month.split('-').map(Number);
+    return y && m ? new Date(y, m - 1, 15) : new Date();
+  }, [month]);
+
+  const inputsDisabled = !healthConsentOk || !logsLoaded || !rosterLoaded;
 
   return (
     <div style={{ minHeight: '100vh', background: '#FFF7ED' }}>
@@ -647,7 +671,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                     const cloud = findCloudEntry(s);
                     const hint = cloud ? undefined : dmcFallbackHint(s);
                     const dmc = findStudentDetails(studentDetails, s.code || s.id, s.name);
-                    const age = resolveStudentAge(s, dmc);
+                    const age = resolveStudentAge(s, dmc, monthRefDate);
                     const bmi = cloud?.bmi;
                     const hintBmi = !cloud ? hint?.bmi : undefined;
                     const rowBg = i % 2 ? '#FFFFFF' : '#FFFBF5';
@@ -669,17 +693,19 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                             placeholder={hint?.weight !== undefined ? String(hint.weight) : ''}
                             disabled={inputsDisabled}
                             onPaste={ev => void handleDirectPaste(ev, i, 'weight')}
-                            onBlur={ev => {
-                              const raw = ev.target.value.trim();
+                            onBlur={async ev => {
+                              const inputEl = ev.currentTarget;
+                              const raw = inputEl.value.trim();
                               const nextVal = raw === '' ? undefined : Number(raw);
                               if (nextVal !== undefined && !Number.isFinite(nextVal)) return;
                               if (nextVal !== undefined && (nextVal <= 0 || nextVal < WEIGHT_MIN || nextVal > WEIGHT_MAX)) {
                                 toast.error(`น้ำหนักต้องอยู่ระหว่าง ${WEIGHT_MIN}–${WEIGHT_MAX} กก.`);
-                                ev.target.value = cloud?.weight !== undefined ? String(cloud.weight) : '';
+                                inputEl.value = cloud?.weight !== undefined ? String(cloud.weight) : '';
                                 return;
                               }
                               if (nextVal === cloud?.weight) return;
-                              void updateMetric(s, { weight: nextVal });
+                              const ok = await updateMetric(s, { weight: nextVal });
+                              if (!ok) inputEl.value = cloud?.weight !== undefined ? String(cloud.weight) : '';
                             }}
                             title={hint?.weight !== undefined ? `DMC 1/2569: ${hint.weight} กก. (แสดงเป็นค่าอ้างอิง · กด Ctrl+V วางจาก Excel ได้)` : 'สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้'}
                             style={{ ...inpNum, opacity: inputsDisabled ? 0.55 : 1 }} />
@@ -691,17 +717,19 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
                             placeholder={hint?.height !== undefined ? String(hint.height) : ''}
                             disabled={inputsDisabled}
                             onPaste={ev => void handleDirectPaste(ev, i, 'height')}
-                            onBlur={ev => {
-                              const raw = ev.target.value.trim();
+                            onBlur={async ev => {
+                              const inputEl = ev.currentTarget;
+                              const raw = inputEl.value.trim();
                               const nextVal = raw === '' ? undefined : Number(raw);
                               if (nextVal !== undefined && !Number.isFinite(nextVal)) return;
                               if (nextVal !== undefined && (nextVal <= 0 || nextVal < HEIGHT_MIN || nextVal > HEIGHT_MAX)) {
                                 toast.error(`ส่วนสูงต้องอยู่ระหว่าง ${HEIGHT_MIN}–${HEIGHT_MAX} ซม.`);
-                                ev.target.value = cloud?.height !== undefined ? String(cloud.height) : '';
+                                inputEl.value = cloud?.height !== undefined ? String(cloud.height) : '';
                                 return;
                               }
                               if (nextVal === cloud?.height) return;
-                              void updateMetric(s, { height: nextVal });
+                              const ok = await updateMetric(s, { height: nextVal });
+                              if (!ok) inputEl.value = cloud?.height !== undefined ? String(cloud.height) : '';
                             }}
                             title={hint?.height !== undefined ? `DMC 1/2569: ${hint.height} ซม. (แสดงเป็นค่าอ้างอิง · กด Ctrl+V วางจาก Excel ได้)` : 'สามารถกด Ctrl+V เพื่อวางคอลัมน์จาก Excel ได้'}
                             style={{ ...inpNum, opacity: inputsDisabled ? 0.55 : 1 }} />

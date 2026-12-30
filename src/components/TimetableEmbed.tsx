@@ -14,38 +14,41 @@ interface Props {
  * (src/data/timetableData.ts) into localStorage on first visit.
  * The iframe shares the same origin → localStorage is shared.
  */
-export default function TimetableEmbed({ height = '85vh', forceReseed = false }: Props) {
-  const [ready, setReady] = useState(false);
+function seedTimetableStorage(overwrite: boolean) {
+  try {
+    const existing = localStorage.getItem(LS_KEY);
+    if (existing && !overwrite) return;
 
-  const seed = (overwrite: boolean) => {
-    try {
-      const existing = localStorage.getItem(LS_KEY);
-      if (existing && !overwrite) return;
+    const profiles = (TIMETABLE_BACKUP as { profiles?: Record<string, unknown> }).profiles;
+    if (!profiles) return;
 
-      const profiles = (TIMETABLE_BACKUP as any).profiles;
-      if (!profiles) return;
-
-      localStorage.setItem(LS_KEY, JSON.stringify(profiles));
-      const activeNow = localStorage.getItem(LS_ACTIVE);
-      if (!activeNow || overwrite) {
-        const firstId = Object.keys(profiles)[0];
-        if (firstId) localStorage.setItem(LS_ACTIVE, firstId);
-      }
-    } catch (e) {
-      console.error('Timetable seed failed:', e);
+    localStorage.setItem(LS_KEY, JSON.stringify(profiles));
+    const activeNow = localStorage.getItem(LS_ACTIVE);
+    if (!activeNow || overwrite) {
+      const firstId = Object.keys(profiles)[0];
+      if (firstId) localStorage.setItem(LS_ACTIVE, firstId);
     }
-  };
+  } catch (e) {
+    console.error('Timetable seed failed:', e);
+  }
+}
+
+export default function TimetableEmbed({ height = '85vh', forceReseed = false }: Props) {
+  const [ready] = useState(() => {
+    if (typeof window !== 'undefined') seedTimetableStorage(forceReseed);
+    return true;
+  });
 
   useEffect(() => {
-    seed(forceReseed);
-    setReady(true);
+    if (forceReseed) seedTimetableStorage(true);
   }, [forceReseed]);
 
   const reseedNow = () => {
     if (!confirm('โหลดข้อมูลสำรองทับของเดิม? (การแก้ไขล่าสุดจะหายไป)')) return;
-    seed(true);
+    seedTimetableStorage(true);
     const f = document.getElementById('tt-iframe') as HTMLIFrameElement | null;
-    if (f) f.src = f.src;
+    if (f?.contentWindow) f.contentWindow.location.reload();
+    else if (f) f.setAttribute('src', '/timetable.html');
   };
 
   if (!ready) {

@@ -22,7 +22,7 @@ import { WordExportButton } from '../../components/print/Official';
 import { downloadCsvReport, makeSectionedReportRows } from '../../utils/csvReport';
 import { usePersonnel } from '../../utils/usePersonnel';
 import { type SchoolConfig, todayISO } from '../types/procurement.ts';
-import { computeAuditProgress, summarizeAudit } from './inventoryUtils.ts';
+import { computeAuditProgress, computeMaterialFiscalSummary, summarizeAudit } from './inventoryUtils.ts';
 import OfficialSuppliesDoc from './OfficialSuppliesDocs.tsx';
 import { SUPPLIES_FORMS, type SuppliesFormId } from './suppliesFormsMeta.ts';
 import {
@@ -79,10 +79,17 @@ export default function AnnualAuditTab({
   onNotify,
 }: AnnualAuditTabProps) {
   const personnel = usePersonnel();
-  const { assets, materials, audits } = store;
+  const { assets, materials, stockLogs, audits } = store;
 
   const activeAssets = useMemo(() => assets.filter((a) => a.status !== 'disposed'), [assets]);
   const activeMaterials = useMemo(() => materials.filter((m) => !m.archived), [materials]);
+  const materialClosingQtyMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of activeMaterials) {
+      map.set(m.id, computeMaterialFiscalSummary(m, stockLogs, fiscalYear).closingQty);
+    }
+    return map;
+  }, [activeMaterials, stockLogs, fiscalYear]);
 
   const existingAudit = useMemo(() => audits.find((a) => a.fiscalYear === fiscalYear || a.id === `audit_${fiscalYear}`), [audits, fiscalYear]);
 
@@ -95,8 +102,8 @@ export default function AnnualAuditTab({
   );
   const draft = localDraft?.fiscalYear === fiscalYear ? localDraft : baseAudit;
 
-  const stats = useMemo(() => summarizeAudit(assets, materials, draft), [assets, materials, draft]);
-  const progress = useMemo(() => computeAuditProgress(draft, assets, materials), [draft, assets, materials]);
+  const stats = useMemo(() => summarizeAudit(assets, materials, draft, stockLogs, fiscalYear), [assets, materials, draft, stockLogs, fiscalYear]);
+  const progress = useMemo(() => computeAuditProgress(draft, assets, materials, stockLogs, fiscalYear), [draft, assets, materials, stockLogs, fiscalYear]);
   const annualDocs = useMemo(() => SUPPLIES_FORMS.filter((f) => f.group === 'annual'), []);
 
   const updateDraft = (updater: (prev: AnnualAudit) => AnnualAudit) => {
@@ -184,7 +191,7 @@ export default function AnnualAuditTab({
     const today = todayISO();
     for (const m of activeMaterials) {
       checks[m.id] = {
-        countedQty: m.quantityOnHand,
+        countedQty: materialClosingQtyMap.get(m.id) ?? m.quantityOnHand,
         note: checks[m.id]?.note || '',
         checkedAt: today,
       };
@@ -731,7 +738,8 @@ export default function AnnualAuditTab({
             <tbody>
               {activeMaterials.map((m) => {
                 const chk = draft.materialChecks[m.id];
-                const diff = chk !== undefined ? Math.round((chk.countedQty - m.quantityOnHand) * 100) / 100 : null;
+                const bookQty = materialClosingQtyMap.get(m.id) ?? m.quantityOnHand;
+                const diff = chk !== undefined ? Math.round((chk.countedQty - bookQty) * 100) / 100 : null;
                 return (
                   <tr key={m.id} style={{ borderBottom: '1px solid #F1F5F9' }}>
                     <td style={{ padding: '9px 14px' }}>
@@ -739,7 +747,7 @@ export default function AnnualAuditTab({
                       <div style={{ fontSize: '0.73rem', color: '#64748B' }}>{m.code} · {m.category}</div>
                     </td>
                     <td style={{ padding: '9px 12px', textAlign: 'right', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
-                      {m.quantityOnHand} {m.unit}
+                      {bookQty} {m.unit}
                     </td>
                     <td style={{ padding: '9px 12px' }}>
                       <input
@@ -748,7 +756,7 @@ export default function AnnualAuditTab({
                         min={0}
                         step="any"
                         value={chk !== undefined ? chk.countedQty : ''}
-                        placeholder={String(m.quantityOnHand)}
+                        placeholder={String(bookQty)}
                         onChange={(e) => setMaterialCount(m.id, e.target.value)}
                         style={{ ...inputStyle, textAlign: 'right' }}
                       />

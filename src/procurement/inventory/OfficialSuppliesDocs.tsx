@@ -17,6 +17,7 @@ import {
   buildFiscalYearRolloverSnapshots,
   calculateAssetDepreciation,
   computeMaterialFiscalSummary,
+  fiscalYearOfDate,
   summarizeAudit,
 } from './inventoryUtils.ts';
 import {
@@ -174,10 +175,16 @@ export default function OfficialSuppliesDoc({
     };
   }, [formId, activeAssets, schoolName]);
 
-  const auditStats = useMemo(() => summarizeAudit(store.assets, store.materials, audit), [store.assets, store.materials, audit]);
+  const auditStats = useMemo(
+    () => summarizeAudit(store.assets, store.materials, audit, store.stockLogs, fiscalYear),
+    [store.assets, store.materials, audit, store.stockLogs, fiscalYear],
+  );
   const receiveLogs: StockLog[] = useMemo(
-    () => store.stockLogs.filter((l) => l.type === 'receive').slice(0, 30),
-    [store.stockLogs],
+    () =>
+      store.stockLogs
+        .filter((l) => l.type === 'receive' && (l.fiscalYear || fiscalYearOfDate(l.date)) === fiscalYear)
+        .slice(0, 50),
+    [store.stockLogs, fiscalYear],
   );
   const monthKey = selectedMonthKey || new Date().toISOString().slice(0, 7);
   const monthlyDoc = useMemo(
@@ -849,7 +856,10 @@ export default function OfficialSuppliesDoc({
       {/* 12. ประวัติการซ่อมบำรุง */}
       {formId === 'repair_history' && (
         (() => {
-          const list = selectedAssetId ? store.repairs.filter((r) => r.assetId === selectedAssetId) : store.repairs;
+          const fyList = store.repairs.filter(
+            (r) => fiscalYearOfDate(r.reportDate || r.createdAt) === fiscalYear,
+          );
+          const list = selectedAssetId ? fyList.filter((r) => r.assetId === selectedAssetId) : fyList;
           const totalCost = list.reduce((s, r) => s + (r.cost || 0), 0);
           return (
             <>
@@ -918,7 +928,9 @@ export default function OfficialSuppliesDoc({
       {/* 13. รายงานค่าเสื่อมราคาครุภัณฑ์ */}
       {formId === 'depreciation_report' && (
         (() => {
-          const rows = activeAssets.map((a) => ({ a, d: calculateAssetDepreciation(a, fiscalYear) }));
+          const rows = activeAssets
+            .map((a) => ({ a, d: calculateAssetDepreciation(a, fiscalYear) }))
+            .filter((x) => !x.d.notYetAcquired);
           const sumCost = rows.reduce((s, x) => s + x.d.cost, 0);
           const sumYear = rows.reduce((s, x) => s + x.d.yearlyDepreciation, 0);
           const sumAcc = rows.reduce((s, x) => s + x.d.accumulatedDepreciation, 0);

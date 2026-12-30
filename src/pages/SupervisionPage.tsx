@@ -9,9 +9,10 @@ import TeacherLoginGate from '../components/TeacherLoginGate';
 import DriveImage from '../components/DriveImage';
 import { OfficialDocument, OfficialHeader, SignatureBlock, WordExportButton } from '../components/print/Official';
 import { DIRECTOR_SIGNER, officialTd, officialTdLeft, officialTh } from '../components/print/officialStyles';
-import { OFFICIAL_PERSONNEL, normalizePersonName } from '../data/personnelRoster';
+import { OFFICIAL_PERSONNEL } from '../data/personnelRoster';
 import { usePersonnel, type PersonnelRef } from '../utils/usePersonnel';
 import { STAFF_USERS_COLLECTION, canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { todayIso } from '../utils/dates';
 import {
   SUPERVISION_ASPECTS, SUPERVISION_COLLECTION, SUPERVISION_LEVELS, SUPERVISION_ROUNDS,
@@ -92,10 +93,9 @@ function buildTeacherList(
 ): TeacherOption[] {
   if (liveTeachers.length > 0) {
     return liveTeachers.map(p => {
-      const normName = normalizePersonName(p.name);
-      const official = OFFICIAL_PERSONNEL.find(o => normalizePersonName(o.name) === normName);
+      const official = OFFICIAL_PERSONNEL.find(o => sameNormalizedName(o.name, p.name));
       const posNum = p.positionNumber || official?.posNum;
-      const staffEmail = staff.find(s => normalizePersonName(s.name) === normName)?.email || '';
+      const staffEmail = staff.find(s => sameNormalizedName(s.name, p.name))?.email || '';
       return {
         key: posNum ? `pos${posNum}` : `per_${p.id}`,
         name: displayName(p.name),
@@ -103,10 +103,10 @@ function buildTeacherList(
       };
     });
   }
-  return OFFICIAL_PERSONNEL.filter(p => p.cat === 'teacher').map(p => ({
-    key: `pos${p.posNum}`,
+  return OFFICIAL_PERSONNEL.filter(p => p.cat === 'teacher').map((p, idx) => ({
+    key: p.posNum ? `pos${p.posNum}` : `teacher_${idx + 1}_${normalizeSupervisionName(p.name).replace(/\s+/g, '_')}`,
     name: displayName(p.name),
-    email: staff.find(s => normalizePersonName(s.name) === normalizePersonName(p.name))?.email || '',
+    email: staff.find(s => sameNormalizedName(s.name, p.name))?.email || '',
   }));
 }
 
@@ -525,25 +525,22 @@ function PrintOverviewSummary({ teachers, records, year, adminName }: {
 // ─────────────────────────────── teacher view ───────────────────────────────
 
 function TeacherView({ email, name }: { email: string; name: string }) {
+  const firestoreAuthed = useFirestoreAuthed();
   const [year, setYear] = useState(CURRENT_YEAR);
   const [records, setRecords] = useState<SupervisionRecord[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
   const [round, setRound] = useState<SupervisionRound | null>(null);
   const myEmail = normalizeEmail(email);
 
   useEffect(() => {
-    if (!myEmail) {
-      setRecords([]);
-      setLoaded(true);
-      return;
-    }
-    setLoaded(false);
+    if (!firestoreAuthed || !myEmail) return;
     const q = query(collection(db, SUPERVISION_COLLECTION), where('teacherEmail', '==', myEmail));
     return onSnapshot(q, snap => {
       setRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id })));
-      setLoaded(true);
-    }, err => { console.error('supervision load failed', err); setLoaded(true); });
-  }, [myEmail]);
+      setCloudLoaded(true);
+    }, err => { console.error('supervision load failed', err); setCloudLoaded(true); });
+  }, [firestoreAuthed, myEmail]);
+  const loaded = !firestoreAuthed || !myEmail || cloudLoaded;
 
   const yearRecords = records.filter(r => r.year === year);
   const selected = round ? yearRecords.find(r => r.round === round) : undefined;
@@ -627,6 +624,7 @@ function TeacherView({ email, name }: { email: string; name: string }) {
 // ─────────────────────────────── admin view ───────────────────────────────
 
 interface Draft {
+  existingId?: string;
   teacherKey: string;
   teacherEmail: string;
   teacherName: string;
@@ -668,6 +666,7 @@ const emptyDraft = (round: SupervisionRound = 1, teacher?: TeacherOption): Draft
 };
 
 const draftFromRecord = (r: SupervisionRecord): Draft => ({
+  existingId: r.id,
   teacherKey: r.teacherKey || r.teacherEmail,
   teacherEmail: r.teacherEmail,
   teacherName: r.teacherName,
@@ -687,6 +686,7 @@ const draftFromRecord = (r: SupervisionRecord): Draft => ({
 });
 
 function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: string }) {
+  const firestoreAuthed = useFirestoreAuthed();
   const [year, setYear] = useState(CURRENT_YEAR);
   const [records, setRecords] = useState<SupervisionRecord[]>([]);
   const [staff, setStaff] = useState<Array<{ email: string; name: string }>>([]);
@@ -697,12 +697,14 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
   const [syncingEmails, setSyncingEmails] = useState(false);
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     const q = query(collection(db, SUPERVISION_COLLECTION), where('year', '==', year));
     return onSnapshot(q, snap => setRecords(snap.docs.map(d => ({ ...(d.data() as SupervisionRecord), id: d.id }))),
       err => console.error('supervision load failed', err));
-  }, [year]);
+  }, [firestoreAuthed, year]);
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     getDocs(collection(db, STAFF_USERS_COLLECTION)).then(snap => {
       const list = snap.docs
         .map(d => d.data() as { email?: string; name?: string; active?: boolean })
@@ -711,7 +713,7 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
         .sort((a, b) => a.name.localeCompare(b.name, 'th'));
       setStaff(list);
     }).catch(err => console.error('staff list failed', err));
-  }, []);
+  }, [firestoreAuthed]);
 
   const liveTeachers = usePersonnel('teacher') as PersonnelWithPos[];
   // ครูที่แสดงในตาราง: ครูจากทะเบียนบุคลากรจริง (category === 'teacher') และ fallback เป็น OFFICIAL_PERSONNEL
@@ -977,6 +979,10 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                 setSaving(true);
                 try {
                   await setDoc(doc(db, SUPERVISION_COLLECTION, id), record);
+                  // Remove legacy doc if editing migrated it to the canonical docId
+                  if (d.existingId && d.existingId !== id) {
+                    await deleteDoc(doc(db, SUPERVISION_COLLECTION, d.existingId)).catch(() => {});
+                  }
                   saveLastCommittee({
                     chair: d.chair.trim(),
                     member: d.member.trim(),
@@ -997,10 +1003,14 @@ function AdminView({ adminName, adminEmail }: { adminName: string; adminEmail: s
                   setMsg({ ok: false, text: 'ไม่สามารถลบผลการนิเทศของตนเองได้' });
                   return;
                 }
-                const id = supervisionDocId(year, d.teacherKey, d.round);
+                const canonicalId = supervisionDocId(year, d.teacherKey, d.round);
+                const targetId = d.existingId || canonicalId;
                 if (!window.confirm(`ลบผลการนิเทศครั้งที่ ${d.round} ของ ${d.teacherName}?`)) return;
                 try {
-                  await deleteDoc(doc(db, SUPERVISION_COLLECTION, id));
+                  await deleteDoc(doc(db, SUPERVISION_COLLECTION, targetId));
+                  if (d.existingId && d.existingId !== canonicalId) {
+                    await deleteDoc(doc(db, SUPERVISION_COLLECTION, canonicalId)).catch(() => {});
+                  }
                   setDraft(null); setViewing(null);
                   setMsg({ ok: true, text: 'ลบผลการนิเทศแล้ว' });
                 } catch (err) {

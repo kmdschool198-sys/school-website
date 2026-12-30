@@ -25,6 +25,8 @@ export interface DocumentPrintViewProps {
   /** เปิดหน้าพิมพ์โดยเลือกเอกสารเฉพาะช่วงนี้ */
   initialStage?: FormStage;
   canEdit?: boolean;
+  /** ซ่อนสำเนาบัตรประชาชนผู้ขาย/ผู้สำรองจ่ายเมื่อไม่ใช่เจ้าหน้าที่พัสดุหรือผู้สร้างชุดนี้ */
+  canViewIdCard?: boolean;
   onChange: (r: ProcurementRecord) => void;
   onBack: () => void;
   onEdit: () => void;
@@ -39,13 +41,18 @@ export default function DocumentPrintView({
   activitySpent,
   initialStage,
   canEdit = true,
+  canViewIdCard = true,
   onChange,
   onBack,
   onEdit,
 }: DocumentPrintViewProps) {
+  const safeRecord = useMemo(
+    () => (canViewIdCard ? record : { ...record, idCardImage: '' }),
+    [record, canViewIdCard],
+  );
   const ctx = useMemo(
-    () => buildDocCtx(record, config, vendor, project, budget, activitySpent),
-    [record, config, vendor, project, budget, activitySpent],
+    () => buildDocCtx(safeRecord, config, vendor, project, budget, activitySpent),
+    [safeRecord, config, vendor, project, budget, activitySpent],
   );
   const forms = useMemo(() => formsFor(ctx), [ctx]);
   const [selected, setSelected] = useState<Set<number>>(

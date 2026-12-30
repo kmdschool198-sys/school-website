@@ -174,6 +174,17 @@ export function matchPastedRowsToStudents(
   const results: MatchedPasteRow[] = [];
 
   if (isCodeMatch) {
+    // Decide whether column 1 is a Name column across the whole table (not per row),
+    // so a blank / "-" / "ขาด" score in column 1 never shifts column 2 into column 1.
+    const matchedRows = rawRows.filter(r => r[0] && studentCodeSet.has(r[0].trim()));
+    const nonEmptyCol1 = matchedRows
+      .map(r => (r[1] ?? '').trim())
+      .filter(v => v !== '' && v !== '-' && v !== '—' && v !== 'ขาด' && v !== 'ลา' && v.toLowerCase() !== 'n/a');
+    const col1NumericHits = nonEmptyCol1.filter(v => cleanNumeric(v) !== null).length;
+    const col1TextHits = nonEmptyCol1.length - col1NumericHits;
+    const tableHasNameCol = nonEmptyCol1.length > 0 && col1TextHits > col1NumericHits;
+    const startColIdx = tableHasNameCol ? 2 : 1;
+
     for (const row of rawRows) {
       const codeOrId = row[0]?.trim();
       const targetStudent = students.find(s =>
@@ -181,10 +192,6 @@ export function matchPastedRowsToStudents(
         (s.id && String(s.id).trim() === codeOrId)
       );
       if (!targetStudent) continue;
-
-      // If column 1 is student name (non-numeric text), offset data columns by 2, else offset by 1
-      const col1IsText = row.length > 2 && cleanNumeric(row[1]) === null;
-      const startColIdx = col1IsText ? 2 : 1;
 
       const values: Record<string, number | null> = {};
       const warnings: string[] = [];

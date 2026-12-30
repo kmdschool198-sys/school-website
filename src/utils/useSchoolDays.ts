@@ -32,8 +32,13 @@ function clampActivitySpan<T extends { date?: string; endDate?: string }>(entry:
  */
 export function useSchoolDays() {
   // the built-in calendar (term breaks, public holidays) counts until Firestore loads or overrides an entry
+  const [activities, setActivities] = useState<Array<{ id: string; isHoliday?: boolean; date: string; endDate?: string; title?: string }>>(
+    () => DEFAULT_ACTIVITIES.map(a => ({ id: a.id, isHoliday: a.isHoliday, date: a.date, endDate: a.endDate, title: a.title })),
+  );
   const [holidays, setHolidays] = useState<Record<string, string>>(() => holidayDates(DEFAULT_ACTIVITIES));
   const [schoolDays, setSchoolDays] = useState<Record<string, SchoolDayOverride>>({});
+  const [activitiesLoaded, setActivitiesLoaded] = useState(false);
+  const [calendarLoaded, setCalendarLoaded] = useState(false);
 
   useEffect(() => {
     return onSnapshot(collection(db, 'activities'), snap => {
@@ -42,10 +47,17 @@ export function useSchoolDays() {
         ...(d.data() as { isHoliday?: boolean; date?: string; endDate?: string; title?: string }),
       }));
       const ids = new Set(saved.map(a => a.id));
-      setHolidays(holidayDates([...DEFAULT_ACTIVITIES.filter(a => !ids.has(a.id)), ...saved]));
+      const merged = [...DEFAULT_ACTIVITIES.filter(a => !ids.has(a.id)), ...saved];
+      setActivities(
+        merged.filter((a): a is { id: string; isHoliday?: boolean; date: string; endDate?: string; title?: string } => typeof a.date === 'string' && a.date.length > 0),
+      );
+      setHolidays(holidayDates(merged));
+      setActivitiesLoaded(true);
     }, err => {
       console.error('useSchoolDays: failed to load activities', err);
+      setActivities(DEFAULT_ACTIVITIES.map(a => ({ id: a.id, isHoliday: a.isHoliday, date: a.date, endDate: a.endDate, title: a.title })));
       setHolidays(holidayDates(DEFAULT_ACTIVITIES));
+      setActivitiesLoaded(true);
     });
   }, []);
 
@@ -54,10 +66,12 @@ export function useSchoolDays() {
       const map: Record<string, SchoolDayOverride> = {};
       snap.forEach(d => { map[d.id] = { date: d.id, ...(d.data() as Omit<SchoolDayOverride, 'date'>) }; });
       setSchoolDays(map);
+      setCalendarLoaded(true);
     }, err => {
       console.error('useSchoolDays: failed to load school_calendar', err);
+      setCalendarLoaded(true);
     });
   }, []);
 
-  return { holidays, schoolDays };
+  return { activities, holidays, schoolDays, loaded: activitiesLoaded && calendarLoaded };
 }

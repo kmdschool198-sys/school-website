@@ -5,6 +5,7 @@ import { db } from '../firebase';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { ChevronLeft, LogOut, Printer, Download, Sparkles, Calendar, Users, CheckCircle } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
 import { downloadCsvReport, makeReportRows } from '../utils/csvReport';
@@ -33,9 +34,11 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
   const [attendanceDocs, setAttendanceDocs] = useState<AttDoc[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const firestoreAuthed = useFirestoreAuthed();
+
   // Fetch attendance docs for the selected month
   useEffect(() => {
-    if (!month) return;
+    if (!firestoreAuthed || !month) return;
     setLoading(true);
     const start = `${month}-01`;
     const end = `${month}-31`; // safe end range for Firestore string comparison
@@ -57,7 +60,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
         console.error('Error fetching attendance docs:', err);
         setLoading(false);
       });
-  }, [month]);
+  }, [firestoreAuthed, month]);
 
   // Exclude empty attendance docs (records: {}) and closed school days
   const validAttendanceDocs = useMemo(
@@ -119,10 +122,12 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
     const totalBrush = classStats.reduce((s, x) => s + x.totalBrush, 0);
     const totalAvgPresent = Math.round(classStats.reduce((s, x) => s + x.avgPresent, 0) * 10) / 10;
     
+    const activeClassIds = new Set(availableClasses.map(c => c.id));
     let sumPresentAll = 0;
     let sumCheckedRecordsAll = 0;
     validAttendanceDocs.forEach(d => {
-      Object.values(d.records || {}).forEach((r: any) => {
+      if (!activeClassIds.has(d.classId)) return;
+      Object.values(d.records || {}).forEach((r: { status?: string }) => {
         if (r.status === 'present' || r.status === 'absent' || r.status === 'leave') {
           sumCheckedRecordsAll += 1;
           if (r.status === 'present') sumPresentAll += 1;
@@ -146,7 +151,7 @@ function App({ userName, onLogout }: { userName: string; onLogout: () => void })
       totalMilk,
       totalBrush
     };
-  }, [classStats, validAttendanceDocs]);
+  }, [classStats, validAttendanceDocs, availableClasses]);
 
   const [yearStr, monStr] = month.split('-');
   const yearNum = Number(yearStr) || new Date().getFullYear();

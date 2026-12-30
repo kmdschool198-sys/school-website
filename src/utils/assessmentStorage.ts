@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { deleteField, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { db } from '../firebase';
+import { useFirestoreAuthed } from './useSignedIn';
 import type { SubjectPlan } from './assessment';
 
 // Full-mark plans per subject and the school's score-entry switch (SGS "บันทึกผลการเรียน").
@@ -18,10 +19,14 @@ export interface GradingStatus {
 }
 
 export function useAssessmentPlans() {
+  const firestoreAuthed = useFirestoreAuthed();
   const [plans, setPlans] = useState<PlansMap>({});
-  useEffect(() => onSnapshot(PLANS_DOC, snap => {
-    setPlans(((snap.exists() ? snap.data().plans : null) as PlansMap) || {});
-  }, err => console.error('Unable to load assessment plans', err)), []);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(PLANS_DOC, snap => {
+      setPlans(((snap.exists() ? snap.data().plans : null) as PlansMap) || {});
+    }, err => console.error('Unable to load assessment plans', err));
+  }, [firestoreAuthed]);
 
   const savePlan = (classId: string, subjectCode: string, plan: SubjectPlan) =>
     setDoc(PLANS_DOC, { plans: { [classId]: { [subjectCode]: plan } }, updatedAt: Date.now() }, { merge: true });
@@ -34,10 +39,14 @@ export function useAssessmentPlans() {
 
 /** Score entry is open unless a registrar has closed it */
 export function useGradingStatus() {
+  const firestoreAuthed = useFirestoreAuthed();
   const [status, setStatus] = useState<GradingStatus>({ entryOpen: true });
-  useEffect(() => onSnapshot(STATUS_DOC, snap => {
-    setStatus({ entryOpen: true, ...(snap.exists() ? (snap.data() as Partial<GradingStatus>) : {}) });
-  }, err => console.error('Unable to load grading status', err)), []);
+  useEffect(() => {
+    if (!firestoreAuthed) return;
+    return onSnapshot(STATUS_DOC, snap => {
+      setStatus({ entryOpen: true, ...(snap.exists() ? (snap.data() as Partial<GradingStatus>) : {}) });
+    }, err => console.error('Unable to load grading status', err));
+  }, [firestoreAuthed]);
 
   const setEntryOpen = (entryOpen: boolean, by: string) =>
     setDoc(STATUS_DOC, { entryOpen, updatedBy: by, updatedAt: Date.now() }, { merge: true });

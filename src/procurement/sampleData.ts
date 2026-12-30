@@ -29,23 +29,23 @@ export function buildSampleData(config: SchoolConfig): {
   const shop: Vendor = {
     ...emptyVendor(),
     kind: 'COMPANY',
-    name: 'บริษัท สื่ออักษร 2005 จำกัด',
-    representative: 'นางสาวภาวิดาภ์ วัชกาล',
+    name: 'บริษัท ตัวอย่างวัสดุการศึกษา จำกัด',
+    representative: 'นางสาวตัวอย่าง ผู้จัดการ',
     representativeTitle: 'ผู้จัดการ',
-    taxId: '0625560000145',
-    address: '146/13-14 ตำบลนครชุม อำเภอเมือง จังหวัดกำแพงเพชร',
+    taxId: '0000000000000',
+    address: '99/1 ตำบลตัวอย่าง อำเภอเมือง จังหวัดกำแพงเพชร',
   };
 
   const person: Vendor = {
     ...emptyVendor(),
     kind: 'PERSON',
-    name: 'นายฐานันดร ตรียาวรรณ์',
+    name: 'นายสมชาย ตัวอย่างดี',
     representative: '',
     representativeTitle: '',
-    taxId: '1-6201-00197-11-9',
-    address: '28 หมู่ 4 ตำบลพานทอง อำเภอไทรงาม จังหวัดกำแพงเพชร',
-    mobile: '080-296-8359',
-    age: '32',
+    taxId: '1-0000-00000-00-0',
+    address: '99 หมู่ 1 ตำบลตัวอย่าง อำเภอคลองลาน จังหวัดกำแพงเพชร',
+    mobile: '080-000-0000',
+    age: '35',
   };
 
   const raw: Array<[string, number, string, number]> = [

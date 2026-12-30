@@ -1,4 +1,5 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { collection, doc, getDocs, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { toast } from '../components/GlobalToast';
@@ -7,6 +8,7 @@ import { Printer, Search, Eye, FileText, ArrowLeft, Edit3, Check, RotateCcw, Spa
 import SmartSchoolLayout from '../components/SmartSchoolLayout';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { canManageStaffUsers, useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useStaffScope } from '../utils/staffScope';
 import { useSchoolRoster } from '../utils/useSchoolRoster';
 import { useAssessmentPlans, useGradingStatus } from '../utils/assessmentStorage';
@@ -234,7 +236,9 @@ function PorPor6Content() {
   const [rowsLimit, setRowsLimit] = useState<number>(50);
 
   // Read behavior_logs for Smart Homeroom Comments (read-only)
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(doc(db, 'config', 'behavior_logs'), snap => {
       if (snap.exists() && Array.isArray(snap.data()?.logs)) {
         setBehaviorLogs(snap.data().logs as BehaviorLogEntry[]);
@@ -242,7 +246,7 @@ function PorPor6Content() {
     }, err => {
       console.error('Failed to load behavior_logs for PorPor6:', err);
     });
-  }, []);
+  }, [firestoreAuthed]);
 
   // Modal / Print states
   const [inspectStudentCode, setInspectStudentCode] = useState<string | null>(null);
@@ -254,7 +258,12 @@ function PorPor6Content() {
   const [printingCtrlP, setPrintingCtrlP] = useState(false);
 
   useEffect(() => {
-    const onBeforePrint = () => { if (printMode === 'none') setPrintingCtrlP(true); };
+    const onBeforePrint = () => {
+      if (printMode === 'none') {
+        // Synchronously mount <SssPorPor6PrintBook> before browser freezes layout for Ctrl+P
+        flushSync(() => setPrintingCtrlP(true));
+      }
+    };
     const onAfterPrint = () => setPrintingCtrlP(false);
     window.addEventListener('beforeprint', onBeforePrint);
     window.addEventListener('afterprint', onAfterPrint);
@@ -416,9 +425,12 @@ function PorPor6Content() {
     }
     if (!window.confirm(`${overwriteAll ? 'สร้างใหม่ทับทั้งห้อง' : 'เติมเฉพาะคนที่ยังว่าง'} ความคิดเห็นครูประจำชั้น (${termTxt}) จาก GPA + เวลาเรียน + ความประพฤติ จำนวน ${targets.length} คน?`)) return;
 
+    const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
     const batch: Array<{ classId: string; studentCode: string; patch: EvaluationPatch }> = targets.map(st => {
       const gpaInfo = calculateStudentGPA(st, currentClass.subjects, true);
-      const stLogs = behaviorLogs.filter(l => l.studentCode === st.code);
+      const rs = rosterClass?.students.find(r => r.code === st.code) || rosterClass?.students.find(r => r.name.trim() === st.name.trim());
+      const stRef = { id: rs?.id || st.code, code: st.code, name: st.name };
+      const stLogs = behaviorLogs.filter(l => sameStudent(l, stRef));
       const net = 100
         + stLogs.filter(l => l.type === 'add').reduce((s, l) => s + l.points, 0)
         - stLogs.filter(l => l.type === 'deduct').reduce((s, l) => s + l.points, 0);
@@ -658,24 +670,41 @@ function PorPor6Content() {
               onClick={async () => {
                 if (entryLocked || !canEditClassRecord(currentClass.classId)) return;
                 try {
-                  const snap = await getDocs(collection(db, 'club_evaluations'));
+                  const [evalSnap, clubSnap] = await Promise.all([
+                    getDocs(collection(db, 'club_evaluations')),
+                    getDocs(collection(db, 'clubs')),
+                  ]);
+                  const clubTypeById = new Map<string, string>();
+                  clubSnap.forEach(d => {
+                    const data = d.data() as { type?: string };
+                    clubTypeById.set(d.id, data.type || 'ชุมนุม');
+                  });
+
                   const rosterClass = rosterClasses.find(r => r.acadId === currentClass.classId || r.shortClass === currentClass.shortName);
-                  const evalEntries: Array<{ sid: string; codeSuffix: string; result: 'ผ' | 'มผ' }> = [];
-                  snap.forEach(d => {
-                    const recs = d.data()?.records || {};
-                    for (const [sid, val] of Object.entries(recs as Record<string, { result?: 'ผ' | 'มผ' }>)) {
+                  const evalEntries: Array<{ sid: string; codeSuffix: string; result: 'ผ' | 'มผ'; kind: 'scout' | 'club' }> = [];
+                  evalSnap.forEach(d => {
+                    const data = d.data() as { clubId?: string; clubType?: string; records?: Record<string, { result?: 'ผ' | 'มผ' }> };
+                    const cid = data.clubId || d.id.split('_')[0];
+                    const cType = data.clubType || clubTypeById.get(cid) || 'ชุมนุม';
+                    const kind: 'scout' | 'club' = cType.includes('ลูกเสือ') || cType.includes('ยุวกาชาด') ? 'scout' : 'club';
+                    const recs = data.records || {};
+                    for (const [sid, val] of Object.entries(recs)) {
                       if (val?.result === 'ผ' || val?.result === 'มผ') {
                         const lastSeg = sid.includes('_') ? sid.slice(sid.lastIndexOf('_') + 1) : sid;
-                        evalEntries.push({ sid, codeSuffix: studentCodeOf(lastSeg), result: val.result });
+                        evalEntries.push({ sid, codeSuffix: studentCodeOf(lastSeg), result: val.result, kind });
                       }
                     }
                   });
-                  let failCount = 0;
-                  const clubActCode = currentClass.activities.find(a => a.name.includes('ชุมนุม'))?.code;
-                  if (!clubActCode) {
-                    toast.warn(`ไม่พบรหัสกิจกรรมชุมนุมในโครงสร้างชั้น ${currentClass.shortName}`);
+
+                  const clubActCode = currentClass.activities.find(a => a.name.includes('ชุมนุม') || a.name.includes('ชมรม'))?.code;
+                  const scoutActCode = currentClass.activities.find(a => a.name.includes('ลูกเสือ') || a.name.includes('ยุวกาชาด'))?.code;
+                  if (!clubActCode && !scoutActCode) {
+                    toast.warn(`ไม่พบรหัสกิจกรรมชุมนุม/ลูกเสือในโครงสร้างชั้น ${currentClass.shortName}`);
                     return;
                   }
+                  let failCount = 0;
+                  let clubSynced = 0;
+                  let scoutSynced = 0;
                   const batchItems: Array<{ classId: string; studentCode: string; activities: Record<string, ActivityMark> }> = [];
                   for (const st of currentClass.students) {
                     const rs = rosterClass?.students.find(r => r.code === st.code || r.name.trim() === st.name.trim());
@@ -687,26 +716,43 @@ function PorPor6Content() {
                       (!!st.code && e.codeSuffix === studentCodeOf(st.code))
                     );
                     if (!matched.length) continue;
-                    // If any club evaluation marks มผ, the student fails that activity; overall activityResult follows activityOverall()
-                    const res: ActivityMark = matched.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
-                    if (res === 'มผ') failCount += 1;
-                    batchItems.push({
-                      classId: currentClass.classId,
-                      studentCode: st.code,
-                      activities: {
-                        ...(st.activities || {}),
-                        [clubActCode]: res,
-                      },
-                    });
+
+                    const nextActivities: Record<string, ActivityMark> = { ...(st.activities || {}) };
+                    let changed = false;
+
+                    const clubMatches = matched.filter(m => m.kind === 'club');
+                    if (clubActCode && clubMatches.length > 0) {
+                      const res: ActivityMark = clubMatches.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
+                      nextActivities[clubActCode] = res;
+                      clubSynced += 1;
+                      if (res === 'มผ') failCount += 1;
+                      changed = true;
+                    }
+                    const scoutMatches = matched.filter(m => m.kind === 'scout');
+                    if (scoutActCode && scoutMatches.length > 0) {
+                      const res: ActivityMark = scoutMatches.some(m => m.result === 'มผ') ? 'มผ' : 'ผ';
+                      nextActivities[scoutActCode] = res;
+                      scoutSynced += 1;
+                      if (res === 'มผ') failCount += 1;
+                      changed = true;
+                    }
+
+                    if (changed) {
+                      batchItems.push({
+                        classId: currentClass.classId,
+                        studentCode: st.code,
+                        activities: nextActivities,
+                      });
+                    }
                   }
                   if (batchItems.length > 0) {
                     updateStudentActivitiesBatch(batchItems);
                     toast.success(
-                      `ซิงค์ผลกิจกรรมชุมนุมเข้าใบ ปพ.6 สำเร็จ ${batchItems.length} คน (บันทึกครั้งเดียว)` +
-                      (failCount > 0 ? ` · ไม่ผ่าน/มผ ${failCount} คน` : ' · ผ่านทั้งหมด')
+                      `ซิงค์ผลเข้า ปพ.6 สำเร็จ ${batchItems.length} คน (ชุมนุม ${clubSynced} · ลูกเสือ ${scoutSynced})` +
+                      (failCount > 0 ? ` · ไม่ผ่าน/มผ ${failCount} รายการ` : ' · ผ่านทั้งหมด')
                     );
                   } else {
-                    toast.info(`ยังไม่มีผลการประเมินชุมนุมที่ตรงกับนักเรียนชั้น ${currentClass.shortName}/1`);
+                    toast.info(`ยังไม่มีผลการประเมินชุมนุม/ลูกเสือที่ตรงกับนักเรียนชั้น ${currentClass.shortName}/1`);
                   }
                 } catch (err: unknown) {
                   toast.error('ซิงค์ผลชุมนุมไม่สำเร็จ: ' + (err instanceof Error ? err.message : String(err)));
@@ -1306,6 +1352,13 @@ export function OfficialPorPor6Form({
     [student, subjectsToShow]
   );
 
+  // For elective variant, compute rank over the displayed elective subjects instead of core-12
+  const displayRank = useMemo(() => {
+    if (variant !== 'elective') return rankInfo;
+    const electiveRanks = calculateClassRanks(classData.students, subjectsToShow);
+    return electiveRanks[student.code] || { rank: 0, total: classData.students.length, gpa: gpaStats.gpa, hasGrades: false };
+  }, [variant, rankInfo, classData.students, subjectsToShow, student.code, gpaStats.gpa]);
+
   return (
     <div
       className={`porpor6-sheet ${!isLast ? 'porpor6-page-break' : ''}`}
@@ -1483,13 +1536,13 @@ export function OfficialPorPor6Form({
               <tr>
                 <td style={pSubTd}>ลำดับที่ในห้องเรียน</td>
                 <td colSpan={2} style={{ ...pSubTd, textAlign: 'center', fontWeight: 800 }}>
-                  {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
+                  {displayRank.hasGrades ? `${displayRank.rank} / ${displayRank.total}` : '-'}
                 </td>
               </tr>
               <tr>
                 <td style={pSubTd}>ลำดับที่ในระดับชั้นเรียน</td>
                 <td colSpan={2} style={{ ...pSubTd, textAlign: 'center', fontWeight: 800 }}>
-                  {rankInfo.hasGrades ? `${rankInfo.rank} / ${rankInfo.total}` : '-'}
+                  {displayRank.hasGrades ? `${displayRank.rank} / ${displayRank.total}` : '-'}
                 </td>
               </tr>
               <tr>
@@ -1661,7 +1714,12 @@ function KmdExcelPorPor6Form({
             <th style={{ ...pTh, width: 85 }}>ประเภท</th>
             <th style={{ ...pTh, width: 110 }}>จำนวนชั่วโมงเรียน</th>
             <th style={{ ...pTh, width: 80 }}>น้ำหนัก</th>
-            <th style={{ ...pTh, width: 125 }}>คะแนนรวม (100 คะแนน)</th>
+            <th style={{ ...pTh, width: 125 }}>
+              คะแนนรวม ({scoreScheme(classData.level).yearly && !core12Subjects.some(sub => {
+                const sc = student.scores[sub.code];
+                return sc && (sc.term2Coursework !== undefined || sc.term2FinalExam !== undefined);
+              }) ? '50' : '100'} คะแนน)
+            </th>
             <th style={{ ...pTh, width: 85 }}>ผลการเรียน</th>
           </tr>
         </thead>
@@ -1917,6 +1975,8 @@ function StudentGradeInspectModal({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const pendingRef = useRef<Map<string, ScorePatch>>(new Map());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onBatchUpdateScoresRef = useRef(onBatchUpdateScores);
+  useEffect(() => { onBatchUpdateScoresRef.current = onBatchUpdateScores; }, [onBatchUpdateScores]);
 
   const flushDrafts = useCallback(() => {
     if (timerRef.current) {
@@ -1926,9 +1986,9 @@ function StudentGradeInspectModal({
     const entries = [...pendingRef.current.entries()];
     if (!entries.length) return;
     pendingRef.current.clear();
-    onBatchUpdateScores(entries.map(([subjectCode, patch]) => ({ subjectCode, patch })));
+    onBatchUpdateScoresRef.current(entries.map(([subjectCode, patch]) => ({ subjectCode, patch })));
     setDrafts({});
-  }, [onBatchUpdateScores]);
+  }, []);
 
   useEffect(() => () => { flushDrafts(); }, [flushDrafts]);
 

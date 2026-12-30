@@ -8,6 +8,7 @@ import {
   Users, BarChart3, Calendar, ChevronLeft, AlertCircle, LogOut, Plus, Trash2, Edit2, Ban, Lock, Unlock, RefreshCw,
 } from 'lucide-react';
 import { useTeacherAuth, roleLabel, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { useStaffScope } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { PageLoading } from '../components/PageState';
@@ -117,8 +118,10 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   const isSuper = role === 'owner' || role === 'super' || role === 'admin';
   const [today, setToday] = useState<string>(() => todayStr());
+  const firestoreAuthed = useFirestoreAuthed();
   const [classes, setClasses] = useState<ClassRoster[]>(seedClasses);
-  const [rosterLoaded, setRosterLoaded] = useState(false);
+  const [cloudRosterLoaded, setCloudRosterLoaded] = useState(false);
+  const rosterLoaded = !firestoreAuthed || cloudRosterLoaded;
   const [classId, setClassId] = useState<string>('');
   const [date, setDate] = useState<string>(() => (ISO_DATE_RE.test(paramDate) && paramDate <= todayStr() ? paramDate : todayStr()));
   const [csvPeriod, setCsvPeriod] = useState<CsvPeriod>('month');
@@ -131,7 +134,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [dirty, setDirty] = useState(false);
   const [remoteUpdatedWhileDirty, setRemoteUpdatedWhileDirty] = useState(false);
-  const [unlockClosedDay, setUnlockClosedDay] = useState(false);
+  const [unlockedDocKey, setUnlockedDocKey] = useState<string | null>(null);
   // Show exception chips (นม/แปรง/ข้าว/เวร) open by default on desktop, collapsible on mobile so main buttons stay fast
   const [showExtras, setShowExtras] = useState<boolean>(() => (typeof window !== 'undefined' ? window.innerWidth >= 640 : true));
 
@@ -168,6 +171,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   // Load class roster from Firestore (subscribe) and merge with DMC master fallback
   // Block saving until rosterLoaded === true so we never write under a seed classId
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       doc(db, 'config', 'attendance_classes'),
       snap => {
@@ -185,14 +189,14 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
             })));
           }
         }
-        setRosterLoaded(true);
+        setCloudRosterLoaded(true);
       },
       err => {
         console.error('Attendance: failed to load class roster', err);
         setLoadError('โหลดรายชื่อห้องเรียนไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่');
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   // a teacher checks only the classes they are homeroom teacher of; admins check every class
   const scope = useStaffScope({ role, name, authed: true }, classes);
@@ -210,6 +214,8 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   }, [rosterLoaded, classes, myClasses, classId, isSuper, paramClassId]);
   const canEditClass = scope.canManageClass(classId);
 
+  const docKey = rosterLoaded && classId && ISO_DATE_RE.test(date) ? `${classId}_${date}` : '';
+  const unlockClosedDay = !!docKey && unlockedDocKey === docKey;
   const selectedDay = useMemo(() => resolveSchoolDay(date, schoolDays, holidays), [date, schoolDays, holidays]);
   const isFutureDate = date > today;
   const isClosedBlocked = !selectedDay.open && !(isSuper && unlockClosedDay);
@@ -218,14 +224,12 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   // future dates and closed holidays remain blocked unless an admin explicitly unlocks a closed day.
   const locked = !canEditClass || isFutureDate || isClosedBlocked;
 
-  const docKey = rosterLoaded && classId && ISO_DATE_RE.test(date) ? `${classId}_${date}` : '';
   const docLoaded = !!docKey && loadedDocKey === docKey;
   const activeRecords = useMemo(() => (docLoaded ? records : {}), [docLoaded, records]);
   const cannotEdit = locked || !rosterLoaded || !docLoaded;
 
-  // Reset unlock, dirty & clear flags whenever classId or date changes
+  // Reset dirty & clear flags whenever classId or date changes (preserve unlockedDocKey if already set for this docKey)
   useEffect(() => {
-    setUnlockClosedDay(false);
     setDirtyFlag(false);
     clearedRef.current = false;
     setSavedAt(null);
@@ -246,7 +250,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   // Load attendance for current date — docLoaded resets to false immediately when classId/date changes
   useEffect(() => {
-    if (!docKey) return;
+    if (!firestoreAuthed || !docKey) return;
     let active = true;
     const unsub = onSnapshot(
       doc(db, 'attendance', docKey),
@@ -276,7 +280,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       active = false;
       unsub();
     };
-  }, [docKey]);
+  }, [firestoreAuthed, docKey]);
 
   // One check before every attendance write: never for a day that has not happened, and only after
   // a confirm for a weekend or closed day (a Sunday record for ป.6/1 was typed in three weeks early).
@@ -315,8 +319,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   // Subscribe to attendance records of recent open school days
   useEffect(() => {
-    if (recentDates.length === 0) {
-      setRecentDocs([]);
+    if (!firestoreAuthed || recentDates.length === 0) {
       return;
     }
     const q = query(collection(db, 'attendance'), where('date', 'in', recentDates));
@@ -331,7 +334,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         console.error('Attendance: failed to load recent attendance docs', err);
       },
     );
-  }, [recentDates]);
+  }, [firestoreAuthed, recentDates]);
 
   const todayDocs = useMemo(() => {
     const ids = new Set<string>();
@@ -378,7 +381,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
 
   // Load all history for this class (for stats)
   useEffect(() => {
-    if (!rosterLoaded || !classId) return;
+    if (!firestoreAuthed || !rosterLoaded || !classId) return;
     (async () => {
       try {
         const q = query(collection(db, 'attendance'), where('classId', '==', classId));
@@ -388,7 +391,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         setHistory(docs);
       } catch (e) { console.error(e); }
     })();
-  }, [rosterLoaded, classId, savedAt]);
+  }, [firestoreAuthed, rosterLoaded, classId, savedAt]);
 
   const currentClass = classes.find(c => c.classId === classId);
   const students = useMemo(() => currentClass?.students || [], [currentClass]);
@@ -572,13 +575,14 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
   const checkedTotal = counts.present + counts.absent + counts.leave;
   const pct = checkedTotal ? Math.round((counts.present / total) * 100) : 0;
 
-  // Stats: per-student attendance rate over history
+  // Stats: per-student attendance rate over open school days only
   const studentRates = useMemo(() => {
     return students.map(s => {
       let p = 0, a = 0, l = 0;
       history.forEach(h => {
+        if (!resolveSchoolDay(h.date, schoolDays, holidays).open) return;
         const r = h.records?.[s.id];
-        if (!r) return;
+        if (!r?.status) return;
         if (r.status === 'present') p++;
         else if (r.status === 'absent') a++;
         else if (r.status === 'leave') l++;
@@ -586,11 +590,11 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       const tot = p + a + l;
       return { ...s, p, a, l, tot, rate: tot ? Math.round((p / tot) * 100) : 0 };
     });
-  }, [students, history]);
+  }, [students, history, schoolDays, holidays]);
 
   const dailyStats = useMemo(() => {
     return [...history]
-      .filter(h => hasAttendanceMarks(h.records))
+      .filter(h => hasAttendanceMarks(h.records) && resolveSchoolDay(h.date, schoolDays, holidays).open)
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-14)
       .map(h => {
@@ -602,7 +606,7 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
         });
         return { date: h.date, p, a, l };
       });
-  }, [history]);
+  }, [history, schoolDays, holidays]);
 
   const exceptionCount = useMemo(() => {
     let n = 0;
@@ -666,8 +670,8 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
       if (!confirm('วันนี้มีข้อมูลอยู่แล้ว — เปิดเพื่อแก้ไข?')) return;
     }
     const targetResolved = resolveSchoolDay(inp, schoolDays, holidays);
+    if (!targetResolved.open && isSuper) setUnlockedDocKey(`${classId}_${inp}`);
     setDate(inp);
-    if (!targetResolved.open && isSuper) setUnlockClosedDay(true);
     setTab('check');
   };
 
@@ -1026,9 +1030,9 @@ function AttendanceApp({ role, name, onLogout }: { role: Role; name: string; onL
                         type="button"
                         onClick={() => {
                           if (unlockClosedDay) {
-                            setUnlockClosedDay(false);
-                          } else if (confirm(`วันที่ ${fmtThai(date)} เป็นวันหยุด (${selectedDay.label})\nต้องการปลดล็อกเพื่อดูหรือแก้ไขข้อมูลเก่า?`)) {
-                            setUnlockClosedDay(true);
+                            setUnlockedDocKey(null);
+                          } else if (docKey && confirm(`วันที่ ${fmtThai(date)} เป็นวันหยุด (${selectedDay.label})\nต้องการปลดล็อกเพื่อดูหรือแก้ไขข้อมูลเก่า?`)) {
+                            setUnlockedDocKey(docKey);
                           }
                         }}
                         style={{
@@ -1664,6 +1668,7 @@ const Legend = () => (
 function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid: string) => void }) {
   const [allDocs, setAllDocs] = useState<AttDoc[]>([]);
   const [loading, setLoading] = useState(true);
+  const { holidays, schoolDays } = useSchoolDays();
 
   useEffect(() => {
     (async () => {
@@ -1680,11 +1685,15 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
 
   const today = todayStr();
   const totalStudents = classes.reduce((s, c) => s + c.students.length, 0);
+  const openDocs = useMemo(
+    () => allDocs.filter(d => resolveSchoolDay(d.date, schoolDays, holidays).open),
+    [allDocs, schoolDays, holidays],
+  );
 
-  // ─── Per-class stats over all history ───
+  // ─── Per-class stats over all open school days ───
   const classRates = useMemo(() => {
     return classes.map(c => {
-      const docs = allDocs.filter(d => d.classId === c.classId);
+      const docs = openDocs.filter(d => d.classId === c.classId);
       let p = 0, a = 0, l = 0, days = 0;
       docs.forEach(d => {
         if (!hasAttendanceMarks(d.records)) return;
@@ -1700,7 +1709,7 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
       const rate = tot ? Math.round((p / tot) * 100) : 0;
       return { c, p, a, l, tot, rate, days };
     }).sort((x, y) => y.rate - x.rate);
-  }, [classes, allDocs]);
+  }, [classes, openDocs]);
 
   // ─── Today's attendance per class ───
   const todayPerClass = useMemo(() => {
@@ -1720,10 +1729,10 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
     });
   }, [classes, allDocs, today]);
 
-  // ─── 30-day trend (whole school) ───
+  // ─── 30-day trend (whole school, open school days only) ───
   const trend = useMemo(() => {
     const byDate: Record<string, { p: number; a: number; l: number }> = {};
-    allDocs.forEach(d => {
+    openDocs.forEach(d => {
       if (!hasAttendanceMarks(d.records)) return;
       const recs = Object.values(d.records || {});
       if (!byDate[d.date]) byDate[d.date] = { p: 0, a: 0, l: 0 };
@@ -1738,9 +1747,9 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
       .map(([date, v]) => ({ date, ...v }))
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-30);
-  }, [allDocs]);
+  }, [openDocs]);
 
-  // ─── Top absentees school-wide ───
+  // ─── Top absentees school-wide (open school days & marked statuses only) ───
   const absentees = useMemo(() => {
     const map: Record<string, { sid: string; name: string; classLabel: string; absent: number; total: number }> = {};
     classes.forEach(c => {
@@ -1748,9 +1757,9 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
         map[s.id] = { sid: s.id, name: s.name, classLabel: c.label, absent: 0, total: 0 };
       });
     });
-    allDocs.forEach(d => {
+    openDocs.forEach(d => {
       Object.entries(d.records || {}).forEach(([sid, r]) => {
-        if (!map[sid]) return;
+        if (!map[sid] || !r?.status) return;
         map[sid].total++;
         if (r.status === 'absent') map[sid].absent++;
       });
@@ -1759,7 +1768,7 @@ function SchoolStats({ classes, onJump }: { classes: ClassRoster[]; onJump: (cid
       .filter(s => s.absent > 0)
       .sort((a, b) => b.absent - a.absent)
       .slice(0, 15);
-  }, [classes, allDocs]);
+  }, [classes, openDocs]);
 
   // ─── Today's whole-school summary ───
   const todayDone = todayPerClass.filter(x => x.status === 'done');

@@ -465,8 +465,12 @@ export function AssetDepreciationView({
   onNotify: (msg: string) => void;
 }) {
   const activeAssets = useMemo(() => assets.filter((a) => a.status !== 'disposed'), [assets]);
+  // Filter out assets not yet acquired by the end of the selected fiscal year so cost - accumulated = netBookValue
   const rows = useMemo(
-    () => activeAssets.map((a) => ({ asset: a, dep: calculateAssetDepreciation(a, fiscalYear) })),
+    () =>
+      activeAssets
+        .map((a) => ({ asset: a, dep: calculateAssetDepreciation(a, fiscalYear) }))
+        .filter((r) => !r.dep.notYetAcquired),
     [activeAssets, fiscalYear],
   );
   const totals = useMemo(() => {

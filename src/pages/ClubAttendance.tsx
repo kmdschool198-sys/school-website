@@ -6,6 +6,7 @@ import { Check, X as XIcon, Clock, Save, Download, ChevronLeft, LogOut, Users, C
 import type { Club, ClubAttendanceDoc, ClubMember, AttStatus, ClubEvaluation, EvalLevel } from '../data/clubs';
 import { EVAL_LABELS } from '../data/clubs';
 import { canManageStaffUsers, useTeacherAuth, type Role } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import { namesInclude } from '../utils/staffScope';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import { THAI_MONTHS_FULL, daysInMonth, downloadCsvReport, makeSectionedReportRows, monthLabel, yearLabel } from '../utils/csvReport';
@@ -87,9 +88,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   const docLoaded = !!docKey && loadedDocKey === docKey;
   const evalLoaded = !!activeClubId && loadedEvalClubId === activeClubId;
 
+  const firestoreAuthed = useFirestoreAuthed();
   // Load evaluation for current club
   useEffect(() => {
-    if (!activeClubId) return;
+    if (!firestoreAuthed || !activeClubId) return;
     return onSnapshot(
       doc(db, 'club_evaluations', activeClubId),
       snap => {
@@ -102,7 +104,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดข้อมูลประเมินผลชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [activeClubId]);
+  }, [firestoreAuthed, activeClubId]);
 
   const updateEval = async (
     sid: string,
@@ -132,6 +134,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
   };
 
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'clubs'),
       snap => {
@@ -145,10 +148,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดรายชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   useEffect(() => {
-    if (!activeClubId || !date) return;
+    if (!firestoreAuthed || !activeClubId || !date) return;
     const key = `${activeClubId}_${date}`;
     return onSnapshot(
       doc(db, 'club_attendance', key),
@@ -162,10 +165,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดข้อมูลเช็คชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [activeClubId, date]);
+  }, [firestoreAuthed, activeClubId, date]);
 
   useEffect(() => {
-    if (!activeClubId) return;
+    if (!firestoreAuthed || !activeClubId) return;
     const q = query(collection(db, 'club_attendance'), where('clubId', '==', activeClubId));
     return onSnapshot(
       q,
@@ -179,7 +182,7 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดประวัติเช็คชื่อชุมนุมไม่สำเร็จ: ' + errorMessage(err));
       }
     );
-  }, [activeClubId]);
+  }, [firestoreAuthed, activeClubId]);
 
   const currentClub = clubs.find(c => c.id === activeClubId);
   const members = useMemo<ClubMember[]>(() => currentClub?.members || [], [currentClub]);

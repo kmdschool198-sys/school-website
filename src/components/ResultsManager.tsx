@@ -151,12 +151,19 @@ export default function ResultsManager() {
 
   const save = async (a: ResultAnnouncement) => {
     try {
-      // Auto-rank by total score
+      // Auto-rank by total score with standard competition tie-ranking (equal scores share rank)
       const ranked = [...a.records].map(r => ({
         ...r, _total: totalScore(r.scores, a.subjects).sum,
       })).sort((x, y) => y._total - x._total);
       const rankMap = new Map<string, number>();
-      ranked.forEach((r, i) => rankMap.set(r.code, i + 1));
+      let prevScore: number | null = null;
+      let prevRank = 0;
+      ranked.forEach((r, i) => {
+        const rank = prevScore !== null && r._total === prevScore ? prevRank : i + 1;
+        rankMap.set(r.code, rank);
+        prevScore = r._total;
+        prevRank = rank;
+      });
       const records = a.records.map(r => ({ ...r, rank: rankMap.get(r.code) }));
       const next = { ...a, records };
       await setDoc(doc(db, 'results', a.id), next);

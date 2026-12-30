@@ -8,6 +8,7 @@ import {
   Trash2, Users, Plus, Check, Ban, Copy,
 } from 'lucide-react';
 import { useTeacherAuth } from '../utils/teacherAuth';
+import { useFirestoreAuthed } from '../utils/useSignedIn';
 import TeacherLoginGate from '../components/TeacherLoginGate';
 import QuickDate from '../components/QuickDate';
 import { toast } from '../components/GlobalToast';
@@ -73,7 +74,9 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
     setDate(nextDate);
   };
 
+  const firestoreAuthed = useFirestoreAuthed();
   useEffect(() => {
+    if (!firestoreAuthed) return;
     return onSnapshot(
       collection(db, 'homeroom'),
       snap => {
@@ -87,10 +90,10 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         toast.error('โหลดข้อมูลโฮมรูมไม่สำเร็จ กรุณาลองใหม่');
       },
     );
-  }, []);
+  }, [firestoreAuthed]);
 
   useEffect(() => {
-    if (!classId || !rosterLoaded) return;
+    if (!firestoreAuthed || !classId || !rosterLoaded) return;
     const q = query(collection(db, 'attendance'), where('classId', '==', classId));
     return onSnapshot(
       q,
@@ -104,18 +107,18 @@ function App({ userName, role, onLogout }: { userName: string; role: Role; onLog
         console.error('Homeroom: failed to load attendance', err);
       },
     );
-  }, [classId, rosterLoaded]);
+  }, [firestoreAuthed, classId, rosterLoaded]);
 
-  // Fix C4: immediately sync classId when roster finishes loading or classId becomes stale
+  // Fix C4: wait for cloud roster before defaulting classId so ?classId=<cloudId> never snaps to อ.2/1
   useEffect(() => {
-    if (availableClasses.length === 0) return;
+    if (!rosterLoaded || availableClasses.length === 0) return;
     if (classId && availableClasses.some(c => c.id === classId)) return;
     if (paramClassId && availableClasses.some(c => c.id === paramClassId)) {
       setClassId(paramClassId);
     } else {
       setClassId(availableClasses[0].id);
     }
-  }, [availableClasses, classId, paramClassId]);
+  }, [rosterLoaded, availableClasses, classId, paramClassId]);
 
   const current = availableClasses.find(c => c.id === classId);
   const today = todayIso();
