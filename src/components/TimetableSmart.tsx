@@ -79,6 +79,7 @@ interface DailyAbsentEntry {
   teacherId: string;
   teacherName?: string;
   reason?: string;
+  coveredRoomId?: string; // ห้องที่ครูติดติว/ดูแลแทน (เช่น ป.1/1) เพื่อปลดล็อกสลับกับครูที่สอนห้องนั้น
   periods: DailySubPeriod[];
 }
 interface DailySubRecord {
@@ -336,6 +337,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
   });
   const [subAbsentTeacherId, setSubAbsentTeacherId] = useState<string>('');
   const [subReason, setSubReason] = useState<string>(LEAVE_REASONS[0]);
+  const [subCoveredRoomId, setSubCoveredRoomId] = useState<string>(''); // ห้องที่ครูติดติว/ดูแล (สลับสอน)
   const [draftSubMap, setDraftSubMap] = useState<Record<string, string>>({}); // key: `${roomId}_${slotId}` -> subTeacherName
   const [allowCoTeachOverride, setAllowCoTeachOverride] = useState<boolean>(false);
   const appliedQueryRef = useRef<string>('');
@@ -569,9 +571,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
   }, [dirty, readOnly]);
 
   useEffect(() => {
-    if (!activeRoom && data.rooms.length) setActiveRoom(data.rooms[0].id);
-    if (!activeTeacher && data.teachers.length) setActiveTeacher(teacherName(data.teachers[0]));
-    if (!subAbsentTeacherId && allTeachers.length) setSubAbsentTeacherId(allTeachers[0].id);
+    if (!activeRoom && data.rooms.length) setActiveRoom(prev => prev || data.rooms[0].id);
+    if (!activeTeacher && data.teachers.length) setActiveTeacher(prev => prev || teacherName(data.teachers[0]));
+    if (!subAbsentTeacherId && allTeachers.length) setSubAbsentTeacherId(prev => prev || allTeachers[0].id);
   }, [data.rooms, data.teachers, allTeachers, activeRoom, activeTeacher, subAbsentTeacherId]);
 
   // Targeted dot-notation write helper (updateDoc with setDoc merge fallback)
@@ -953,12 +955,14 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     const nextDraft: Record<string, string> = {};
     if (existingEntry) {
       if (existingEntry.reason) setSubReason(existingEntry.reason);
+      setSubCoveredRoomId(existingEntry.coveredRoomId || '');
       existingEntry.periods?.forEach(p => {
         if (p.subTeacher) {
           nextDraft[`${p.roomId}_${p.slotId}`] = p.subTeacher;
         }
       });
     } else {
+      setSubCoveredRoomId('');
       const leaveMatch = getApprovedLeaveForTeacher(selectedAbsentName, subAbsentTeacherId);
       if (leaveMatch?.type) {
         const matchedReason = LEAVE_REASONS.find(r => r.includes(leaveMatch.type));
@@ -967,6 +971,15 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     }
     setDraftSubMap(nextDraft);
   }, [subDate, subAbsentTeacherId, selectedAbsentName, data.substitute, getApprovedLeaveForTeacher]);
+
+  const formatEntryReason = useCallback((reason?: string, coveredRoomId?: string) => {
+    const base = (reason || 'ไปราชการ / ลา').trim();
+    if (!coveredRoomId) return base;
+    const roomMatch = data.rooms.find(r => r.id === coveredRoomId);
+    const rLabel = roomMatch?.label || coveredRoomId;
+    if (base.includes(rLabel)) return base;
+    return `${base} (ติว/ดูแล ${rLabel})`;
+  }, [data.rooms]);
 
   // Helper: Find available free teachers for a given (day, slotId)
   const getAvailableTeachersForSlot = (
@@ -1053,14 +1066,26 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         const weekPeriods = wl.main + wl.sub;
 
         const isUnavailableAbsent = isSelf || isRecordedAbsentOnDate || !!onApprovedLeave || isPhattaraOff;
-        const isBusyConflict = busyList.length > 0 || busyClubs.length > 0 || isSubbingOther;
+        // หากครูผู้ลาติดติว/ดูแลห้อง (เช่น ป.1/1) ครูที่ติดสอนห้องนั้นในคาบนี้จะว่างมาสลับสอนแทนได้ทันที!
+        const isSwapFreed =
+          !!subCoveredRoomId &&
+          !isUnavailableAbsent &&
+          !isSubbingOther &&
+          busyClubs.length === 0 &&
+          busyList.length > 0 &&
+          busyList.every(b => b.roomId === subCoveredRoomId);
+        const isBusyConflict = !isSwapFreed && (busyList.length > 0 || busyClubs.length > 0 || isSubbingOther);
         const isFree = !isUnavailableAbsent && !isBusyConflict;
+
+        const swapReasonText = isSwapFreed
+          ? `ว่างจากสลับห้อง ${busyList.map(b => `${b.roomLabel} ${b.subject}`).join(', ')}`
+          : '';
 
         const reasons: string[] = [];
         if (isRecordedAbsentOnDate) reasons.push('ลาอยู่ (มีรายการจัดสอนแทนวันนี้)');
         else if (onApprovedLeave) reasons.push(`ลาอยู่ (${onApprovedLeave.type})`);
         if (isPhattaraOff) reasons.push('ปฏิบัติราชการโรงเรียนบ้านคลองไพร พฤ.-ศ.');
-        if (busyList.length > 0) {
+        if (!isSwapFreed && busyList.length > 0) {
           reasons.push(`ติดสอน ${busyList.map(b => `${b.roomLabel} ${b.subject}`).join(', ')}`);
         }
         if (busyClubs.length > 0) {
@@ -1085,6 +1110,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
           busyClubs,
           isSubbingOther,
           isUnavailableAbsent,
+          isSwapFreed,
+          swapReasonText,
           isBusyConflict,
           busyReasonText: reasons.join(' · '),
           isFree,
@@ -1093,6 +1120,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         };
       })
       .sort((a, b) => {
+        if (a.isSwapFreed !== b.isSwapFreed) return a.isSwapFreed ? -1 : 1;
         if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
         if (a.dayPeriods !== b.dayPeriods) return a.dayPeriods - b.dayPeriods;
         return a.weekPeriods - b.weekPeriods;
@@ -1110,14 +1138,23 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     const assignedCountInDraft: Record<string, number> = {};
     const assignedAtSlot = new Map<number, Set<string>>();
 
-    absentTeacherPeriods.forEach(item => {
+    const periodsToAssign = absentTeacherPeriods.filter(
+      item => !subCoveredRoomId || item.room.id !== subCoveredRoomId
+    );
+    if (periodsToAssign.length === 0) {
+      showToast('ครูท่านนี้มีเฉพาะคาบในห้องที่ติดดูแลอยู่แล้ว ไม่ต้องจัดสอนแทน');
+      return;
+    }
+
+    periodsToAssign.forEach(item => {
       const usedInThisSlot = assignedAtSlot.get(item.slot.id) || new Set<string>();
       const candidates = getAvailableTeachersForSlot(subWeekday, item.slot.id, selectedAbsentName)
         .filter(c => c.isFree && !usedInThisSlot.has(normalizePersonName(c.name)));
 
       if (candidates.length > 0) {
-        // Sort by (dayPeriods + already assigned in this draft) so workload is distributed evenly!
+        // Prioritize swap-freed teacher (from subCoveredRoomId) first, then lowest daily/weekly load
         candidates.sort((a, b) => {
+          if (a.isSwapFreed !== b.isSwapFreed) return a.isSwapFreed ? -1 : 1;
           const loadA = a.dayPeriods + (assignedCountInDraft[a.name] || 0);
           const loadB = b.dayPeriods + (assignedCountInDraft[b.name] || 0);
           if (loadA !== loadB) return loadA - loadB;
@@ -1133,10 +1170,13 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
 
     setDraftSubMap(tempDraft);
     const count = Object.keys(tempDraft).length;
-    if (count < absentTeacherPeriods.length) {
+    const coveredLabel = subCoveredRoomId ? (findRoomById(subCoveredRoomId)?.label || '') : '';
+    if (count < periodsToAssign.length) {
       showToast(
-        `⚡ จัดครูสอนแทนอัตโนมัติได้ ${count}/${absentTeacherPeriods.length} คาบ (บางคาบไม่มีครูว่างที่ไม่ติดสอน/ติดชุมนุม/ลาอยู่)`
+        `⚡ จัดครูสอนแทนอัตโนมัติได้ ${count}/${periodsToAssign.length} คาบ (บางคาบไม่มีครูว่างที่ไม่ติดสอน/ติดชุมนุม/ลาอยู่)`
       );
+    } else if (coveredLabel) {
+      showToast(`🔄 จัดสลับกับครูห้อง ${coveredLabel} ครบ ${count} คาบเรียบร้อย! กด "บันทึกใบจัดสอนแทน" เพื่อยืนยัน`);
     } else {
       showToast(`⚡ จัดครูสอนแทนอัจฉริยะครบ ${count} คาบเรียบร้อย! กด "บันทึกใบจัดสอนแทน" เพื่อยืนยัน`);
     }
@@ -1206,15 +1246,9 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       return false;
     }
 
-    if (busyConflicts.length > 0) {
-      if (!allowCoTeachOverride) {
-        alert(
-          `🚫 พบครูสอนแทนซ้ำคาบ/ติดสอนหรือติดชุมนุม (${busyConflicts.length} คาบ):\n\n${busyConflicts.join('\n')}\n\nกรุณาเปลี่ยนครูผู้สอนแทน หรือติ๊กช่อง "อนุญาตสอนควบห้อง" หากจำเป็นต้องสอนควบจริง`
-        );
-        return false;
-      }
+    if (busyConflicts.length > 0 && !allowCoTeachOverride) {
       const okOverride = confirm(
-        `⚠️ ยืนยันการจัดสอนควบห้อง (${busyConflicts.length} คาบ):\n\n${busyConflicts.join('\n')}\n\nต้องการบันทึกใช่หรือไม่?`
+        `⚠️ พบครูผู้สอนแทนที่มีคาบสอน/ชุมนุมตรงกัน (${busyConflicts.length} คาบ):\n\n${busyConflicts.join('\n')}\n\nหากเป็นการสลับห้องสอนหรือสอนควบห้อง กด "ตกลง" เพื่อบันทึกได้เลย`
       );
       if (!okOverride) return false;
     }
@@ -1231,7 +1265,8 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     const entry: DailyAbsentEntry = {
       teacherId: subAbsentTeacherId,
       teacherName: selectedAbsentName,
-      reason: subReason,
+      reason: formatEntryReason(subReason, subCoveredRoomId),
+      ...(subCoveredRoomId ? { coveredRoomId: subCoveredRoomId } : {}),
       periods: periodsPayload,
     };
 
@@ -1269,9 +1304,10 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
     return (
       filled.length !== savedMap.size ||
       filled.some(([k, v]) => savedMap.get(k) !== v) ||
-      (saved.reason || '') !== subReason
+      (saved.reason || '') !== formatEntryReason(subReason, subCoveredRoomId) ||
+      (saved.coveredRoomId || '') !== subCoveredRoomId
     );
-  }, [draftSubMap, data.substitute, subDate, subAbsentTeacherId, selectedAbsentName, subReason]);
+  }, [draftSubMap, data.substitute, subDate, subAbsentTeacherId, selectedAbsentName, subReason, subCoveredRoomId, formatEntryReason]);
 
   // Print the substitute sheet of subDate; unsaved assignments are saved first so the paper matches the record
   const printDailySubSheet = async () => {
@@ -2089,7 +2125,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         if (isCurrentWithDraft) return;
         const periods = (ab.periods || []).filter(p => p.subTeacher);
         if (!periods.length) return;
-        const entry = grouped.get(abName) || { reason: ab.reason || 'ไปราชการ / ลา', lines: [] };
+        const entry = grouped.get(abName) || { reason: formatEntryReason(ab.reason, ab.coveredRoomId), lines: [] };
         periods.forEach(p => {
           const sInfo = data.slots.find(s => s.id === p.slotId);
           const rLabel = findRoomById(p.roomId)?.label || p.roomId;
@@ -2103,7 +2139,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
       });
 
       if (hasDraftSubs && selectedAbsentName) {
-        const entry = grouped.get(selectedAbsentName) || { reason: subReason, lines: [] };
+        const entry = grouped.get(selectedAbsentName) || { reason: formatEntryReason(subReason, subCoveredRoomId), lines: [] };
         absentTeacherPeriods.forEach(item => {
           const subT = draftSubMap[`${item.room.id}_${item.slot.id}`];
           if (!subT) return;
@@ -2175,13 +2211,19 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                   <button
                     onClick={autoAssignDailySubs}
                     style={{
-                      background: 'linear-gradient(135deg,#7C3AED,#9333EA)', color: 'white',
+                      background: subCoveredRoomId
+                        ? 'linear-gradient(135deg,#2563EB,#4F46E5)'
+                        : 'linear-gradient(135deg,#7C3AED,#9333EA)',
+                      color: 'white',
                       border: 'none', padding: '9px 16px', borderRadius: 10, fontWeight: 800,
                       fontSize: '0.84rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6,
                       boxShadow: '0 4px 12px rgba(124,58,237,0.28)',
                     }}
                   >
-                    <Sparkles size={15} /> ⚡ จัดครูสอนแทนอัตโนมัติทั้งวัน
+                    <Sparkles size={15} />{' '}
+                    {subCoveredRoomId
+                      ? `🔄 จัดสลับกับครูห้อง ${findRoomById(subCoveredRoomId)?.label || ''} อัตโนมัติ`
+                      : '⚡ จัดครูสอนแทนอัตโนมัติทั้งวัน'}
                   </button>
                 )}
                 {(subsForSelectedDate.length > 0 || hasUnsavedDraft || hasDraftSubs) && (
@@ -2282,12 +2324,67 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                   onChange={e => setSubReason(e.target.value)}
                   style={{ width: '100%', padding: '8px 10px', borderRadius: 9, border: '1px solid #CBD5E1', fontWeight: 700, fontSize: '0.86rem' }}
                 >
+                  {!LEAVE_REASONS.includes(subReason) && (
+                    <option value={subReason}>{subReason}</option>
+                  )}
                   {LEAVE_REASONS.map(r => (
                     <option key={r} value={r}>{r}</option>
                   ))}
                 </select>
               </div>
+
+              <div>
+                <label style={{ fontSize: '0.76rem', fontWeight: 800, color: '#1D4ED8', display: 'block', marginBottom: 4 }}>
+                  4. ติดติว/ดูแลห้อง (สลับสอน) — ถ้ามี
+                </label>
+                <select
+                  value={subCoveredRoomId}
+                  onChange={e => {
+                    const nextRoom = e.target.value;
+                    setSubCoveredRoomId(nextRoom);
+                    if (nextRoom && subReason === LEAVE_REASONS[0]) {
+                      setSubReason('ติดภารกิจโรงเรียน');
+                    }
+                  }}
+                  style={{
+                    width: '100%', padding: '8px 10px', borderRadius: 9,
+                    border: subCoveredRoomId ? '1.5px solid #2563EB' : '1px solid #CBD5E1',
+                    background: subCoveredRoomId ? '#EFF6FF' : 'white',
+                    color: subCoveredRoomId ? '#1E40AF' : '#0F172A',
+                    fontWeight: 800, fontSize: '0.86rem',
+                  }}
+                >
+                  <option value="">— ไม่ได้สลับห้อง (ลา/ไปราชการปกติ) —</option>
+                  {data.rooms.map(r => (
+                    <option key={r.id} value={r.id}>
+                      🔄 ติดติว/ดูแลชั้น {r.label} (สลับกับครูที่สอน {r.label})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
+
+            {subCoveredRoomId && (
+              <div style={{
+                marginBottom: 12, padding: '10px 14px', borderRadius: 12,
+                background: '#EFF6FF', border: '1.5px solid #93C5FD', color: '#1E40AF',
+                fontWeight: 800, fontSize: '0.83rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8,
+              }}>
+                <span>
+                  🔄 โหมดสลับห้องสอน: <strong>{selectedAbsentName}</strong> ติดติว/ดูแลชั้น <strong>{findRoomById(subCoveredRoomId)?.label}</strong> — ครูที่สอนชั้น {findRoomById(subCoveredRoomId)?.label} ในแต่ละคาบจะถูกปลดล็อกเป็นตัวเลือกแนะนำอันดับ 1 อัตโนมัติ
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSubCoveredRoomId('')}
+                  style={{
+                    background: 'white', color: '#1D4ED8', border: '1px solid #93C5FD', borderRadius: 8,
+                    padding: '4px 10px', fontSize: '0.75rem', fontWeight: 800, cursor: 'pointer',
+                  }}
+                >
+                  ปิดโหมดสลับห้อง
+                </button>
+              </div>
+            )}
 
             {/* Weekend / Holiday / Mismatch Warnings */}
             {isSubDateBlockedWeekend && (
@@ -2363,7 +2460,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                     checked={allowCoTeachOverride}
                     onChange={e => setAllowCoTeachOverride(e.target.checked)}
                   />
-                  <span>อนุญาตสอนควบห้อง (ปลดล็อกให้เลือกครูที่ติดสอน/ติดชุมนุมได้เฉพาะกรณีจำเป็น)</span>
+                  <span>บันทึกสลับห้อง/สอนควบโดยไม่ถามยืนยันซ้ำ (ครูที่ติดสอนห้องอื่นสามารถคลิกเลือกได้ทันทีทุกคาบ)</span>
                 </label>
                 {approvedLeavesOnSubDate.length > 0 && (
                   <span style={{ color: '#B45309', fontWeight: 700, fontSize: '0.76rem' }}>
@@ -2396,8 +2493,13 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                   {absentTeacherPeriods.map(item => {
                     const draftKey = `${item.room.id}_${item.slot.id}`;
                     const currentSub = draftSubMap[draftKey] || '';
+                    const isAlreadyCoveredRoom = !!subCoveredRoomId && item.room.id === subCoveredRoomId;
                     const candidates = getAvailableTeachersForSlot(subWeekday, item.slot.id, selectedAbsentName, draftKey);
+                    const swapCandidates = candidates.filter(c => c.isSwapFreed);
+                    const normalFreeCandidates = candidates.filter(c => c.isFree && !c.isSwapFreed);
                     const freeCandidates = candidates.filter(c => c.isFree);
+                    const busyAtSchoolCandidates = candidates.filter(c => !c.isFree && !c.isSelf && !c.isUnavailableAbsent);
+                    const unavailableCandidates = candidates.filter(c => !c.isSelf && c.isUnavailableAbsent);
                     const selectedCandidate = currentSub
                       ? candidates.find(c => normalizePersonName(c.name) === normalizePersonName(currentSub))
                       : undefined;
@@ -2413,11 +2515,19 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                           padding: '12px 14px',
                           borderRadius: 12,
                           border: hasSelectedConflict
-                            ? '1.5px solid #FCA5A5'
+                            ? '1.5px solid #F59E0B'
+                            : isAlreadyCoveredRoom && !currentSub
+                            ? '1.5px solid #93C5FD'
                             : currentSub
                             ? '1.5px solid #A7F3D0'
                             : '1px solid #E2E8F0',
-                          background: hasSelectedConflict ? '#FEF2F2' : currentSub ? '#F0FDF4' : 'white',
+                          background: hasSelectedConflict
+                            ? '#FFFBEB'
+                            : isAlreadyCoveredRoom && !currentSub
+                            ? '#EFF6FF'
+                            : currentSub
+                            ? '#F0FDF4'
+                            : 'white',
                           alignItems: 'center',
                         }}
                       >
@@ -2445,6 +2555,11 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                             <div style={{ fontSize: '0.74rem', color: '#64748B', marginTop: 3 }}>
                               ครูประจำวิชา: {selectedAbsentName}
                             </div>
+                            {isAlreadyCoveredRoom && (
+                              <div style={{ fontSize: '0.73rem', color: '#1D4ED8', fontWeight: 800, marginTop: 3 }}>
+                                ✅ ครูติดติว/ดูแลชั้น {item.room.label} คาบนี้อยู่แล้ว (ไม่ต้องจัดแทน)
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -2466,9 +2581,17 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                   style={{
                                     padding: '5px 10px',
                                     borderRadius: 99,
-                                    border: isChosen ? '2px solid #059669' : '1px solid #CBD5E1',
-                                    background: isChosen ? '#059669' : 'white',
-                                    color: isChosen ? 'white' : '#0F172A',
+                                    border: isChosen
+                                      ? '2px solid #059669'
+                                      : c.isSwapFreed
+                                      ? '1.5px solid #2563EB'
+                                      : '1px solid #CBD5E1',
+                                    background: isChosen
+                                      ? '#059669'
+                                      : c.isSwapFreed
+                                      ? '#EFF6FF'
+                                      : 'white',
+                                    color: isChosen ? 'white' : c.isSwapFreed ? '#1D4ED8' : '#0F172A',
                                     fontWeight: 700,
                                     fontSize: '0.76rem',
                                     cursor: 'pointer',
@@ -2476,17 +2599,25 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                     alignItems: 'center',
                                     gap: 4,
                                   }}
-                                  title={`ว่างในคาบนี้ · วันนี้สอน ${c.dayPeriods} คาบ · สัปดาห์ละ ${c.weekPeriods} คาบ`}
+                                  title={
+                                    c.isSwapFreed
+                                      ? `${c.swapReasonText} · วันนี้สอน ${c.dayPeriods} คาบ`
+                                      : `ว่างในคาบนี้ · วันนี้สอน ${c.dayPeriods} คาบ · สัปดาห์ละ ${c.weekPeriods} คาบ`
+                                  }
                                 >
-                                  <span>{isChosen ? '✓' : '🟢'} {c.teacher.first}</span>
+                                  <span>{isChosen ? '✓' : c.isSwapFreed ? '🔄' : '🟢'} {c.teacher.first}</span>
                                   <span style={{
                                     fontSize: '0.66rem',
-                                    opacity: 0.85,
-                                    background: isChosen ? 'rgba(255,255,255,0.2)' : '#F1F5F9',
+                                    opacity: 0.9,
+                                    background: isChosen
+                                      ? 'rgba(255,255,255,0.2)'
+                                      : c.isSwapFreed
+                                      ? '#DBEAFE'
+                                      : '#F1F5F9',
                                     padding: '0 5px',
                                     borderRadius: 99,
                                   }}>
-                                    วันนี้ {c.dayPeriods} คาบ
+                                    {c.isSwapFreed ? `สลับ ${findRoomById(subCoveredRoomId)?.label || ''}` : `วันนี้ ${c.dayPeriods} คาบ`}
                                   </span>
                                 </button>
                               );
@@ -2508,33 +2639,57 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                                 maxWidth: '100%',
                                 padding: '6px 10px',
                                 borderRadius: 8,
-                                border: hasSelectedConflict ? '1.5px solid #EF4444' : '1px solid #CBD5E1',
+                                border: hasSelectedConflict ? '1.5px solid #F59E0B' : '1px solid #CBD5E1',
                                 fontSize: '0.8rem',
                                 fontWeight: 700,
-                                color: hasSelectedConflict ? '#DC2626' : currentSub ? '#047857' : '#64748B',
+                                color: hasSelectedConflict ? '#B45309' : currentSub ? '#047857' : '#64748B',
                               }}
                             >
-                              <option value="">— เลือกครูสอนแทน ({freeCandidates.length} คนว่างในคาบนี้) —</option>
+                              <option value="">
+                                {isAlreadyCoveredRoom
+                                  ? `— ไม่ต้องจัดแทน (ครูอยู่ชั้น ${item.room.label} อยู่แล้ว) —`
+                                  : `— เลือกครูสอนแทน (${freeCandidates.length} คนว่างในคาบนี้) —`}
+                              </option>
+                              {swapCandidates.length > 0 && (
+                                <optgroup label={`🔄 ครูที่ว่างจากการสลับห้อง ${findRoomById(subCoveredRoomId)?.label || ''} (แนะนำ)`}>
+                                  {swapCandidates.map(c => (
+                                    <option key={c.teacher.id} value={c.name}>
+                                      🔄 {c.name} ({c.swapReasonText})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
                               <optgroup label="🟢 ครูที่ว่างในคาบนี้ (แนะนำ)">
-                                {freeCandidates.map(c => (
+                                {normalFreeCandidates.map(c => (
                                   <option key={c.teacher.id} value={c.name}>
                                     🟢 {c.name} (ว่าง · วันนี้สอน {c.dayPeriods} คาบ / สัปดาห์ละ {c.weekPeriods} คาบ)
                                   </option>
                                 ))}
                               </optgroup>
-                              <optgroup label="🔴 ครูที่ติดสอนห้องอื่น / ติดชุมนุม / ลาอยู่ / หยุดราชการ">
-                                {candidates.filter(c => !c.isFree && !c.isSelf).map(c => (
-                                  <option
-                                    key={c.teacher.id}
-                                    value={c.name}
-                                    disabled={c.isUnavailableAbsent || !allowCoTeachOverride}
-                                  >
-                                    {c.isPhattaraOff && !c.onApprovedLeave && !c.isRecordedAbsentOnDate
-                                      ? `⚪ ${c.name} (${c.busyReasonText})`
-                                      : `🔴 ${c.name} (${c.busyReasonText || 'ไม่ว่างในคาบนี้'})`}
-                                  </option>
-                                ))}
-                              </optgroup>
+                              {busyAtSchoolCandidates.length > 0 && (
+                                <optgroup label="🟡 ครูที่ติดสอนห้องอื่น / ติดชุมนุม (เลือกสลับห้องหรือสอนควบได้)">
+                                  {busyAtSchoolCandidates.map(c => (
+                                    <option key={c.teacher.id} value={c.name}>
+                                      🟡 {c.name} ({c.busyReasonText || 'ติดสอนห้องอื่น'})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {unavailableCandidates.length > 0 && (
+                                <optgroup label="⛔ ครูที่ลาอยู่ / หยุดปฏิบัติราชการวันนี้ (ไม่อยู่โรงเรียน)">
+                                  {unavailableCandidates.map(c => (
+                                    <option
+                                      key={c.teacher.id}
+                                      value={c.name}
+                                      disabled
+                                    >
+                                      {c.isPhattaraOff && !c.onApprovedLeave && !c.isRecordedAbsentOnDate
+                                        ? `⚪ ${c.name} (${c.busyReasonText})`
+                                        : `⛔ ${c.name} (${c.busyReasonText || 'ลาอยู่'})`}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
                             </select>
                             {currentSub && (
                               <button
@@ -2550,13 +2705,13 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
                             )}
                           </div>
                           {hasSelectedConflict && selectedCandidate && (
-                            <div style={{ marginTop: 4, fontSize: '0.74rem', fontWeight: 800, color: '#DC2626' }}>
-                              ⚠️ {selectedCandidate.name}: {selectedCandidate.busyReasonText}
+                            <div style={{
+                              marginTop: 4, fontSize: '0.74rem', fontWeight: 800,
+                              color: selectedCandidate.isUnavailableAbsent ? '#DC2626' : '#B45309',
+                            }}>
                               {selectedCandidate.isUnavailableAbsent
-                                ? ' (ไม่สามารถมอบหมายได้)'
-                                : allowCoTeachOverride
-                                ? ' (เปิดโหมดสอนควบห้องอยู่)'
-                                : ' — กรุณาเปลี่ยนครูหรือติ๊ก "อนุญาตสอนควบห้อง"'}
+                                ? `⛔ ${selectedCandidate.name}: ${selectedCandidate.busyReasonText} (ไม่อยู่โรงเรียนวันนี้)`
+                                : `🔄 ${selectedCandidate.name}: ${selectedCandidate.busyReasonText} — สามารถบันทึกสลับห้อง/สอนควบได้เลย`}
                             </div>
                           )}
                         </div>
@@ -3224,7 +3379,7 @@ const TimetableSmart = forwardRef<TimetableSmartHandle, TimetableSmartProps>(fun
         return {
           id: a.teacherId,
           name: a.teacherName || teacherName(t) || '-',
-          reason: a.reason || 'ลา',
+          reason: formatEntryReason(a.reason || 'ลา', a.coveredRoomId),
           count: (a.periods || []).filter(p => p.subTeacher).length,
         };
       });
@@ -3881,10 +4036,10 @@ function CellEditor({
       return;
     }
     if (activeTeacherHasConflict && !allowConflict) {
-      alert(
-        `🚫 ครูซ้ำคาบในวัน${editing.day} ${slot?.label || ''}: ${activeSelectedOption?.name} — ${activeSelectedOption?.busyText}\n\nกรุณาเลือกครูที่ว่าง หรือติ๊กช่อง "อนุญาตจัดครูสอนควบห้อง"`
+      const okConflict = confirm(
+        `⚠️ ครูซ้ำคาบในวัน${editing.day} ${slot?.label || ''}: ${activeSelectedOption?.name} — ${activeSelectedOption?.busyText}\n\nหากต้องการสลับคาบหรือสอนควบห้อง กด "ตกลง" เพื่อบันทึกได้เลย`
       );
-      return;
+      if (!okConflict) return;
     }
     onSave({ subject, teacher, substitute: substitute || undefined });
   };
@@ -4049,12 +4204,12 @@ function CellEditor({
                   </option>
                 ))}
               </optgroup>
-              <optgroup label="🔴 ครูที่ติดสอนห้องอื่นในคาบนี้ / ติดชุมนุม / หยุดราชการ">
+              <optgroup label="🟡 ครูที่ติดสอนห้องอื่นในคาบนี้ / ติดชุมนุม (เลือกสลับ/สอนควบได้)">
                 {teacherOptions.filter(o => !o.isFree).map(o => (
-                  <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff || !allowConflict}>
+                  <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff && !allowConflict}>
                     {o.isPhattaraOff
                       ? `⚪ ${o.name} (${o.busyText})`
-                      : `🔴 ${o.name} — ${o.busyText || 'ติดสอนห้องอื่น'}`}
+                      : `🟡 ${o.name} — ${o.busyText || 'ติดสอนห้องอื่น'}`}
                   </option>
                 ))}
               </optgroup>
@@ -4080,14 +4235,14 @@ function CellEditor({
                       </option>
                     ))}
                 </optgroup>
-                <optgroup label="🔴 ครูที่ติดสอนห้องอื่น / ติดชุมนุม / หยุดราชการ">
+                <optgroup label="🟡 ครูที่ติดสอนห้องอื่น / ติดชุมนุม (เลือกสลับ/สอนควบได้)">
                   {teacherOptions
                     .filter(o => !o.isFree && o.name !== teacher)
                     .map(o => (
-                      <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff || !allowConflict}>
+                      <option key={o.teacher.id} value={o.name} disabled={o.isPhattaraOff && !allowConflict}>
                         {o.isPhattaraOff
                           ? `⚪ ${o.name} (${o.busyText})`
-                          : `🔴 ${o.name} (${o.busyText || 'ติดสอนห้องอื่น'})`}
+                          : `🟡 ${o.name} (${o.busyText || 'ติดสอนห้องอื่น'})`}
                       </option>
                     ))}
                 </optgroup>
